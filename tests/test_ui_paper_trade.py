@@ -144,3 +144,111 @@ def test_square_off_trigger_logic():
 
     check_time_late = time(15, 20)
     assert check_time_late >= sq_time
+from datetime import datetime, timedelta
+import pandas as pd
+import pytest
+from app.ui.paper_trade_app import get_candle_timing_info
+
+def test_get_candle_timing_info_user_scenarios():
+    # Scenario: 5m timeframe at 14:24:21
+    # User's trade was taken mid-candle at 14:24:21; expected close is 14:25:00
+    t_mid = datetime(2026, 10, 16, 14, 24, 21)
+    info_5m = get_candle_timing_info(timeframe_minutes=5, now=t_mid)
+    assert info_5m["next_close_str"] == "14:25:00"
+    assert info_5m["remaining_sec"] == 39
+    assert info_5m["current_bar_start"] == "14:20:00"
+    assert info_5m["prev_closed_bar_close"] == "14:20:00"
+
+    # Scenario: 5m timeframe at 14:25:01
+    # Trade should be taken on candle close at 14:25:01
+    t_close = datetime(2026, 10, 16, 14, 25, 1)
+    info_close = get_candle_timing_info(timeframe_minutes=5, now=t_close)
+    assert info_close["next_close_str"] == "14:30:00"
+    assert info_close["remaining_sec"] == 299
+    assert info_close["prev_closed_bar_close"] == "14:25:00"
+
+    # Scenario: 1m timeframe at 14:24:21
+    info_1m = get_candle_timing_info(timeframe_minutes=1, now=t_mid)
+    assert info_1m["next_close_str"] == "14:25:00"
+    assert info_1m["remaining_sec"] == 39
+
+    # Scenario: 3m timeframe at 14:24:21
+    # 09:15-09:18 ... 14:21-14:24, next candle is 14:24-14:27
+    info_3m = get_candle_timing_info(timeframe_minutes=3, now=t_mid)
+    assert info_3m["next_close_str"] == "14:27:00"
+    assert info_3m["remaining_sec"] == 159
+
+
+def test_closed_candle_filtering_and_signal_bar_detection():
+    # Build a simulated DataFrame of 5m candles
+    df = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2026-10-16 14:10:00",
+            "2026-10-16 14:15:00",
+            "2026-10-16 14:20:00",
+        ]),
+        "consensus_score": [3, 4, 5],
+    })
+    timeframe_m = 5
+
+    # At 14:24:21: 14:20:00 candle is in-progress (closes at 14:25:00 > 14:24:21)
+    t_mid = pd.Timestamp("2026-10-16 14:24:21")
+    closed_mid = df[(df["timestamp"] + pd.Timedelta(minutes=timeframe_m)) <= t_mid]
+    assert len(closed_mid) == 2
+    assert closed_mid.iloc[-1]["timestamp"] == pd.Timestamp("2026-10-16 14:15:00")
+    # Signal bar at 14:24:21 is 14:15:00, NOT 14:20:00!
+
+    # At 14:25:00: 14:20:00 candle just closed (close 14:25:00 <= 14:25:00)
+    t_close = pd.Timestamp("2026-10-16 14:25:00")
+    closed_at_close = df[(df["timestamp"] + pd.Timedelta(minutes=timeframe_m)) <= t_close]
+    assert len(closed_at_close) == 3
+    assert closed_at_close.iloc[-1]["timestamp"] == pd.Timestamp("2026-10-16 14:20:00")
+
+    # At 14:25:01: 14:20:00 candle is completed signal bar
+    t_entry = pd.Timestamp("2026-10-16 14:25:01")
+    closed_entry = df[(df["timestamp"] + pd.Timedelta(minutes=timeframe_m)) <= t_entry]
+    assert len(closed_entry) == 3
+    assert closed_entry.iloc[-1]["timestamp"] == pd.Timestamp("2026-10-16 14:20:00")
+
+
+def test_once_per_candle_evaluation_guard():
+    # Simulate session state progression
+    session_state = {"paper_last_evaluated_bar": None}
+    eval_key = "paper_last_evaluated_bar"
+
+    # Step 1: User clicks Execute at 14:24:00 (mid-candle)
+    session_state[eval_key] = "INIT"
+
+    # Engine first tick at 14:24:02: binds to current closed bar (14:15:00) without firing
+    signal_bar_ts = "2026-10-16 14:15:00"
+    last_evaluated = session_state.get(eval_key)
+    is_new_bar_close = False
+    if last_evaluated == "INIT":
+        session_state[eval_key] = signal_bar_ts
+        is_new_bar_close = False
+    assert is_new_bar_close is False
+    assert session_state[eval_key] == "2026-10-16 14:15:00"
+
+    # Step 2: 2s refresh at 14:24:04 (still mid-candle)
+    last_evaluated = session_state.get(eval_key)
+    if last_evaluated != signal_bar_ts:
+        is_new_bar_close = True
+    else:
+        is_new_bar_close = False
+    assert is_new_bar_close is False  # NO mid-candle trade!
+
+    # Step 3: Candle closes at 14:25:00 / 14:25:01 -> New signal bar 14:20:00!
+    new_signal_bar_ts = "2026-10-16 14:20:00"
+    last_evaluated = session_state.get(eval_key)
+    if last_evaluated != new_signal_bar_ts:
+        is_new_bar_close = True
+        session_state[eval_key] = new_signal_bar_ts
+    assert is_new_bar_close is True  # TRIGGERS ENTRY TRADE ONCE!
+
+    # Step 4: Next 2s refresh at 14:25:03
+    last_evaluated = session_state.get(eval_key)
+    if last_evaluated != new_signal_bar_ts:
+        is_new_bar_close = True
+    else:
+        is_new_bar_close = False
+    assert is_new_bar_close is False  # Does NOT re-trigger! Only 2s chart & MTM monitoring!

@@ -80,6 +80,37 @@ def parse_time_param(val, default_time: time) -> time:
     return default_time
 
 
+def get_candle_timing_info(timeframe_minutes: int, now=None) -> dict:
+    """
+    Computes candle timing, next candle close datetime, and countdown seconds
+    aligned to Indian market open (09:15:00 IST).
+    """
+    now = now or datetime.now()
+    m = max(1, int(timeframe_minutes))
+    market_start_min = 9 * 60 + 15
+    total_minutes = now.hour * 60 + now.minute
+    if total_minutes >= market_start_min:
+        aligned_offset = (total_minutes - market_start_min) % m
+        min_to_next = m - aligned_offset
+    else:
+        min_to_next = 1
+    next_close_dt = now.replace(second=0, microsecond=0) + timedelta(minutes=min_to_next)
+    rem_sec = max(0, int((next_close_dt - now).total_seconds()))
+    current_bar_start = next_close_dt - timedelta(minutes=m)
+    prev_closed_bar_start = current_bar_start - timedelta(minutes=m)
+    return {
+        "now_str": now.strftime("%H:%M:%S"),
+        "timeframe": m,
+        "current_bar_start": current_bar_start.strftime("%H:%M:%S"),
+        "next_close_dt": next_close_dt,
+        "next_close_str": next_close_dt.strftime("%H:%M:%S"),
+        "remaining_sec": rem_sec,
+        "prev_closed_bar_start": prev_closed_bar_start.strftime("%H:%M:%S"),
+        "prev_closed_bar_close": current_bar_start.strftime("%H:%M:%S"),
+    }
+
+
+
 def render_paper_trade_module():
     # Record visit for auditing
     record_session_visit()
@@ -371,17 +402,21 @@ def render_paper_trade_module():
                     )
                 else:
                     st.session_state.paper_executing_live = True
+                    st.session_state.paper_last_evaluated_bar = "INIT"
                     st.session_state.paper_live_start_time = datetime.now().strftime("%H:%M:%S")
                     st.rerun()
         else:
             if st.button("⏹️ Stop Paper Trade Session", type="secondary", use_container_width=True, key="btn_stop_paper_live"):
                 st.session_state.paper_executing_live = False
+                st.session_state.paper_last_evaluated_bar = None
                 st.rerun()
 
     with exec_col2:
         if is_live_running:
+            timing_top = get_candle_timing_info(int(inst_cfg.get("timeframe", 5)))
             st.info(
-                f"⚡ **Paper Trade Active:** Watching **{active_instrument}** with **Kotak Neo Live Priority** | "
+                f"⚡ **Paper Trade Active:** Watching **{active_instrument}** ({int(inst_cfg.get('timeframe', 5))}m) | "
+                f"**Kotak Live Priority** | Next Signal Check: **{timing_top['next_close_str']} ({timing_top['remaining_sec']}s)** | "
                 f"Auto-refresh: **2 seconds** | Session Started: **{st.session_state.get('paper_live_start_time', '')}**"
             )
         else:
@@ -440,7 +475,8 @@ def render_paper_trade_module():
     if candles_df is not None and not candles_df.empty:
         m_col2.metric("Day High", f"₹{max(float(candles_df['high'].max()), live_ltp):,.2f}")
         m_col3.metric("Day Low", f"₹{min(float(candles_df['low'].min()), live_ltp):,.2f}")
-        m_col4.metric("Candles Today", f"{len(candles_df)} bars ({timeframe_m}m, capped @ 15:30)")
+        timing_info = get_candle_timing_info(timeframe_m)
+    m_col4.metric("Next Candle Close", f"{timing_info['next_close_str']}", f"in {timing_info['remaining_sec']}s ({timeframe_m}m bar)")
 
     # Evaluate Strategy Consensus on Candles
     custom_cfg = CustomStrategyConfig(
@@ -464,7 +500,11 @@ def render_paper_trade_module():
 
     latest_score = 0
     latest_signal = None
+    signal_bar = None
+    signal_bar_ts = None
+    signal_bar_close_str = None
     scored_candles = pd.DataFrame()
+    closed_scored = pd.DataFrame()
     if candles_df is not None and not candles_df.empty:
         # Save local instrument cache
         try:
@@ -477,9 +517,21 @@ def render_paper_trade_module():
             scored_candles["consensus_score"] = [
                 int(sum(score_custom_row(r, custom_cfg).values())) for _, r in scored_candles.iterrows()
             ]
-            last_candle = scored_candles.iloc[-1]
-            latest_score = int(last_candle["consensus_score"])
-            latest_signal = generate_custom_signal(last_candle, active_instrument, custom_cfg)
+            now_ts = pd.Timestamp.now()
+            closed_mask = (scored_candles["timestamp"] + pd.Timedelta(minutes=timeframe_m)) <= now_ts
+            closed_scored = scored_candles[closed_mask]
+
+            if not closed_scored.empty:
+                signal_bar = closed_scored.iloc[-1]
+                signal_bar_ts = str(signal_bar["timestamp"])
+                signal_bar_close_dt = pd.to_datetime(signal_bar["timestamp"]) + pd.Timedelta(minutes=timeframe_m)
+                signal_bar_close_str = signal_bar_close_dt.strftime("%H:%M:%S")
+                latest_score = int(signal_bar["consensus_score"])
+                latest_signal = generate_custom_signal(signal_bar, active_instrument, custom_cfg)
+            else:
+                last_candle = scored_candles.iloc[-1]
+                latest_score = int(last_candle["consensus_score"])
+                latest_signal = generate_custom_signal(last_candle, active_instrument, custom_cfg)
 
     # If live running, check market hours and strategy square-off time; if past square-off or market closed, auto square off and stop
     if is_live_running:
@@ -530,6 +582,23 @@ def render_paper_trade_module():
                         snooze_blocked = True
                         snooze_rem_sec = int(snooze_total_sec - sec_since_exit)
 
+        # ---------------- CANDLE CLOSE DECOUPLING LOGIC ----------------
+        # 2s loop continues for LTP, chart, and MTM/exit monitoring.
+        # Strategy entry signal is checked ONLY ONCE at signal bar close (e.g. 14:25:00 close -> 14:25:01 entry).
+        eval_key = "paper_last_evaluated_bar"
+        last_evaluated = st.session_state.get(eval_key)
+        is_new_bar_close = False
+
+        if signal_bar_ts is not None:
+            if last_evaluated == "INIT":
+                st.session_state[eval_key] = signal_bar_ts
+                is_new_bar_close = False
+                logger.info("Initialized paper session. Bound to closed bar %s. Next signal check at %s.", signal_bar_ts, timing_info["next_close_str"])
+            elif last_evaluated != signal_bar_ts:
+                is_new_bar_close = True
+                st.session_state[eval_key] = signal_bar_ts
+                logger.info("New signal bar closed: %s (closed at %s). Checking strategy conditions once...", signal_bar_ts, signal_bar_close_str)
+
         if active_open_trade is None:
             now_time = datetime.now().time()
             if now_time >= strategy_sq_time or now_time > strategy_entry_end:
@@ -537,54 +606,68 @@ def render_paper_trade_module():
             elif snooze_blocked:
                 st.warning(f"⏳ **Snooze Period Active ({snooze_val}m):** {snooze_rem_sec}s remaining before next entry is allowed (Last exit: {last_exit_dt_disp.strftime('%H:%M:%S')}). Immediate next trade blocked as per strategy snooze rule.")
             else:
-                # Strictly evaluate strategy consensus and validation gates
-                if latest_signal is not None and latest_signal.signal == "LONG" and side_val in ("BOTH", "LONG"):
-                    entry_p = live_ltp
-                    tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
-                    sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
-                    next_tid = 5000 + len(real_trades) + 1
-                    paper_db.save_active_trade(
-                        strategy_name=selected_strat,
-                        symbol=active_instrument,
-                        session_date=today_str,
-                        trade_id=next_tid,
-                        side="LONG",
-                        quantity=lot_size,
-                        entry_time=now_time_str,
-                        entry_price=entry_p,
-                        stop_loss=sl_p,
-                        target=tgt_p,
-                        score=latest_score,
-                        regime="TRENDING",
-                    )
-                    st.toast(f"🟢 Executed LONG Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f}!", icon="🟢")
-                    st.rerun()
+                if is_new_bar_close:
+                    # STRICTLY EVALUATE STRATEGY CONDITIONS ONLY ONCE AT SIGNAL BAR CLOSE
+                    if latest_signal is not None and latest_signal.signal == "LONG" and side_val in ("BOTH", "LONG"):
+                        entry_p = live_ltp
+                        tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
+                        sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
+                        next_tid = 5000 + len(real_trades) + 1
+                        paper_db.save_active_trade(
+                            strategy_name=selected_strat,
+                            symbol=active_instrument,
+                            session_date=today_str,
+                            trade_id=next_tid,
+                            side="LONG",
+                            quantity=lot_size,
+                            entry_time=now_time_str,
+                            entry_price=entry_p,
+                            stop_loss=sl_p,
+                            target=tgt_p,
+                            score=latest_score,
+                            regime="TRENDING",
+                        )
+                        st.toast(f"🟢 Executed LONG Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f} on {signal_bar_close_str} candle close!", icon="🟢")
+                        st.rerun()
 
-                elif latest_signal is not None and latest_signal.signal == "SHORT" and side_val in ("BOTH", "SHORT"):
-                    entry_p = live_ltp
-                    tgt_p = round(entry_p * (1.0 - tgt_val / 100.0), 2)
-                    sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
-                    next_tid = 5000 + len(real_trades) + 1
-                    paper_db.save_active_trade(
-                        strategy_name=selected_strat,
-                        symbol=active_instrument,
-                        session_date=today_str,
-                        trade_id=next_tid,
-                        side="SHORT",
-                        quantity=lot_size,
-                        entry_time=now_time_str,
-                        entry_price=entry_p,
-                        stop_loss=sl_p,
-                        target=tgt_p,
-                        score=latest_score,
-                        regime="TRENDING",
-                    )
-                    st.toast(f"🔴 Executed SHORT Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f}!", icon="🔴")
-                    st.rerun()
+                    elif latest_signal is not None and latest_signal.signal == "SHORT" and side_val in ("BOTH", "SHORT"):
+                        entry_p = live_ltp
+                        tgt_p = round(entry_p * (1.0 - tgt_val / 100.0), 2)
+                        sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
+                        next_tid = 5000 + len(real_trades) + 1
+                        paper_db.save_active_trade(
+                            strategy_name=selected_strat,
+                            symbol=active_instrument,
+                            session_date=today_str,
+                            trade_id=next_tid,
+                            side="SHORT",
+                            quantity=lot_size,
+                            entry_time=now_time_str,
+                            entry_price=entry_p,
+                            stop_loss=sl_p,
+                            target=tgt_p,
+                            score=latest_score,
+                            regime="TRENDING",
+                        )
+                        st.toast(f"🔴 Executed SHORT Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f} on {signal_bar_close_str} candle close!", icon="🔴")
+                        st.rerun()
+                    else:
+                        sig_lbl = latest_signal.signal if latest_signal else "HOLD"
+                        reasons_lbl = ", ".join(latest_signal.reasons) if latest_signal and latest_signal.reasons else "Score threshold not met"
+                        st.caption(f"⏸️ **Signal Bar Close Check ({signal_bar_close_str or now_time_str}):** Signal: `{sig_lbl}` | Score: `{latest_score}` (Req: LONG ≥ {long_th}, SHORT ≤ {short_th}) | Conditions: {reasons_lbl}. No entry triggered.")
                 else:
                     sig_lbl = latest_signal.signal if latest_signal else "HOLD"
-                    reasons_lbl = ", ".join(latest_signal.reasons) if latest_signal and latest_signal.reasons else "Score threshold not met"
-                    st.caption(f"⚡ **Strategy Standby (No Trade Taken):** Signal: `{sig_lbl}` | Score: `{latest_score}` (Req: LONG ≥ {long_th}, SHORT ≤ {short_th}) | Conditions: {reasons_lbl}")
+                    st.markdown(
+                        f"""
+                        <div style="background: rgba(0, 229, 255, 0.08); border: 1px solid rgba(0, 229, 255, 0.3); border-radius: 8px; padding: 10px 14px; margin-bottom: 10px;">
+                            <span style="font-weight: 700; color: #00e5ff;">⏳ CANDLE CLOSE TRIGGER ACTIVE:</span>
+                            <span style="color: #fff;"> Next signal check at <b>{timing_info['next_close_str']}</b> ({timing_info['remaining_sec']}s remaining) on <b>{timeframe_m}m</b> candle close.</span>
+                            <br>
+                            <span style="font-size: 0.85rem; color: #bbb;">Last Signal Bar: <b>{signal_bar_ts or 'Waiting...'}</b> (Closed at {signal_bar_close_str or 'N/A'}) &nbsp;|&nbsp; Signal: <b>{sig_lbl}</b> &nbsp;|&nbsp; Score: <b>{latest_score}</b> &nbsp;|&nbsp; Continuous 2s LTP, chart & exit monitoring active.</span>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
 
         elif active_open_trade is not None:
             # Active trade is running: update peak gain and check for Square-off time, Target, or Stop Loss trigger

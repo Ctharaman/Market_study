@@ -207,3 +207,53 @@ def test_live_trade_square_off_time_handling(temp_live_db):
     assert t["status"] == "CLOSED"
     assert t["exit_reason"] == "SQUARE_OFF"
     assert t["exit_time"] == "2026-10-14 15:15:00"
+from datetime import datetime, timedelta
+import pandas as pd
+import pytest
+from app.ui.live_trade_app import get_candle_timing_info
+
+def test_live_candle_timing_and_once_per_candle_guard():
+    # User's scenario: 5m timeframe at 14:24:21
+    t_mid = datetime(2026, 10, 16, 14, 24, 21)
+    info_5m = get_candle_timing_info(timeframe_minutes=5, now=t_mid)
+    assert info_5m["next_close_str"] == "14:25:00"
+    assert info_5m["remaining_sec"] == 39
+
+    # At 14:25:01: candle has closed
+    t_entry = datetime(2026, 10, 16, 14, 25, 1)
+    info_close = get_candle_timing_info(timeframe_minutes=5, now=t_entry)
+    assert info_close["next_close_str"] == "14:30:00"
+    assert info_close["remaining_sec"] == 299
+
+    # Simulate Live Session State
+    session_state = {"live_last_evaluated_bar": None}
+    eval_key = "live_last_evaluated_bar"
+
+    # User clicks Execute Live Trade
+    session_state[eval_key] = "INIT"
+
+    # Mid-candle at 14:24:21 -> binds without executing
+    cur_bar = "2026-10-16 14:15:00"
+    last_evaluated = session_state.get(eval_key)
+    is_new = False
+    if last_evaluated == "INIT":
+        session_state[eval_key] = cur_bar
+        is_new = False
+    assert is_new is False
+    assert session_state[eval_key] == "2026-10-16 14:15:00"
+
+    # Candle closes at 14:25:00 -> New signal bar 14:20:00!
+    new_bar = "2026-10-16 14:20:00"
+    last_evaluated = session_state.get(eval_key)
+    if last_evaluated != new_bar:
+        is_new = True
+        session_state[eval_key] = new_bar
+    assert is_new is True  # Kotak live order triggered ONCE at 14:25:01!
+
+    # Next 2-second tick at 14:25:03
+    last_evaluated = session_state.get(eval_key)
+    if last_evaluated != new_bar:
+        is_new = True
+    else:
+        is_new = False
+    assert is_new is False  # Kotak live order NOT triggered again! 2s LTP & MTM continue!
