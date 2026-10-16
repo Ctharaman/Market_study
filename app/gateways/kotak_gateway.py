@@ -387,23 +387,94 @@ class KotakGateway(BaseBrokerGateway):
             self.sync_live_broker_records()
         return list(self._orders)
 
+    def _resolve_token_and_segment(self, symbol: str, instrument_key: Optional[str] = None) -> tuple:
+        """
+        Resolves instrument token and exchange segment with multi-tier discovery:
+        1. Explicit instrument_key (e.g. 'nse_fo|47167' or '47167')
+        2. Numeric symbol
+        3. NIFTY_STANDARD_INSTRUMENTS catalog
+        4. Strategy store (saved_strategies.json)
+        5. NSE Equities cache (nse_equities_cache.csv)
+        """
+        tok = None
+        seg = "nse_fo" if ("fo" in str(instrument_key or "").lower() or len(str(symbol or "")) > 10) else "nse_cm"
+
+        if instrument_key and "|" in str(instrument_key):
+            seg_part, tok_part = str(instrument_key).split("|", 1)
+            tok = tok_part.strip()
+            if "fo" in seg_part.lower():
+                seg = "nse_fo"
+            elif "cm" in seg_part.lower():
+                seg = "nse_cm"
+        elif symbol and str(symbol).isdigit():
+            tok = str(symbol)
+        elif instrument_key and str(instrument_key).isdigit():
+            tok = str(instrument_key)
+
+        if not tok or not str(tok).isdigit():
+            target_sym = str(symbol or "").upper().replace(" ", "").replace("-", "")
+            # Check NIFTY_STANDARD_INSTRUMENTS
+            try:
+                from app.data.instrument_loader import NIFTY_STANDARD_INSTRUMENTS
+                for item in NIFTY_STANDARD_INSTRUMENTS:
+                    if item.get("tradingsymbol", "").upper().replace(" ", "").replace("-", "") == target_sym:
+                        k = item.get("instrument_key", "")
+                        if "|" in k:
+                            tok = k.split("|")[-1]
+                        elif str(item.get("isin", "")).isdigit():
+                            tok = str(item.get("isin"))
+                        break
+            except Exception:
+                pass
+
+        if not tok or not str(tok).isdigit():
+            # Check strategy store
+            try:
+                from app.strategy.strategy_store import list_strategy_names, get_strategy
+                target_sym = str(symbol or "").upper().replace(" ", "").replace("-", "")
+                for s_name in list_strategy_names():
+                    s_cfg = get_strategy(s_name) or {}
+                    inst = s_cfg.get("instrument", {})
+                    s_sym = str(inst.get("symbol") or inst.get("tradingsymbol") or "").upper().replace(" ", "").replace("-", "")
+                    if s_sym == target_sym:
+                        k = inst.get("instrument_key") or inst.get("isin")
+                        if k and "|" in str(k):
+                            tok = str(k).split("|")[-1]
+                            seg = "nse_fo" if "fo" in str(k).lower() else "nse_cm"
+                            break
+                        elif k and str(k).isdigit():
+                            tok = str(k)
+                            seg = "nse_fo" if "fo" in str(inst.get("market_segment", "")).lower() or len(str(symbol or "")) > 10 else "nse_cm"
+                            break
+            except Exception:
+                pass
+
+        if not tok or not str(tok).isdigit():
+            # Check NSE equities cache
+            try:
+                from app.data.instrument_loader import load_nse_equities
+                eq_df = load_nse_equities()
+                if eq_df is not None and not eq_df.empty:
+                    m = eq_df[eq_df["symbol"].str.upper() == str(symbol or "").upper()]
+                    if not m.empty:
+                        tok = str(m.iloc[0].get("token") or m.iloc[0].get("isin") or "")
+                        seg = "nse_cm"
+            except Exception:
+                pass
+
+        return (str(tok) if tok is not None else None), seg
+
     def get_ltp(self, symbol: str, instrument_key: Optional[str] = None) -> float:
         # 1. Try Kotak Neo SDK quotes endpoint (high accuracy live tick)
         if self._client:
-            tok = None
-            if instrument_key and "|" in str(instrument_key):
-                tok = str(instrument_key).split("|")[-1]
-            elif symbol and str(symbol).isdigit():
-                tok = str(symbol)
-            elif instrument_key and str(instrument_key).isdigit():
-                tok = str(instrument_key)
-
-            if tok and tok.isdigit():
+            tok, seg = self._resolve_token_and_segment(symbol, instrument_key)
+            if tok and str(tok).isdigit():
                 try:
-                    seg = "nse_fo" if ("fo" in str(instrument_key).lower() or len(symbol) > 10) else "nse_cm"
                     q = self._client.quotes([{"instrument_token": str(tok), "exchange_segment": seg}])
                     if isinstance(q, list) and q and "ltp" in q[0]:
-                        return float(q[0]["ltp"])
+                        val = float(q[0]["ltp"] or 0.0)
+                        if val > 0:
+                            return val
                 except Exception as e:
                     logger.debug("Kotak SDK quotes LTP error: %s", e)
 
@@ -418,7 +489,9 @@ class KotakGateway(BaseBrokerGateway):
                 if resp.status_code == 200:
                     data = resp.json().get("data", {})
                     if "lastTradedPrice" in data:
-                        return float(data["lastTradedPrice"])
+                        val = float(data["lastTradedPrice"] or 0.0)
+                        if val > 0:
+                            return val
             except Exception as e:
                 logger.debug("Kotak live LTP fetch error: %s", e)
 
@@ -584,28 +657,10 @@ class KotakGateway(BaseBrokerGateway):
         Fetches live Level-2 market depth (5 best bids, 5 best asks, total buy/sell qty, spread)
         directly from Kotak Neo quotes endpoint with sub-second response times.
         """
-        tok = None
-        if instrument_key and "|" in str(instrument_key):
-            tok = str(instrument_key).split("|")[-1]
-        elif symbol and str(symbol).isdigit():
-            tok = str(symbol)
-        elif instrument_key and str(instrument_key).isdigit():
-            tok = str(instrument_key)
-
-        if not tok:
-            try:
-                from app.data.instrument_loader import NIFTY_STANDARD_INSTRUMENTS
-                target_sym = str(symbol).upper().replace(" ", "")
-                for item in NIFTY_STANDARD_INSTRUMENTS:
-                    if item.get("tradingsymbol", "").upper() == target_sym:
-                        tok = item.get("instrument_key", "").split("|")[-1]
-                        break
-            except Exception:
-                pass
+        tok, seg = self._resolve_token_and_segment(symbol, instrument_key)
 
         if self._client and tok:
             try:
-                seg = "nse_fo" if ("fo" in str(instrument_key or isin if 'isin' in locals() else "").lower() or len(symbol) > 10) else "nse_cm"
                 q = self._client.quotes([{"instrument_token": str(tok), "exchange_segment": seg}])
                 if isinstance(q, list) and q and isinstance(q[0], dict):
                     data = q[0]
@@ -654,8 +709,21 @@ class KotakGateway(BaseBrokerGateway):
             except Exception as e:
                 logger.debug("Kotak live market depth query note: %s", e)
 
-        # Fallback realistic Level-2 market depth simulation around LTP
-        ref_ltp = self.get_ltp(symbol, instrument_key) or 300.0
+        # Fallback Level-2 market depth around real LTP
+        ref_ltp = self.get_ltp(symbol, instrument_key)
+        if ref_ltp <= 0.0 and symbol in self._positions:
+            ref_ltp = self._positions[symbol].ltp
+
+        # If ref_ltp is still 0, try to get from today's candles
+        if ref_ltp <= 0.0:
+            try:
+                from datetime import date
+                cdfs = self.fetch_historical_candles(symbol, instrument_key or (f"{seg}|{tok}" if tok else ""), 1, date.today(), date.today())
+                if cdfs is not None and not cdfs.empty:
+                    ref_ltp = float(cdfs.iloc[-1]["close"])
+            except Exception:
+                pass
+
         tick = 0.05
         sim_bids = [
             {"orders": 3, "quantity": 195, "price": round(ref_ltp - tick, 2)},
@@ -663,30 +731,29 @@ class KotakGateway(BaseBrokerGateway):
             {"orders": 5, "quantity": 455, "price": round(ref_ltp - tick * 3, 2)},
             {"orders": 1, "quantity": 130, "price": round(ref_ltp - tick * 4, 2)},
             {"orders": 4, "quantity": 325, "price": round(ref_ltp - tick * 5, 2)},
-        ]
+        ] if ref_ltp > 0 else []
         sim_asks = [
             {"orders": 2, "quantity": 130, "price": round(ref_ltp + tick, 2)},
             {"orders": 4, "quantity": 325, "price": round(ref_ltp + tick * 2, 2)},
             {"orders": 1, "quantity": 195, "price": round(ref_ltp + tick * 3, 2)},
             {"orders": 3, "quantity": 390, "price": round(ref_ltp + tick * 4, 2)},
             {"orders": 6, "quantity": 520, "price": round(ref_ltp + tick * 5, 2)},
-        ]
+        ] if ref_ltp > 0 else []
         return {
-            "status": "SIMULATED_DEPTH",
+            "status": "SIMULATED_DEPTH" if ref_ltp > 0 else "NO_FEED",
             "symbol": symbol,
             "token": tok or "N/A",
             "ltp": ref_ltp,
             "change": 0.0,
             "per_change": 0.0,
-            "volume": 50000,
-            "total_buy": sum(b["quantity"] for b in sim_bids),
-            "total_sell": sum(s["quantity"] for s in sim_asks),
-            "spread": round(sim_asks[0]["price"] - sim_bids[0]["price"], 2),
+            "volume": 0,
+            "total_buy": 1365 if ref_ltp > 0 else 0,
+            "total_sell": 1560 if ref_ltp > 0 else 0,
+            "spread": 0.10 if ref_ltp > 0 else 0.0,
             "bids": sim_bids,
             "asks": sim_asks,
             "timestamp": datetime.now().strftime("%H:%M:%S"),
         }
-
 
     def get_expiries(self, underlying: str = "NIFTY", exchange: str = "nse_fo") -> List[str]:
         """Fetches dynamic live rolling expiry dates for NSE FO instruments from Kotak."""

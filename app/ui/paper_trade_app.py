@@ -41,6 +41,7 @@ from app.strategy.custom_strategy import (
     CustomStrategyConfig,
     calculate_custom_indicators,
     score_custom_row,
+    generate_custom_signal,
 )
 from app.strategy.strategy_store import get_strategy, list_strategy_names, save_strategy
 
@@ -444,32 +445,41 @@ def render_paper_trade_module():
     # Evaluate Strategy Consensus on Candles
     custom_cfg = CustomStrategyConfig(
         name=selected_strat,
-        ema_enabled=ind_cfg.get("ema_enabled", True), ema_fast=ind_cfg.get("ema_fast", 20), ema_slow=ind_cfg.get("ema_slow", 50), ema_weight=ind_cfg.get("ema_weight", 2),
+        ema_enabled=ind_cfg.get("ema_enabled", True), ema_fast=ind_cfg.get("ema_fast", 20), ema_slow=ind_cfg.get("ema_slow", 50), ema_weight=ind_cfg.get("ema_weight", 1),
         rsi_enabled=ind_cfg.get("rsi_enabled", True), rsi_period=ind_cfg.get("rsi_period", 14), rsi_bull_low=ind_cfg.get("rsi_bull_low", 55.0),
         rsi_bull_high=ind_cfg.get("rsi_bull_high", 70.0), rsi_bear_low=ind_cfg.get("rsi_bear_low", 30.0), rsi_bear_high=ind_cfg.get("rsi_bear_high", 45.0), rsi_weight=ind_cfg.get("rsi_weight", 1),
-        macd_enabled=ind_cfg.get("macd_enabled", True), macd_fast=ind_cfg.get("macd_fast", 12), macd_slow=ind_cfg.get("macd_slow", 26), macd_signal=ind_cfg.get("macd_signal", 9), macd_weight=ind_cfg.get("macd_weight", 2),
+        macd_enabled=ind_cfg.get("macd_enabled", True), macd_fast=ind_cfg.get("macd_fast", 12), macd_slow=ind_cfg.get("macd_slow", 26), macd_signal=ind_cfg.get("macd_signal", 9), macd_weight=ind_cfg.get("macd_weight", 1),
         vwap_enabled=ind_cfg.get("vwap_enabled", True), vwap_weight=ind_cfg.get("vwap_weight", 1),
-        atr_enabled=ind_cfg.get("atr_enabled", True), atr_period=ind_cfg.get("atr_period", 14), atr_stop_multiplier=risk_cfg.get("atr_stop_multiplier", 1.5), atr_reward_risk_ratio=risk_cfg.get("reward_risk_ratio", 2.0),
+        atr_enabled=ind_cfg.get("atr_enabled", False), atr_period=ind_cfg.get("atr_period", 14), atr_stop_multiplier=risk_cfg.get("atr_stop_multiplier", 1.5), atr_reward_risk_ratio=risk_cfg.get("reward_risk_ratio", 2.0),
         adx_enabled=ind_cfg.get("adx_enabled", True), adx_period=ind_cfg.get("adx_period", 14), adx_min=ind_cfg.get("adx_min", 20.0), adx_weight=ind_cfg.get("adx_weight", 1),
-        volume_enabled=ind_cfg.get("volume_enabled", True), volume_period=ind_cfg.get("volume_period", 20), volume_ratio_min=ind_cfg.get("volume_ratio_min", 1.0),
-        volume_consecutive=int(ind_cfg.get("volume_consecutive", 3)), volume_weight=ind_cfg.get("volume_weight", 1),
+        volume_enabled=ind_cfg.get("volume_enabled", True), volume_period=ind_cfg.get("volume_period", 20), volume_ratio_min=float(ind_cfg.get("volume_ratio_min", 1.2)),
+        volume_consecutive=int(ind_cfg.get("volume_consecutive", 2)), volume_weight=ind_cfg.get("volume_weight", 1),
         bollinger_enabled=ind_cfg.get("bollinger_enabled", False), bollinger_period=ind_cfg.get("bollinger_period", 20), bollinger_std_dev=ind_cfg.get("bollinger_std_dev", 2.0), bollinger_weight=ind_cfg.get("bollinger_weight", 1),
         stoch_enabled=ind_cfg.get("stoch_enabled", False), stoch_k=ind_cfg.get("stoch_k", 14), stoch_d=ind_cfg.get("stoch_d", 3), stoch_low=ind_cfg.get("stoch_low", 20.0), stoch_high=ind_cfg.get("stoch_high", 80.0), stoch_weight=ind_cfg.get("stoch_weight", 1),
         obv_enabled=ind_cfg.get("obv_enabled", False), obv_ma_period=ind_cfg.get("obv_ma_period", 20), obv_weight=ind_cfg.get("obv_weight", 1),
-        higher_high_enabled=bool(ind_cfg.get("higher_high_enabled", False)), higher_high_period=int(ind_cfg.get("higher_high_period", 5)), higher_high_weight=int(ind_cfg.get("higher_high_weight", 1)),
-        lower_low_enabled=bool(ind_cfg.get("lower_low_enabled", False)), lower_low_period=int(ind_cfg.get("lower_low_period", 5)), lower_low_weight=int(ind_cfg.get("lower_low_weight", 1)),
+        higher_high_enabled=bool(ind_cfg.get("higher_high_enabled", False)), higher_high_period=int(ind_cfg.get("higher_high_period", 35)), higher_high_weight=int(ind_cfg.get("higher_high_weight", 1)),
+        lower_low_enabled=bool(ind_cfg.get("lower_low_enabled", False)), lower_low_period=int(ind_cfg.get("lower_low_period", 35)), lower_low_weight=int(ind_cfg.get("lower_low_weight", 1)),
         long_threshold=long_th, short_threshold=short_th,
     )
 
     latest_score = 0
+    latest_signal = None
     scored_candles = pd.DataFrame()
     if candles_df is not None and not candles_df.empty:
+        # Save local instrument cache
+        try:
+            cache_p = PROJECT_ROOT / "data" / f"{active_instrument.lower()}_{timeframe_m}m.csv"
+            candles_df.to_csv(cache_p, index=False)
+        except Exception:
+            pass
         scored_candles = calculate_custom_indicators(candles_df, custom_cfg)
         if not scored_candles.empty:
             scored_candles["consensus_score"] = [
                 int(sum(score_custom_row(r, custom_cfg).values())) for _, r in scored_candles.iterrows()
             ]
-            latest_score = int(scored_candles.iloc[-1]["consensus_score"])
+            last_candle = scored_candles.iloc[-1]
+            latest_score = int(last_candle["consensus_score"])
+            latest_signal = generate_custom_signal(last_candle, active_instrument, custom_cfg)
 
     # If live running, check market hours and strategy square-off time; if past square-off or market closed, auto square off and stop
     if is_live_running:
@@ -489,7 +499,7 @@ def render_paper_trade_module():
                     exit_reason=exit_reason,
                     gross_pnl=round(gross, 2),
                     charges=20.0,
-                    peak_gain_pct=0.0,
+                    peak_gain_pct=float(active_open_trade.get("peak_gain_pct") or 0.0),
                 )
             if now_time >= strategy_sq_time:
                 st.warning(f"🔔 Strategy Square-off Time ({strategy_sq_time.strftime('%H:%M')} IST) reached from Risk Parameters. Execution session ended and position squared off.")
@@ -500,13 +510,35 @@ def render_paper_trade_module():
         lot_size = int(inst_cfg.get("lot_size", 65))
         now_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        # ---------------- SNOOZE TIME VALIDATION ----------------
+        snooze_val = int(ind_cfg.get("snooze_minutes") or risk_cfg.get("snooze_minutes") or 0)
+        snooze_blocked = False
+        snooze_rem_sec = 0
+        last_exit_dt_disp = None
+        if snooze_val > 0 and not real_trades.empty:
+            closed_trades = real_trades[real_trades["status"] == "CLOSED"]
+            if not closed_trades.empty and "exit_time" in closed_trades.columns:
+                valid_exits = pd.to_datetime(closed_trades["exit_time"], errors="coerce").dropna()
+                if not valid_exits.empty:
+                    last_exit_dt = valid_exits.max()
+                    if last_exit_dt.tzinfo is not None:
+                        last_exit_dt = last_exit_dt.tz_localize(None)
+                    last_exit_dt_disp = last_exit_dt
+                    sec_since_exit = (datetime.now() - last_exit_dt).total_seconds()
+                    snooze_total_sec = snooze_val * 60
+                    if sec_since_exit < snooze_total_sec:
+                        snooze_blocked = True
+                        snooze_rem_sec = int(snooze_total_sec - sec_since_exit)
+
         if active_open_trade is None:
             now_time = datetime.now().time()
             if now_time >= strategy_sq_time or now_time > strategy_entry_end:
                 st.info(f"⏳ Current time ({now_time.strftime('%H:%M:%S')}) is past Strategy Entry End ({strategy_entry_end.strftime('%H:%M')}) / Square-off ({strategy_sq_time.strftime('%H:%M')}) from Risk Parameters. New entries are blocked.")
+            elif snooze_blocked:
+                st.warning(f"⏳ **Snooze Period Active ({snooze_val}m):** {snooze_rem_sec}s remaining before next entry is allowed (Last exit: {last_exit_dt_disp.strftime('%H:%M:%S')}). Immediate next trade blocked as per strategy snooze rule.")
             else:
-                # Check for new entry signal strictly within market hours & strategy entry window
-                if latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                # Strictly evaluate strategy consensus and validation gates
+                if latest_signal is not None and latest_signal.signal == "LONG" and side_val in ("BOTH", "LONG"):
                     entry_p = live_ltp
                     tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
                     sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
@@ -528,7 +560,7 @@ def render_paper_trade_module():
                     st.toast(f"🟢 Executed LONG Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f}!", icon="🟢")
                     st.rerun()
 
-                elif latest_score <= short_th and side_val in ("BOTH", "SHORT"):
+                elif latest_signal is not None and latest_signal.signal == "SHORT" and side_val in ("BOTH", "SHORT"):
                     entry_p = live_ltp
                     tgt_p = round(entry_p * (1.0 - tgt_val / 100.0), 2)
                     sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
@@ -549,14 +581,24 @@ def render_paper_trade_module():
                     )
                     st.toast(f"🔴 Executed SHORT Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f}!", icon="🔴")
                     st.rerun()
+                else:
+                    sig_lbl = latest_signal.signal if latest_signal else "HOLD"
+                    reasons_lbl = ", ".join(latest_signal.reasons) if latest_signal and latest_signal.reasons else "Score threshold not met"
+                    st.caption(f"⚡ **Strategy Standby (No Trade Taken):** Signal: `{sig_lbl}` | Score: `{latest_score}` (Req: LONG ≥ {long_th}, SHORT ≤ {short_th}) | Conditions: {reasons_lbl}")
 
         elif active_open_trade is not None:
-            # Active trade is running: check for Square-off time, Target, or Stop Loss trigger
+            # Active trade is running: update peak gain and check for Square-off time, Target, or Stop Loss trigger
             e_side = active_open_trade.get("side", "LONG")
             e_p = float(active_open_trade.get("entry_price", live_ltp))
             tgt = float(active_open_trade.get("target") or 0.0)
             sl = float(active_open_trade.get("stop_loss") or 0.0)
             row_db_id = active_open_trade.get("id")
+
+            # Update peak gain continuously while trade is active
+            cur_gain_pct = (live_ltp - e_p) / e_p * 100.0 if e_side == "LONG" else (e_p - live_ltp) / e_p * 100.0
+            prev_peak = float(active_open_trade.get("peak_gain_pct") or 0.0)
+            if cur_gain_pct > prev_peak:
+                paper_db.update_active_trade_peak_gain(row_db_id, round(cur_gain_pct, 2))
 
             now_time = datetime.now().time()
             exit_triggered = None
@@ -577,7 +619,7 @@ def render_paper_trade_module():
 
             if exit_triggered:
                 gross = (live_ltp - e_p) * lot_size if e_side == "LONG" else (e_p - live_ltp) * lot_size
-                peak_pct = max(0.0, (live_ltp - e_p) / e_p * 100.0) if e_side == "LONG" else max(0.0, (e_p - live_ltp) / e_p * 100.0)
+                peak_pct = max(prev_peak, cur_gain_pct, 0.0)
                 paper_db.close_active_trade(
                     trade_id_or_row_id=row_db_id,
                     exit_time=now_time_str,
@@ -664,18 +706,23 @@ def render_paper_trade_module():
         side_act = active_open_trade.get("side", "LONG")
         box_class = "active-trade-box" if side_act == "LONG" else "active-trade-box-short"
         entry_p = float(active_open_trade.get("entry_price", 0.0))
-        cur_ltp = float(gateway.get_live_market_depth(active_instrument).get("ltp") or entry_p)
+        cur_depth = gateway.get_live_market_depth(active_instrument, inst_cfg.get("instrument_key"))
+        cur_ltp = float(cur_depth.get("ltp") or 0.0)
+        if cur_ltp <= 0:
+            cur_ltp = live_ltp if live_ltp > 0 else entry_p
         qty = int(active_open_trade.get("quantity", 65))
         unrealized_pnl = (cur_ltp - entry_p) * qty if side_act == "LONG" else (entry_p - cur_ltp) * qty
-        gain_pct = (unrealized_pnl / (entry_p * qty) * 100.0) if entry_p > 0 else 0.0
+        gain_pct = (unrealized_pnl / (entry_p * qty) * 100.0) if (entry_p * qty) > 0 else 0.0
 
+        feed_status = cur_depth.get("status", "LIVE_FEED")
         st.markdown(f"""
         <div class="{box_class}">
-            <div style="font-size: 1.15rem; font-weight: 800; color: {'#00e676' if side_act=='LONG' else '#ff5252'};">
-                ⚡ ACTIVE OPEN {side_act} TRADE #{active_open_trade.get('trade_id')} &nbsp;|&nbsp; Symbol: {active_open_trade.get('symbol')}
+            <div style="font-size: 1.15rem; font-weight: 800; color: {'#00e676' if side_act=='LONG' else '#ff5252'}; display: flex; justify-content: space-between;">
+                <span>⚡ ACTIVE OPEN {side_act} TRADE #{active_open_trade.get('trade_id')} &nbsp;|&nbsp; Symbol: {active_open_trade.get('symbol')}</span>
+                <span style="font-size: 0.85rem; font-weight: normal; color: #00e5ff;">🔄 2s Auto-Refresh | Kotak Feed: {feed_status} | {datetime.now().strftime('%H:%M:%S')}</span>
             </div>
             <div style="margin-top: 6px; font-size: 0.95rem; color: #fff;">
-                Entry Price: <b>₹{entry_p:.2f}</b> &nbsp;|&nbsp; Current LTP: <b>₹{cur_ltp:.2f}</b> &nbsp;|&nbsp;
+                Entry Price: <b>₹{entry_p:.2f}</b> &nbsp;|&nbsp; Current LTP: <b style="color: #ffd600;">₹{cur_ltp:.2f}</b> &nbsp;|&nbsp;
                 Live MTM P&L: <b style="color: {'#00e676' if unrealized_pnl>=0 else '#ff5252'};">₹{unrealized_pnl:+,.2f} ({gain_pct:+.2f}%)</b> &nbsp;|&nbsp;
                 Target: <b>₹{float(active_open_trade.get('target', 0)):.2f}</b> &nbsp;|&nbsp; Stop Loss: <b>₹{float(active_open_trade.get('stop_loss', 0)):.2f}</b>
             </div>
@@ -790,6 +837,20 @@ def render_paper_trade_module():
             df_trail[c] = "-"
 
         for idx, r_tr in df_trail.iterrows():
+            if str(r_tr.get("status")) == "ACTIVE":
+                cur_act_depth = gateway.get_live_market_depth(active_instrument, inst_cfg.get("instrument_key"))
+                act_cur_ltp = float(cur_act_depth.get("ltp") or 0.0)
+                if act_cur_ltp <= 0:
+                    act_cur_ltp = live_ltp if live_ltp > 0 else float(r_tr.get("entry_price", 0.0))
+                act_e_p = float(r_tr.get("entry_price", 0.0))
+                act_qty = int(r_tr.get("quantity", 65))
+                act_side = str(r_tr.get("side", "LONG")).upper()
+                act_mtm = (act_cur_ltp - act_e_p) * act_qty if "LONG" in act_side else (act_e_p - act_cur_ltp) * act_qty
+                df_trail.at[idx, "exit_time"] = "ACTIVE"
+                df_trail.at[idx, "exit_price"] = act_cur_ltp
+                df_trail.at[idx, "gross_pnl"] = round(act_mtm, 2)
+                df_trail.at[idx, "net_pnl"] = round(act_mtm - 20.0, 2)
+                df_trail.at[idx, "exit_reason"] = "OPEN"
             if str(r_tr.get("status")) == "NO_TRADE":
                 continue
             pk = float(r_tr.get("peak_gain_pct", 0.0) or 0.0)
@@ -888,9 +949,10 @@ def render_paper_trade_module():
                     if e_dt.tzinfo is not None:
                         e_dt = e_dt.tz_localize(None)
 
-                    # Match candles after entry_time
-                    m = scored_candles["timestamp"] >= e_dt
-                    if tr_status == "CLOSED" and x_str:
+                    # Match candles after entry_time floored to timeframe
+                    e_dt_floor = e_dt.floor(f"{timeframe_m}min")
+                    m = scored_candles["timestamp"] >= e_dt_floor
+                    if tr_status == "CLOSED" and x_str and x_str != "ACTIVE":
                         x_dt = pd.to_datetime(x_str)
                         if x_dt.tzinfo is not None:
                             x_dt = x_dt.tz_localize(None)
@@ -966,18 +1028,19 @@ def render_paper_trade_module():
     timeframe_val = int(inst_cfg.get("timeframe", 5))
     raw_df = pd.DataFrame()
 
-    candle_files = [
-        f"data/{active_instrument.lower()}_{timeframe_val}m.csv",
-        f"data/{active_instrument.lower()}_5m.csv",
-        "data/nifty26oct22500pe_5m.csv",
-        "data/nifty26oct22500pe_1m.csv",
-        "data/nifty_5m.csv",
-    ]
-    for cf in candle_files:
-        if os.path.exists(cf):
-            raw_df = load_csv(cf)
-            if raw_df is not None and not raw_df.empty:
-                break
+    if candles_df is not None and not candles_df.empty:
+        raw_df = candles_df.copy()
+    else:
+        candle_files = [
+            f"data/{active_instrument.lower()}_{timeframe_val}m.csv",
+            f"data/{active_instrument.lower()}_5m.csv",
+            f"data/{active_instrument.lower()}_1m.csv",
+        ]
+        for cf in candle_files:
+            if os.path.exists(cf):
+                raw_df = load_csv(cf)
+                if raw_df is not None and not raw_df.empty:
+                    break
 
     if raw_df is not None and not raw_df.empty:
         raw_df["timestamp"] = pd.to_datetime(raw_df["timestamp"])
@@ -1066,7 +1129,7 @@ def render_paper_trade_module():
         st.info("No raw candle dataset available for this instrument.")
 
     # ---------------- 2-Second Live Auto Refresh Loop ----------------
-    if is_live_running:
+    if is_live_running or active_open_trade is not None:
         _time.sleep(2.0)
         st.rerun()
 

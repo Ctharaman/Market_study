@@ -1,3 +1,4 @@
+from pathlib import Path
 import logging
 import os
 import sqlite3
@@ -7,7 +8,8 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DB_PATH = "data/live_trading.db"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_DB_PATH = str(PROJECT_ROOT / "data" / "live_trading.db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS live_sessions (
@@ -359,6 +361,15 @@ class LiveTradeDatabase:
                 ),
             )
             return cur.lastrowid
+
+    def update_active_trade_peak_gain(self, trade_id_or_row_id: Any, peak_gain_pct: float) -> bool:
+        """Updates peak gain percentage for an active live trade in real time."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE live_trades SET peak_gain_pct = ? WHERE (id = ? OR trade_id = ?) AND status = 'ACTIVE'",
+                (float(peak_gain_pct), trade_id_or_row_id, trade_id_or_row_id),
+            )
+        return True
 
     def close_active_trade(
         self,
