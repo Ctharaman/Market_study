@@ -2273,7 +2273,7 @@
     "name": "NIFTY26O1922800PE_BACKTEST_V2C330_1130PM",
     "description": "User strategy: NIFTY26O1922800PE_BACKTEST_V2C330_1130PM",
     "created_at": "2026-10-19 20:35:17",
-    "updated_at": "2026-10-19 21:34:37",
+    "updated_at": "2026-10-19 21:56:13",
     "indicators": {
       "ema_enabled": true,
       "ema_fast": 20,
@@ -2343,7 +2343,7 @@
       "max_open_positions": 3,
       "max_exposure_pct": 1.0,
       "max_quantity": 5000,
-      "max_consecutive_losses": 2,
+      "max_consecutive_losses": 3,
       "lot_size": 65,
       "tick_size": 0.05,
       "trade_side": "LONG",
@@ -2370,14 +2370,14 @@
     },
     "instrument": {
       "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
-      "symbol": "NIFTY26O1922800PE",
-      "isin": "47154",
-      "equity_name": "NIFTY 19-OCT-2026 22800 PE",
-      "instrument_key": "nse_fo|47154",
+      "symbol": "NIFTY26O1922900PE",
+      "isin": "47158",
+      "equity_name": "NIFTY 19-OCT-2026 22900 PE",
+      "instrument_key": "nse_fo|47158",
       "underlying": "NIFTY",
       "expiry": "2026-10-19",
       "option_type": "PE (Put)",
-      "strike": "22800",
+      "strike": "22900",
       "start_date": "2026-10-19",
       "end_date": "2026-10-19",
       "timeframe": 1,
@@ -2475,7 +2475,8 @@
       "trail_beyond_target": false,
       "entry_start": "09:20",
       "entry_end": "15:00",
-      "square_off_time": "15:15"
+      "square_off_time": "15:15",
+      "max_trades_per_day": 3
     },
     "cost": {
       "cost_mode": "FLAT_PER_ORDER",
