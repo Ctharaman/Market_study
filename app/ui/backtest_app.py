@@ -548,6 +548,7 @@ def render_backtest_module():
                     "max_exposure_pct": 1.0,
                     "max_quantity": 5_000,
                     "max_consecutive_losses": 3,
+                    "max_trades_per_day": 3,
                     "lot_size": 1,
                     "tick_size": 0.05,
                     "trade_side": "BOTH",
@@ -900,6 +901,7 @@ def render_backtest_module():
                 max_exposure_pct=float(risk_inp["max_exposure_pct"]),
                 max_quantity=int(risk_inp["max_quantity"]),
                 max_consecutive_losses=int(risk_inp["max_consecutive_losses"]),
+                max_trades_per_day=int(risk_inp.get("max_trades_per_day", 3)),
                 lot_size=int(risk_inp["lot_size"]),
                 tick_size=float(risk_inp["tick_size"]),
                 trade_side=trade_side,
@@ -1580,10 +1582,11 @@ def render_backtest_module():
             risk["max_exposure_pct"] = rk5.number_input("Max Exposure Ratio (1.0 = 100%)", min_value=0.1, max_value=5.0, value=float(risk["max_exposure_pct"]), step=0.1)
             risk["max_quantity"] = rk6.number_input("Max Order Quantity (Shares)", min_value=1, max_value=50_000, value=int(risk["max_quantity"]), step=500)
 
-            rk7, rk8, rk9 = st.columns(3)
-            risk["max_consecutive_losses"] = rk7.number_input("Max Consecutive Losses", min_value=1, max_value=10, value=int(risk["max_consecutive_losses"]))
-            risk["lot_size"] = rk8.number_input("Lot Size", min_value=1, max_value=1000, value=int(risk["lot_size"]))
-            risk["tick_size"] = rk9.number_input("Tick Size (₹)", min_value=0.01, max_value=1.0, value=float(risk["tick_size"]), step=0.05)
+            rk7, rk8, rk9, rk10 = st.columns(4)
+            risk["max_consecutive_losses"] = rk7.number_input("Max Consecutive Losses", min_value=1, max_value=10, value=int(risk.get("max_consecutive_losses", 3)))
+            risk["max_trades_per_day"] = rk8.number_input("Max Trades Per Day", min_value=1, max_value=20, value=int(risk.get("max_trades_per_day", 3)), help="Total maximum trades allowed per day (wins + losses). Trading halts once reached.")
+            risk["lot_size"] = rk9.number_input("Lot Size", min_value=1, max_value=1000, value=int(risk["lot_size"]))
+            risk["tick_size"] = rk10.number_input("Tick Size (₹)", min_value=0.01, max_value=1.0, value=float(risk["tick_size"]), step=0.05)
 
             st.markdown("##### ATR Stop-Loss & Target Sizing (from RiskConfig)")
             st.info(f"🎯 **Fixed Levels Active:** Fixed Target = **{ind.get('fixed_target_pct', 3)}%** | Fixed Stoploss = **{ind.get('fixed_stoploss_pct', 2)}%** (configured under Technical Indicators tab)")

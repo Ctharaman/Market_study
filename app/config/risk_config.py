@@ -78,6 +78,10 @@ class RiskConfig:
     # Enforced: nothing. Must be >= 1 (0 blocks every trade).
     # Suggested: 2 to 5.
 
+    max_trades_per_day: int = 3
+    # Max total trades allowed per day (wins + losses). Trading stops once reached.
+    # Enforced: >= 1. Suggested: 1 to 10.
+
     # ---- Position limits ----
     max_open_positions: int = 3
     # Max simultaneous open positions.
@@ -155,6 +159,8 @@ class RiskConfig:
             raise ValueError("snooze_minutes must be >= 0")
         if self.max_consecutive_losses < 1:
             raise ValueError("max_consecutive_losses must be >= 1")
+        if self.max_trades_per_day < 1:
+            raise ValueError("max_trades_per_day must be >= 1")
         if not (0 <= self.cash_buffer_pct < 1):
             raise ValueError("cash_buffer_pct must be in [0, 1)")
 

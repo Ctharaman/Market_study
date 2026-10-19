@@ -83,6 +83,7 @@ class Backtester:
         self.pending = None           # (RiskDecision, Signal, regime) waiting for next open
         self.daily_pnl = 0.0
         self.consecutive_losses = 0
+        self.daily_trades = 0
         self.current_day = None
         self.last_exit_time = None
         self.signal_counts = Counter()
@@ -109,6 +110,7 @@ class Backtester:
         self.pending = None
         self.daily_pnl = 0.0
         self.consecutive_losses = 0
+        self.daily_trades = 0
         self.last_exit_time = None
         self.risk.reset_for_new_day()
         self.current_day = ts.date()
@@ -156,6 +158,7 @@ class Backtester:
 
         state = PortfolioState(open_positions=[], daily_pnl=self.daily_pnl,
                                consecutive_losses=self.consecutive_losses,
+                               daily_trades=self.daily_trades,
                                last_exit_time=self.last_exit_time)
         decision = self.risk.evaluate(signal, state)
         if decision.approved:
@@ -193,6 +196,7 @@ class Backtester:
             trough_price=fill,
             trailing_active=False,
         )
+        self.daily_trades += 1
 
     def _fill_pending(self, row: pd.Series) -> None:
         decision, signal, regime = self.pending
@@ -222,6 +226,7 @@ class Backtester:
             trough_price=fill,
             trailing_active=False,
         )
+        self.daily_trades += 1
 
     # ---------- exits ----------
     def _check_stop_target(self, row: pd.Series) -> None:

@@ -460,6 +460,23 @@ def generate_custom_signal(row: pd.Series, symbol: str, cfg: CustomStrategyConfi
 
     reasons = [f"{name}: {pts:+d}" for name, pts in components.items() if pts != 0]
 
+    # Mandatory VWAP Confirmation Gate:
+    # When VWAP is enabled:
+    # - LONG trades REQUIRE current candle close > vwap
+    # - SHORT trades REQUIRE current candle close < vwap
+    if cfg.vwap_enabled:
+        c_price = row.get("close")
+        v_price = row.get("vwap")
+        if c_price is not None and v_price is not None and pd.notna(c_price) and pd.notna(v_price):
+            c_val = float(c_price)
+            v_val = float(v_price)
+            if decision == "LONG" and c_val <= v_val:
+                decision = "HOLD"
+                reasons.append(f"VWAP: close ({c_val:.2f}) not above vwap ({v_val:.2f})")
+            elif decision == "SHORT" and c_val >= v_val:
+                decision = "HOLD"
+                reasons.append(f"VWAP: close ({c_val:.2f}) not below vwap ({v_val:.2f})")
+
     # Mandatory Volume Confirmation Trend Gate:
     # When Volume Indicator is enabled and volume trend columns are computed:
     # - LONG trades REQUIRE volume_trend_bullish == True (all consecutive candles close > prev close and volume >= min MA ratio)

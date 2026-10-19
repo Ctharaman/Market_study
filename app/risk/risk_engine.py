@@ -19,6 +19,7 @@ class PortfolioState:
     open_positions: list = field(default_factory=list)
     daily_pnl: float = 0.0              # realized only for now; negative = loss
     consecutive_losses: int = 0
+    daily_trades: int = 0
     available_cash: Optional[float] = None   # None = don't limit by cash (backtester)
     last_exit_time: Optional[object] = None  # timestamp of previous trade exit for snooze cooldown
 
@@ -110,6 +111,10 @@ class RiskEngine:
         ts = signal.timestamp
         if not (cfg.entry_start <= ts.time() <= cfg.entry_end):
             return self._reject(decision, f"outside entry hours ({ts.time()})")
+
+        max_daily_tr = getattr(cfg, "max_trades_per_day", 3)
+        if max_daily_tr is not None and max_daily_tr > 0 and state.daily_trades >= max_daily_tr:
+            return self._reject(decision, f"max daily trades reached ({state.daily_trades}/{max_daily_tr})")
 
         if state.consecutive_losses >= cfg.max_consecutive_losses:
             return self._reject(decision, f"{state.consecutive_losses} consecutive losses")

@@ -1819,3 +1819,108 @@ def test_trade_audit_trail_column_sequence():
     # Verify values
     assert trades.loc[0, "nifty_spot_price"] == 23100.0
     assert trades.loc[0, "execution_time_sec"] == "14:25:01 sec"
+
+
+def test_max_trades_per_day_enforcement():
+    from app.config.risk_config import RiskConfig
+    from app.risk.risk_engine import RiskEngine, PortfolioState
+    from app.strategy.signal_engine import Signal
+    import pandas as pd
+
+    cfg = RiskConfig(max_trades_per_day=3, max_consecutive_losses=3)
+    engine = RiskEngine(cfg)
+
+    sig = Signal(
+        symbol="NIFTY",
+        timestamp=pd.Timestamp("2026-10-19 10:00:00"),
+        signal="LONG",
+        score=2,
+        max_score=8,
+        confidence=0.5,
+        strategy_version="test",
+        indicators={"close": 23000.0, "atr": 20.0},
+    )
+
+    def make_sig(t_str):
+        return Signal(
+            symbol="NIFTY",
+            timestamp=pd.Timestamp(t_str),
+            signal="LONG",
+            score=2,
+            max_score=8,
+            confidence=0.5,
+            strategy_version="test",
+            indicators={"close": 23000.0, "atr": 20.0},
+        )
+
+    # 1st trade: daily_trades = 0 -> approved
+    d0 = engine.evaluate(make_sig("2026-10-19 10:00:00"), PortfolioState(daily_trades=0))
+    assert d0.approved is True
+
+    # 2nd trade: daily_trades = 1 -> approved
+    d1 = engine.evaluate(make_sig("2026-10-19 10:15:00"), PortfolioState(daily_trades=1))
+    assert d1.approved is True
+
+    # 3rd trade: daily_trades = 2 -> approved
+    d2 = engine.evaluate(make_sig("2026-10-19 10:30:00"), PortfolioState(daily_trades=2))
+    assert d2.approved is True
+
+    # 4th trade: daily_trades = 3 -> REJECTED (max daily trades reached)
+    d3 = engine.evaluate(make_sig("2026-10-19 10:45:00"), PortfolioState(daily_trades=3))
+    assert d3.approved is False
+    assert "max daily trades reached" in d3.rejection_reason
+
+
+def test_mandatory_vwap_confirmation_gate():
+    from app.strategy.custom_strategy import CustomStrategyConfig, generate_custom_signal
+    import pandas as pd
+
+    cfg = CustomStrategyConfig(
+        name="test_vwap_gate",
+        vwap_enabled=True,
+        vwap_weight=1,
+        rsi_enabled=True,
+        rsi_weight=1,
+        macd_enabled=True,
+        macd_weight=1,
+        long_threshold=1,
+        short_threshold=-1,
+    )
+
+    # Candle where RSI and MACD are bullish (+2), but Close (7.20) < VWAP (9.44) (like 2026-10-19 11:33:00)
+    row_below_vwap = pd.Series({
+        "timestamp": pd.Timestamp("2026-10-19 11:33:00"),
+        "open": 7.0,
+        "high": 7.5,
+        "low": 6.8,
+        "close": 7.20,
+        "vwap": 9.44,
+        "rsi14": 60.0,
+        "macd": 0.5,
+        "macd_signal": 0.2,
+        "macd_hist": 0.3,
+        "atr14": 0.5,
+    })
+
+    sig = generate_custom_signal(row_below_vwap, "NIFTY26O1922800PE", cfg)
+    # Total score is positive (rsi +1, macd +1, vwap -1 = net +1 >= threshold 1), but VWAP gate forces HOLD
+    assert sig.signal == "HOLD"
+    assert any("VWAP: close (7.20) not above vwap (9.44)" in r for r in sig.reasons)
+
+    # Candle where Close (11.26) > VWAP (9.42)
+    row_above_vwap = pd.Series({
+        "timestamp": pd.Timestamp("2026-10-19 11:38:00"),
+        "open": 10.5,
+        "high": 11.5,
+        "low": 10.2,
+        "close": 11.26,
+        "vwap": 9.42,
+        "rsi14": 65.0,
+        "macd": 0.8,
+        "macd_signal": 0.3,
+        "macd_hist": 0.5,
+        "atr14": 0.6,
+    })
+
+    sig_above = generate_custom_signal(row_above_vwap, "NIFTY26O1922800PE", cfg)
+    assert sig_above.signal == "LONG"

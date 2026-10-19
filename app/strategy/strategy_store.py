@@ -44,6 +44,7 @@ DEFAULT_TEMPLATES = {
             "max_exposure_pct": 1.0,
             "max_quantity": 5000,
             "max_consecutive_losses": 3,
+            "max_trades_per_day": 3,
             "lot_size": 1,
             "tick_size": 0.05,
             "trade_side": "BOTH",
@@ -118,6 +119,7 @@ DEFAULT_TEMPLATES = {
             "max_exposure_pct": 1.0,
             "max_quantity": 5000,
             "max_consecutive_losses": 3,
+            "max_trades_per_day": 3,
             "lot_size": 1,
             "tick_size": 0.05,
             "trade_side": "BOTH",
@@ -192,6 +194,7 @@ DEFAULT_TEMPLATES = {
             "max_exposure_pct": 1.0,
             "max_quantity": 5000,
             "max_consecutive_losses": 3,
+            "max_trades_per_day": 3,
             "lot_size": 1,
             "tick_size": 0.05,
             "trade_side": "BOTH",
@@ -266,6 +269,7 @@ DEFAULT_TEMPLATES = {
             "max_exposure_pct": 1.0,
             "max_quantity": 5000,
             "max_consecutive_losses": 3,
+            "max_trades_per_day": 3,
             "lot_size": 1,
             "tick_size": 0.05,
             "trade_side": "BOTH",
@@ -340,6 +344,7 @@ DEFAULT_TEMPLATES = {
             "max_exposure_pct": 1.0,
             "max_quantity": 5000,
             "max_consecutive_losses": 3,
+            "max_trades_per_day": 3,
             "lot_size": 1,
             "tick_size": 0.05,
             "trade_side": "BOTH",
@@ -465,7 +470,10 @@ def save_all_strategies(strategies: Dict[str, dict]) -> bool:
 def get_strategy(name: str) -> Optional[dict]:
     """Retrieves a single strategy by name."""
     all_strats = load_all_strategies()
-    return all_strats.get(name)
+    strat = all_strats.get(name)
+    if strat and isinstance(strat.get("risk"), dict):
+        strat["risk"].setdefault("max_trades_per_day", 3)
+    return strat
 
 
 def save_strategy(

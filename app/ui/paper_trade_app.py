@@ -601,8 +601,14 @@ def render_paper_trade_module():
 
         if active_open_trade is None:
             now_time = datetime.now().time()
+            max_daily_tr = int(risk_cfg.get("max_trades_per_day", 3))
+            today_real_trades = real_trades[real_trades["session_date"] == today_str] if (not real_trades.empty and "session_date" in real_trades.columns) else real_trades
+            trades_today_cnt = len(today_real_trades) if not today_real_trades.empty else 0
+
             if now_time >= strategy_sq_time or now_time > strategy_entry_end:
                 st.info(f"⏳ Current time ({now_time.strftime('%H:%M:%S')}) is past Strategy Entry End ({strategy_entry_end.strftime('%H:%M')}) / Square-off ({strategy_sq_time.strftime('%H:%M')}) from Risk Parameters. New entries are blocked.")
+            elif trades_today_cnt >= max_daily_tr:
+                st.error(f"🛑 **Risk Parameter Limit:** Max Trades Per Day ({max_daily_tr}) reached for today ({trades_today_cnt}/{max_daily_tr} trades executed). New entries blocked.")
             elif snooze_blocked:
                 st.warning(f"⏳ **Snooze Period Active ({snooze_val}m):** {snooze_rem_sec}s remaining before next entry is allowed (Last exit: {last_exit_dt_disp.strftime('%H:%M:%S')}). Immediate next trade blocked as per strategy snooze rule.")
             else:

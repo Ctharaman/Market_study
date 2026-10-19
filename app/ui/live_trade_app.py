@@ -632,6 +632,8 @@ def render_live_trade_module():
         # ---------------- RISK PARAMETERS CHECK AGAINST KOTAK LIVE API ----------------
         max_open_pos = int(risk_cfg.get("max_open_positions", 3))
         cur_open_pos = gw.get_open_positions_count()
+        max_daily_tr = int(risk_cfg.get("max_trades_per_day", 3))
+        total_trades_today = len(real_trades) if not real_trades.empty else 0
         max_losses_today = int(risk_cfg.get("max_consecutive_losses", 3))
         loss_trades_today = gw.get_loss_trades_today()
         max_daily_loss = float(risk_cfg.get("max_daily_loss", 2000.0))
@@ -640,6 +642,9 @@ def render_live_trade_module():
         risk_blocked = False
         if cur_open_pos >= max_open_pos and active_open_trade is None:
             st.warning(f"⚠️ **Risk Parameter Limit:** Max Open Positions ({max_open_pos}) reached on Kotak Live API. New entries blocked.")
+            risk_blocked = True
+        elif total_trades_today >= max_daily_tr and active_open_trade is None:
+            st.error(f"🛑 **Risk Parameter Limit:** Max Trades Per Day ({max_daily_tr}) reached today ({total_trades_today}/{max_daily_tr} trades executed). New entries blocked.")
             risk_blocked = True
         elif loss_trades_today >= max_losses_today and active_open_trade is None:
             st.error(f"🛑 **Risk Parameter Limit:** Max Consecutive Losses ({max_losses_today}) reached on Kotak Live API today. New entries blocked.")
