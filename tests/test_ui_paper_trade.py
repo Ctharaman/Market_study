@@ -252,3 +252,62 @@ def test_once_per_candle_evaluation_guard():
     else:
         is_new_bar_close = False
     assert is_new_bar_close is False  # Does NOT re-trigger! Only 2s chart & MTM monitoring!
+
+
+def test_paper_trade_audit_trail_column_sequence_and_spot_resolution(temp_paper_db):
+    from app.ui.backtest_app import format_execution_time_sec, resolve_nifty_spot_price
+    import pandas as pd
+
+    today_str = str(date.today())
+    tid = 5099
+    row_id = temp_paper_db.save_active_trade(
+        strategy_name="TEST_SPOT_STRAT",
+        symbol="NIFTY26O1923100CE",
+        session_date=today_str,
+        trade_id=tid,
+        side="LONG",
+        quantity=65,
+        entry_time=f"{today_str} 14:25:01",
+        entry_price=120.50,
+        stop_loss=108.0,
+        target=145.0,
+        score=6,
+        regime="TRENDING",
+        nifty_spot_price=23115.50,
+    )
+    assert row_id > 0
+
+    trades_list = temp_paper_db.get_accumulated_trades_for_strategy("TEST_SPOT_STRAT", max_days=30)
+    assert len(trades_list) == 1
+    t = trades_list[0]
+    assert t["nifty_spot_price"] == 23115.50
+
+    # Build df_trail exactly as paper_trade_app does
+    df_trail = pd.DataFrame(trades_list)
+    df_trail["Margin used"] = (df_trail["quantity"] * df_trail["entry_price"]).round(2)
+    df_trail["execution_time_sec"] = df_trail["entry_time"].apply(format_execution_time_sec)
+
+    cols_wanted = [
+        "Display_ID", "side", "regime", "Calculated_Score", "session_date", "entry_time", "exit_time",
+        "quantity", "nifty_spot_price", "entry_price", "execution_time_sec", "Margin used", "peak_gain",
+        "5%", "10%", "15%", "20%", "25%", "30%",
+        "exit_price", "stop_loss", "target",
+        "exit_reason", "gross_pnl", "charges", "net_pnl", "status",
+    ]
+    display_cols = [c for c in cols_wanted if c in df_trail.columns]
+
+    assert "nifty_spot_price" in display_cols
+    assert "execution_time_sec" in display_cols
+
+    idx_qty = display_cols.index("quantity")
+    idx_spot = display_cols.index("nifty_spot_price")
+    idx_entry = display_cols.index("entry_price")
+    idx_exec = display_cols.index("execution_time_sec")
+    idx_margin = display_cols.index("Margin used")
+
+    assert idx_spot == idx_entry - 1, "nifty_spot_price must be immediately before entry_price"
+    assert idx_exec == idx_entry + 1, "execution_time_sec must be immediately after entry_price"
+    assert idx_qty < idx_spot < idx_entry < idx_exec < idx_margin
+
+    assert df_trail.loc[0, "nifty_spot_price"] == 23115.50
+    assert df_trail.loc[0, "execution_time_sec"] == "14:25:01 sec"

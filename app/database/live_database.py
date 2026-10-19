@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS live_trades (
     status TEXT DEFAULT 'CLOSED',
     regime TEXT DEFAULT 'TRENDING',
     peak_gain_pct REAL DEFAULT 0.0,
+    nifty_spot_price REAL,
     FOREIGN KEY(session_id) REFERENCES live_sessions(id) ON DELETE CASCADE
 );
 
@@ -97,6 +98,7 @@ class LiveTradeDatabase:
                 ("status", "TEXT DEFAULT 'CLOSED'"),
                 ("regime", "TEXT DEFAULT 'TRENDING'"),
                 ("peak_gain_pct", "REAL DEFAULT 0.0"),
+                ("nifty_spot_price", "REAL"),
             ]:
                 try:
                     conn.execute(f"ALTER TABLE live_trades ADD COLUMN {col} {col_def}")
@@ -329,6 +331,7 @@ class LiveTradeDatabase:
         regime: str = "TRENDING",
         gateway: str = "KOTAK",
         session_id: Optional[int] = None,
+        nifty_spot_price: Optional[float] = None,
     ) -> int:
         """Persists a newly opened active live trade."""
         with self._get_connection() as conn:
@@ -339,8 +342,8 @@ class LiveTradeDatabase:
                     session_id, gateway, strategy_name, symbol, session_date, trade_id,
                     side, quantity, signal_time, entry_time, entry_price, exit_time, exit_price,
                     exit_reason, gross_pnl, charges, net_pnl, stop_loss, target, score,
-                    status, regime, peak_gain_pct
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0.0, 'OPEN', 0.0, 20.0, -20.0, ?, ?, ?, 'ACTIVE', ?, 0.0)
+                    status, regime, peak_gain_pct, nifty_spot_price
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0.0, 'OPEN', 0.0, 20.0, -20.0, ?, ?, ?, 'ACTIVE', ?, 0.0, ?)
                 """,
                 (
                     session_id,
@@ -358,6 +361,7 @@ class LiveTradeDatabase:
                     target,
                     score,
                     regime,
+                    nifty_spot_price,
                 ),
             )
             return cur.lastrowid

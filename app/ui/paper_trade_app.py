@@ -44,6 +44,11 @@ from app.strategy.custom_strategy import (
     generate_custom_signal,
 )
 from app.strategy.strategy_store import get_strategy, list_strategy_names, save_strategy
+from app.ui.backtest_app import (
+    format_execution_time_sec,
+    load_nifty_spot_historical,
+    resolve_nifty_spot_price,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -619,6 +624,8 @@ def render_paper_trade_module():
                         tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
                         sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
                         next_tid = 5000 + len(real_trades) + 1
+                        spot_df_candles = load_nifty_spot_historical()
+                        curr_spot = resolve_nifty_spot_price(now_time_str, active_instrument, entry_p, spot_df_candles, scored_candles)
                         paper_db.save_active_trade(
                             strategy_name=selected_strat,
                             symbol=active_instrument,
@@ -632,6 +639,7 @@ def render_paper_trade_module():
                             target=tgt_p,
                             score=latest_score,
                             regime="TRENDING",
+                            nifty_spot_price=curr_spot,
                         )
                         st.toast(f"🟢 Executed LONG Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f} on {signal_bar_close_str} candle close!", icon="🟢")
                         st.rerun()
@@ -641,6 +649,8 @@ def render_paper_trade_module():
                         tgt_p = round(entry_p * (1.0 - tgt_val / 100.0), 2)
                         sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
                         next_tid = 5000 + len(real_trades) + 1
+                        spot_df_candles = load_nifty_spot_historical()
+                        curr_spot = resolve_nifty_spot_price(now_time_str, active_instrument, entry_p, spot_df_candles, scored_candles)
                         paper_db.save_active_trade(
                             strategy_name=selected_strat,
                             symbol=active_instrument,
@@ -654,6 +664,7 @@ def render_paper_trade_module():
                             target=tgt_p,
                             score=latest_score,
                             regime="TRENDING",
+                            nifty_spot_price=curr_spot,
                         )
                         st.toast(f"🔴 Executed SHORT Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f} on {signal_bar_close_str} candle close!", icon="🔴")
                         st.rerun()
@@ -908,6 +919,30 @@ def render_paper_trade_module():
         if "quantity" in df_trail.columns and "entry_price" in df_trail.columns:
             df_trail["Margin used"] = (df_trail["quantity"] * df_trail["entry_price"]).round(2)
 
+        # ---------------- NIFTY Spot Price & Exact Execution Time in Seconds ----------------
+        spot_df_candles = load_nifty_spot_historical()
+        active_sym = active_instrument or st.session_state.get("symbol", "NIFTY")
+
+        def get_paper_spot(row):
+            existing = row.get("nifty_spot_price")
+            if existing is not None and not pd.isna(existing) and float(existing or 0) > 0:
+                return round(float(existing), 2)
+            e_t = row.get("entry_time")
+            sym = row.get("symbol") or active_sym
+            e_p = float(row.get("entry_price", 0.0) or 0.0)
+            return resolve_nifty_spot_price(e_t, sym, e_p, spot_df_candles, scored_candles)
+
+        if "nifty_spot_price" not in df_trail.columns:
+            df_trail["nifty_spot_price"] = df_trail.apply(get_paper_spot, axis=1)
+        else:
+            df_trail["nifty_spot_price"] = df_trail.apply(
+                lambda r: get_paper_spot(r) if (pd.isna(r.get("nifty_spot_price")) or float(r.get("nifty_spot_price", 0.0) or 0.0) <= 0) else round(float(r["nifty_spot_price"]), 2),
+                axis=1
+            )
+
+        if "execution_time_sec" not in df_trail.columns:
+            df_trail["execution_time_sec"] = df_trail["entry_time"].apply(format_execution_time_sec)
+
         # Peak gain calculation
         if "peak_gain_pct" in df_trail.columns:
             df_trail["peak_gain"] = df_trail.apply(
@@ -962,7 +997,7 @@ def render_paper_trade_module():
 
         cols_wanted = [
             "Display_ID", "side", "regime", "Calculated_Score", "session_date", "entry_time", "exit_time",
-            "quantity", "entry_price", "Margin used", "peak_gain",
+            "quantity", "nifty_spot_price", "entry_price", "execution_time_sec", "Margin used", "peak_gain",
             "5%", "10%", "15%", "20%", "25%", "30%",
             "exit_price", "stop_loss", "target",
             "exit_reason", "gross_pnl", "charges", "net_pnl", "status",
@@ -983,6 +1018,7 @@ def render_paper_trade_module():
             return [""] * len(row)
 
         styled_trail = df_trail[display_cols].style.apply(highlight_active_rows, axis=1).format({
+            "nifty_spot_price": "₹{:,.2f}",
             "entry_price": "₹{:.2f}",
             "exit_price": "₹{:.2f}",
             "gross_pnl": "₹{:+,.2f}",
@@ -1001,7 +1037,25 @@ def render_paper_trade_module():
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily paper trade run identifier mapped to Strategy Name"),
                 "session_date": st.column_config.TextColumn("Session Date"),
                 "status": st.column_config.TextColumn("Status", help="ACTIVE (Open), CLOSED, or NO_TRADE"),
-                "Margin used": st.column_config.TextColumn("Margin used", help="Margin used per trade = Quantity × Entry Price"),
+                "nifty_spot_price": st.column_config.NumberColumn(
+                    "Nifty Spot Price",
+                    help="NIFTY Spot Index price at exact trade entry execution",
+                    format="₹%.2f",
+                ),
+                "entry_price": st.column_config.NumberColumn(
+                    "entry_price",
+                    help="Trade Entry Fill Price",
+                    format="₹%.2f",
+                ),
+                "execution_time_sec": st.column_config.TextColumn(
+                    "Execution Time (sec)",
+                    help="Exact trade entry execution time in seconds (e.g. 14:25:01 sec at candle close fill)",
+                ),
+                "Margin used": st.column_config.NumberColumn(
+                    "Margin used",
+                    help="Margin used per trade = Quantity × Entry Price",
+                    format="₹%.2f",
+                ),
                 "peak_gain": st.column_config.TextColumn("peak_gain", help="Crossed profit slab reached before reversing to exit / Stop."),
             },
         )
@@ -1092,8 +1146,47 @@ def render_paper_trade_module():
                 use_container_width=True,
             )
 
-        styled_trail_2 = trades_2.style.apply(highlight_active_rows, axis=1)
-        st.dataframe(styled_trail_2, use_container_width=True, hide_index=True)
+        styled_trail_2 = trades_2.style.apply(highlight_active_rows, axis=1).format({
+            "nifty_spot_price": "₹{:,.2f}",
+            "entry_price": "₹{:.2f}",
+            "exit_price": "₹{:.2f}",
+            "gross_pnl": "₹{:+,.2f}",
+            "charges": "₹{:.2f}",
+            "net_pnl": "₹{:+,.2f}",
+            "Margin used": "₹{:,.2f}",
+            "stop_loss": "₹{:.2f}",
+            "target": "₹{:.2f}",
+        }, na_rep="-")
+        st.dataframe(
+            styled_trail_2,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily paper trade run identifier mapped to Strategy Name"),
+                "session_date": st.column_config.TextColumn("Session Date"),
+                "status": st.column_config.TextColumn("Status", help="ACTIVE (Open), CLOSED, or NO_TRADE"),
+                "nifty_spot_price": st.column_config.NumberColumn(
+                    "Nifty Spot Price",
+                    help="NIFTY Spot Index price at exact trade entry execution",
+                    format="₹%.2f",
+                ),
+                "entry_price": st.column_config.NumberColumn(
+                    "entry_price",
+                    help="Trade Entry Fill Price",
+                    format="₹%.2f",
+                ),
+                "execution_time_sec": st.column_config.TextColumn(
+                    "Execution Time (sec)",
+                    help="Exact trade entry execution time in seconds (e.g. 14:25:01 sec at candle close fill)",
+                ),
+                "Margin used": st.column_config.NumberColumn(
+                    "Margin used",
+                    help="Margin used per trade = Quantity × Entry Price",
+                    format="₹%.2f",
+                ),
+                "peak_gain": st.column_config.TextColumn("peak_gain", help="Crossed profit slab reached before reversing to exit / Stop."),
+            },
+        )
 
     else:
         st.info(f"No paper trades recorded yet for strategy `{selected_strat}` within the previous one month.")
