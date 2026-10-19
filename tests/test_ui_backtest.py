@@ -1700,3 +1700,122 @@ def test_backtest_two_step_workflow():
     st.session_state.step = 1
     assert st.session_state.step == 1
 
+
+
+def test_resolve_nifty_spot_price():
+    from app.ui.backtest_app import resolve_nifty_spot_price
+    import pandas as pd
+
+    # Mock spot candles
+    spot_df = pd.DataFrame({
+        "dt": [
+            pd.Timestamp("2026-10-16 12:40:00"),
+            pd.Timestamp("2026-10-16 12:45:00"),
+            pd.Timestamp("2026-10-16 14:25:00"),
+        ],
+        "open": [23120.0, 23135.0, 23110.0],
+        "high": [23140.0, 23150.0, 23125.0],
+        "low": [23115.0, 23130.0, 23105.0],
+        "close": [23135.0, 23145.0, 23120.0],
+    })
+
+    # Exact match on candle open
+    spot1 = resolve_nifty_spot_price("2026-10-16 12:45:00", "NIFTY26O1923100CE", 100.0, spot_df)
+    assert spot1 == 23135.0
+
+    # Intermediate time: takes preceding candle close
+    spot2 = resolve_nifty_spot_price("2026-10-16 12:42:00", "NIFTY26O1923100CE", 100.0, spot_df)
+    assert spot2 == 23135.0
+
+    # NIFTY underlying directly returns entry price
+    spot3 = resolve_nifty_spot_price("2026-10-16 12:45:00", "NIFTY", 23130.50, spot_df)
+    assert spot3 == 23130.50
+
+    # Option strike fallback when out of range
+    spot4 = resolve_nifty_spot_price("2025-01-01 09:15:00", "NIFTY26O1923100CE", 50.0, None)
+    assert spot4 == 23100.0
+
+    # None handling
+    assert resolve_nifty_spot_price(None, "NIFTY", 100.0, spot_df) is None
+
+
+def test_format_execution_time_sec():
+    from app.ui.backtest_app import format_execution_time_sec
+    import numpy as np
+
+    # Candle open at :00 second executes at :01 second on signal candle close
+    assert format_execution_time_sec("2026-10-16 14:25:00") == "14:25:01 sec"
+    assert format_execution_time_sec("2026-10-16 09:15:00") == "09:15:01 sec"
+
+    # Explicit trade with seconds is preserved
+    assert format_execution_time_sec("2026-10-16 14:24:21") == "14:24:21 sec"
+    assert format_execution_time_sec("2026-10-16 12:42:49") == "12:42:49 sec"
+
+    # Timezone-aware timestamp
+    assert format_execution_time_sec("2026-10-15 09:53:00+05:30") == "09:53:01 sec"
+
+    # None and NaN handling
+    assert format_execution_time_sec(None) == "-"
+    assert format_execution_time_sec(np.nan) == "-"
+
+
+def test_trade_audit_trail_column_sequence():
+    from app.ui.backtest_app import resolve_nifty_spot_price, format_execution_time_sec
+    import pandas as pd
+
+    trades = pd.DataFrame([
+        {
+            "id": 1,
+            "side": "LONG",
+            "regime": "TRENDING",
+            "score": 6,
+            "entry_time": "2026-10-16 14:25:00",
+            "exit_time": "2026-10-16 14:40:00",
+            "quantity": 65,
+            "entry_price": 120.50,
+            "exit_price": 135.00,
+            "stop_loss": 110.00,
+            "target": 140.00,
+            "exit_reason": "TARGET",
+            "gross_pnl": 942.50,
+            "costs": 40.0,
+            "slippage_cost": 5.0,
+            "net_pnl": 897.50,
+        }
+    ])
+
+    # Populate audit trail columns
+    trades["Calculated_Score"] = trades["score"]
+    trades["Margin used"] = (trades["quantity"] * trades["entry_price"]).round(2)
+    trades["nifty_spot_price"] = trades.apply(
+        lambda r: resolve_nifty_spot_price(r["entry_time"], "NIFTY26O1923100CE", r["entry_price"], None),
+        axis=1
+    )
+    trades["execution_time_sec"] = trades["entry_time"].apply(format_execution_time_sec)
+
+    cols = [c for c in [
+        "id", "side", "regime", "Calculated_Score", "entry_time", "exit_time",
+        "quantity", "nifty_spot_price", "entry_price", "execution_time_sec", "Margin used", "peak_gain",
+        "5%", "10%", "15%", "20%", "25%", "30%",
+        "exit_price", "stop_loss", "target",
+        "exit_reason", "gross_pnl", "costs", "slippage_cost", "net_pnl"
+    ] if c in trades.columns]
+
+    # Verify column presence
+    assert "nifty_spot_price" in cols
+    assert "execution_time_sec" in cols
+
+    # Verify column ordering
+    idx_qty = cols.index("quantity")
+    idx_spot = cols.index("nifty_spot_price")
+    idx_entry = cols.index("entry_price")
+    idx_exec = cols.index("execution_time_sec")
+    idx_margin = cols.index("Margin used")
+
+    assert idx_spot == idx_entry - 1, "nifty_spot_price must be immediately before entry_price"
+    assert idx_exec == idx_entry + 1, "execution_time_sec must be immediately after entry_price"
+    assert idx_qty < idx_spot < idx_entry < idx_exec < idx_margin
+
+    # Verify values
+    assert trades.loc[0, "nifty_spot_price"] == 23100.0
+    assert trades.loc[0, "execution_time_sec"] == "14:25:01 sec"

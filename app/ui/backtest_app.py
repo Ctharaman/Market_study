@@ -1,4 +1,5 @@
 import json
+import re
 import logging
 import os
 import sys
@@ -85,6 +86,97 @@ def fetch_kotak_option_chain(underlying: str = "NIFTY", expiry: Optional[str] = 
     except Exception as e:
         logger.debug("Kotak option_chain error: %s", e)
     return {}
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_nifty_spot_historical() -> pd.DataFrame:
+    dfs = []
+    spot_files = [
+        "data/nifty_spot_1m.csv",
+        "data/nifty_spot_5m.csv",
+        "data/nifty_5m.csv",
+        "data/niftybees_5m.csv",
+    ]
+    for path in spot_files:
+        if os.path.exists(path):
+            try:
+                d = pd.read_csv(path)
+                if "timestamp" in d.columns and "close" in d.columns:
+                    d["dt"] = pd.to_datetime(d["timestamp"])
+                    if d["dt"].dt.tz is not None:
+                        d["dt"] = d["dt"].dt.tz_localize(None)
+                    dfs.append(d[["dt", "open", "high", "low", "close"]])
+            except Exception:
+                pass
+    if dfs:
+        comb = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["dt"]).sort_values("dt").reset_index(drop=True)
+        return comb
+    return pd.DataFrame()
+
+
+def resolve_nifty_spot_price(
+    e_time: Any,
+    symbol: Optional[str],
+    entry_p: float,
+    spot_df: Optional[pd.DataFrame] = None,
+    raw_candles: Optional[pd.DataFrame] = None,
+) -> Optional[float]:
+    if e_time is None or pd.isna(e_time):
+        return None
+    try:
+        e_dt = pd.to_datetime(e_time)
+        if e_dt.tzinfo is not None:
+            e_dt = e_dt.tz_localize(None)
+
+        sym_str = str(symbol).upper() if symbol else ""
+        # 1. If symbol is already NIFTY index or ETF, entry_price is the spot price
+        if sym_str in ("NIFTY", "NIFTY 50", "NIFTYBEES"):
+            return round(float(entry_p), 2)
+
+        # 2. Match in NIFTY Spot historical candles
+        if spot_df is not None and not spot_df.empty:
+            same_day = spot_df[spot_df["dt"].dt.date == e_dt.date()]
+            if not same_day.empty:
+                prior = same_day[same_day["dt"] <= e_dt]
+                if not prior.empty:
+                    last_c = prior.iloc[-1]
+                    val = float(last_c["open"]) if last_c["dt"] == e_dt else float(last_c["close"])
+                    return round(val, 2)
+                return round(float(same_day.iloc[0]["open"]), 2)
+
+        # 3. If raw_candles provided and contains Nifty
+        if raw_candles is not None and not raw_candles.empty and sym_str.startswith("NIFTY"):
+            if "close" in raw_candles.columns and float(raw_candles["close"].iloc[0]) > 5000:
+                c_ts = pd.to_datetime(raw_candles["timestamp"])
+                if c_ts.dt.tz is not None:
+                    c_ts = c_ts.dt.tz_localize(None)
+                mask = c_ts <= e_dt
+                if mask.any():
+                    return round(float(raw_candles.loc[mask, "close"].iloc[-1]), 2)
+
+        # 4. Fallback: Parse strike from option symbol (e.g., NIFTY26O1923100CE -> 23100.0)
+        strike_match = re.search(r"(\d{5})(?:CE|PE)", sym_str)
+        if strike_match:
+            return round(float(strike_match.group(1)), 2)
+
+    except Exception:
+        pass
+    return None
+
+
+def format_execution_time_sec(e_time: Any) -> str:
+    if e_time is None or pd.isna(e_time):
+        return "-"
+    try:
+        ts = pd.to_datetime(e_time)
+        # If timestamp has zero seconds (e.g. 14:25:00 candle open),
+        # trade execution happens on signal candle close at :01 sec (14:25:01 sec).
+        # If timestamp already has non-zero seconds (e.g. 14:24:21), display exact seconds.
+        if ts.second == 0:
+            return f"{ts.strftime('%H:%M')}:01 sec"
+        return f"{ts.strftime('%H:%M:%S')} sec"
+    except Exception:
+        return str(e_time)
 
 
 def render_backtest_module():
@@ -843,6 +935,15 @@ def render_backtest_module():
 
             # Full run
             trades_df, bt = run_backtest(indicators_df, st.session_state.symbol, custom_cfg, risk_cfg, cost_cfg, bt_cfg)
+            if not trades_df.empty:
+                spot_df_candles = load_nifty_spot_historical()
+                raw_candles_for_trades = raw_df
+                trades_symbol = st.session_state.symbol
+                trades_df["nifty_spot_price"] = trades_df.apply(
+                    lambda r: resolve_nifty_spot_price(r.get("entry_time"), r.get("symbol") or trades_symbol, float(r.get("entry_price", 0.0) or 0.0), spot_df_candles, raw_candles_for_trades),
+                    axis=1,
+                )
+                trades_df["execution_time_sec"] = trades_df["entry_time"].apply(format_execution_time_sec)
             full_metrics = compute_metrics(trades_df, risk_cfg.capital, trading_days(indicators_df))
 
             # Train/Test Split if requested
@@ -2048,6 +2149,26 @@ def render_backtest_module():
                     trades["Margin used"] = (trades["quantity"] * trades["entry_price"]).round(2)
                     trades["margin_used"] = trades["Margin used"]
 
+                # ---------------- NIFTY Spot Price & Exact Execution Time in Seconds ----------------
+                spot_df_candles = load_nifty_spot_historical()
+                raw_candles_for_trades = res.get("raw_df")
+                if raw_candles_for_trades is None or raw_candles_for_trades.empty:
+                    raw_candles_for_trades = res.get("indicators_df")
+
+                trades_symbol = run_data.get("symbol") or st.session_state.get("symbol", "NIFTY")
+
+                if "nifty_spot_price" not in trades.columns:
+                    def get_trade_spot(row):
+                        e_t = row.get("entry_time")
+                        sym = row.get("symbol") or trades_symbol
+                        e_p = float(row.get("entry_price", 0.0) or 0.0)
+                        return resolve_nifty_spot_price(e_t, sym, e_p, spot_df_candles, raw_candles_for_trades)
+
+                    trades["nifty_spot_price"] = trades.apply(get_trade_spot, axis=1)
+
+                if "execution_time_sec" not in trades.columns:
+                    trades["execution_time_sec"] = trades["entry_time"].apply(format_execution_time_sec)
+
                 # Calculate Stop_Risk per trade: crossed percentage slab (5%, 10%, 15%, 20%, 25%...) reached before exit / Stop
                 raw_candles_for_trades = res.get("raw_df")
                 if raw_candles_for_trades is None or raw_candles_for_trades.empty:
@@ -2173,7 +2294,7 @@ def render_backtest_module():
 
             cols = [c for c in [
                 "id", "side", "regime", "Calculated_Score", "entry_time", "exit_time",
-                "quantity", "entry_price", "Margin used", "peak_gain",
+                "quantity", "nifty_spot_price", "entry_price", "execution_time_sec", "Margin used", "peak_gain",
                 "5%", "10%", "15%", "20%", "25%", "30%",
                 "exit_price", "stop_loss", "target",
                 "exit_reason", "gross_pnl", "costs", "slippage_cost", "net_pnl"
@@ -2190,6 +2311,20 @@ def render_backtest_module():
                 use_container_width=True,
                 hide_index=True,
                 column_config={
+                    "nifty_spot_price": st.column_config.NumberColumn(
+                        "Nifty Spot Price",
+                        help="NIFTY Spot Index price at exact trade entry execution",
+                        format="₹%.2f",
+                    ),
+                    "entry_price": st.column_config.NumberColumn(
+                        "entry_price",
+                        help="Trade Entry Fill Price",
+                        format="₹%.2f",
+                    ),
+                    "execution_time_sec": st.column_config.TextColumn(
+                        "Execution Time (sec)",
+                        help="Exact trade entry execution time in seconds (e.g. 14:25:01 sec at candle close fill)",
+                    ),
                     "Margin used": st.column_config.NumberColumn(
                         "Margin used",
                         help="Margin used per trade = Quantity × Entry Price",
@@ -2205,8 +2340,7 @@ def render_backtest_module():
                     "20%": st.column_config.TextColumn("20%", help="Milestone Confluence Score on the candle that first reached +20% gain"),
                     "25%": st.column_config.TextColumn("25%", help="Milestone Confluence Score on the candle that first reached +25% gain"),
                     "30%": st.column_config.TextColumn("30%", help="Milestone Confluence Score on the candle that first reached +30% gain"),
-                    "entry_price": st.column_config.NumberColumn("entry_price", format="%.2f"),
-                    "exit_price": st.column_config.NumberColumn("exit_price", format="%.2f"),
+                    "exit_price": st.column_config.NumberColumn("exit_price", format="₹%.2f"),
                     "net_pnl": st.column_config.NumberColumn("net_pnl", format="₹%.2f"),
                 },
             )
@@ -2310,6 +2444,20 @@ def render_backtest_module():
                 use_container_width=True,
                 hide_index=True,
                 column_config={
+                    "nifty_spot_price": st.column_config.NumberColumn(
+                        "Nifty Spot Price",
+                        help="NIFTY Spot Index price at exact trade entry execution",
+                        format="₹%.2f",
+                    ),
+                    "entry_price": st.column_config.NumberColumn(
+                        "entry_price",
+                        help="Trade Entry Fill Price",
+                        format="₹%.2f",
+                    ),
+                    "execution_time_sec": st.column_config.TextColumn(
+                        "Execution Time (sec)",
+                        help="Exact trade entry execution time in seconds (e.g. 14:25:01 sec at candle close fill)",
+                    ),
                     "Margin used": st.column_config.NumberColumn(
                         "Margin used",
                         help="Margin used per trade = Quantity × Entry Price",
@@ -2325,8 +2473,7 @@ def render_backtest_module():
                     "20%": st.column_config.TextColumn("20%", help="Milestone Confluence Score on the candle that first reached +20% gain"),
                     "25%": st.column_config.TextColumn("25%", help="Milestone Confluence Score on the candle that first reached +25% gain"),
                     "30%": st.column_config.TextColumn("30%", help="Milestone Confluence Score on the candle that first reached +30% gain"),
-                    "entry_price": st.column_config.NumberColumn("entry_price", format="%.2f"),
-                    "exit_price": st.column_config.NumberColumn("exit_price", format="%.2f"),
+                    "exit_price": st.column_config.NumberColumn("exit_price", format="₹%.2f"),
                     "net_pnl": st.column_config.NumberColumn("net_pnl", format="₹%.2f"),
                 },
             )
