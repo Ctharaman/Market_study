@@ -31,7 +31,8 @@ Analyse:
 ----------------------
 1. Common Mistake: Why this "NIFTY26O1923000PE_BACKTEST_V2C330_1130PM" took 5 trades on "19-10-2026" while selecting "Max Consecutive Losses" is given as 3;
 this needs to be corrected as total max trade per day should be 3.
-2. Better suggestion is trade should be hold when hit 30% profit in any one of the trade per day. Just a consideration.
+2. Better suggestion is taking another trade should be hold when hit 30% profit in any one of the trade per day. Just a consideration.
 3. Adding new feature like OI from OI pulse website; consider strength signal should greater than -50% as PE and +50% as CE.
+
 
 
