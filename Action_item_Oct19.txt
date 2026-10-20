@@ -1,0 +1,37 @@
+At present , trades are triggered based on every 2 seconds refresh with respect to strategy/conditions matches. But expecting trades should be triggered based on signal bar close once strategy/conditions matches. 
+A sample trade taken on 2026-10-16 14:24:21 sec
+But expecting a trade signal check once at (signal bar close) at 2026-10-16 14:25:00 sec, then trade to be taken on 2026-10-16 14:25:01 sec.
+only once the signal should be checked, at the end of candle , not at every 2 secs.
+fix it in paper and live.
+chart refresh and ltp dsiplay, profit loss display, all should be 2sec, but the startgey check should be every (1 min/3 min/5 min based on startegy parameter) candle close
+
+Action Items:
+
+Implemented on 19th Oct in all studio Backtesting,Paper and Live:
+------------------------------------------------------------------
+1. Exact trade execution time in seconds to be showed in separate column of "Trade Audit Trail (All Executions)" after "entry_price" column ans also add a new column Nifty spot price before "entry_price" column.
+2. With checking VWAP: "NIFTY26O1922800PE_BACKTEST_V2C330_1130PM" took trade at "2026-10-19 11:33:00" ;
+ this needs to be fixed as trade should be taken above VWAP 1 min current candle close along with other indicators conditions listed in the startegy;
+
+
+To be implemented:
+----------------------
+1. Exact trade execution time in seconds to be showed in separate column of "Trade Audit Trail (All Executions)" after "exit_price" column
+2. Display the conditions match criteria "Signal bar close check"  after "CANDLE CLOSE TRIGGER ACTIVE: Next signal check at 12:48:00 (19s remaining) on 1m candle close.
+Last Signal Bar: 2026-10-19 12:46:00 (Closed at 12:47:00)  |  Signal: HOLD  |  Score: 5  |  Continuous 2s LTP, chart & exit monitoring active." 
+3. Add HMA(100) indicator and criteria matches as below. Signal current candle close is above HMA current candle close
+4. Add conditions where current candle close shoulbe greater than Supertrend (10,2) and Supertrend (10,4) where 10 is length and 2 is factor
+
+5. AutoChange the strike price : compare nifty spot price  and choose strike price conditions depends upon day (mon,tu,wed,thur,fri)
+
+If Mon ITM , If TUE ITM+2 , If wed OTM+3, if Thur OTM+2, if fri OTM+1
+
+
+Analyse:
+----------------------
+1. Common Mistake: Why this "NIFTY26O1923000PE_BACKTEST_V2C330_1130PM" took 5 trades on "19-10-2026" while selecting "Max Consecutive Losses" is given as 3;
+this needs to be corrected as total max trade per day should be 3.
+2. Better suggestion is trade should be hold when hit 30% profit in any one of the trade per day. Just a consideration.
+3. Adding new feature like OI from OI pulse website; consider strength signal should greater than -50% as PE and +50% as CE.
+
+
