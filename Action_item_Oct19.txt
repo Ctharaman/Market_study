@@ -34,5 +34,6 @@ this needs to be corrected as total max trade per day should be 3.
 2. Better suggestion is taking another trade should be hold when hit 30% profit in any one of the trade per day. Just a consideration.
 3. Adding new feature like OI from OI pulse website; consider strength signal should greater than -50% as PE and +50% as CE.
 
-
-
+Action Items: 21/10/2026
+----------------------
+1. Tradestrike price to be captured in audit trails 
