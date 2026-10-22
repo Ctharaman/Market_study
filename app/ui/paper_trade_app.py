@@ -209,8 +209,11 @@ def render_paper_trade_module():
     strategy_entry_end = parse_time_param(risk_cfg.get("entry_end"), time(15, 0))
 
     # Resolve active instrument
+    fo_mode = inst_cfg.get("fo_mode", "Normal Mode")
     active_instrument = inst_cfg.get("tradingsymbol") or inst_cfg.get("symbol") or "NIFTY26OCT22500PE"
-    if active_instrument in ("NIFTY", "BANKNIFTY", None, ""):
+    if fo_mode == "OIPulse Mode":
+        active_instrument = inst_cfg.get("underlying") or "NIFTY"
+    elif active_instrument in ("NIFTY", "BANKNIFTY", None, ""):
         active_instrument = "NIFTY26OCT22500PE"
 
     # Current date and previous 1 month date window (strictly 30 days)
@@ -661,6 +664,18 @@ def render_paper_trade_module():
             elif snooze_blocked:
                 st.warning(f"⏳ **Snooze Period Active ({snooze_val}m):** {snooze_rem_sec}s remaining before next entry is allowed (Last exit: {last_exit_dt_disp.strftime('%H:%M:%S')}). Immediate next trade blocked as per strategy snooze rule.")
             else:
+                # Check for new entry signal strictly within market hours & strategy entry window
+                trade_symbol = active_instrument
+                if fo_mode == "OIPulse Mode":
+                    from app.strategy.oipulse_resolver import resolve_oipulse_option
+                    oi_res = resolve_oipulse_option(
+                        underlying=inst_cfg.get("underlying") or "NIFTY",
+                        candle_dt=datetime.now(),
+                        live_ltp=live_ltp,
+                    )
+                    if oi_res.get("has_signal"):
+                        trade_symbol = oi_res["resolved_symbol"]
+
                 if is_new_bar_close:
                     # STRICTLY EVALUATE STRATEGY CONDITIONS ONLY ONCE AT SIGNAL BAR CLOSE
                     if latest_signal is not None and latest_signal.signal == "LONG" and side_val in ("BOTH", "LONG"):
@@ -669,10 +684,10 @@ def render_paper_trade_module():
                         sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
                         next_tid = 5000 + len(real_trades) + 1
                         spot_df_candles = load_nifty_spot_historical()
-                        curr_spot = resolve_nifty_spot_price(now_time_str, active_instrument, entry_p, spot_df_candles, scored_candles)
+                        curr_spot = resolve_nifty_spot_price(now_time_str, trade_symbol, entry_p, spot_df_candles, scored_candles)
                         paper_db.save_active_trade(
                             strategy_name=selected_strat,
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             session_date=today_str,
                             trade_id=next_tid,
                             side="LONG",
@@ -685,7 +700,7 @@ def render_paper_trade_module():
                             regime="TRENDING",
                             nifty_spot_price=curr_spot,
                         )
-                        st.toast(f"🟢 Executed LONG Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f} on {signal_bar_close_str} candle close!", icon="🟢")
+                        st.toast(f"🟢 Executed LONG Trade #{next_tid} on {trade_symbol} @ ₹{entry_p:.2f} on {signal_bar_close_str} candle close!", icon="🟢")
                         st.rerun()
 
                     elif latest_signal is not None and latest_signal.signal == "SHORT" and side_val in ("BOTH", "SHORT"):
@@ -694,10 +709,10 @@ def render_paper_trade_module():
                         sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
                         next_tid = 5000 + len(real_trades) + 1
                         spot_df_candles = load_nifty_spot_historical()
-                        curr_spot = resolve_nifty_spot_price(now_time_str, active_instrument, entry_p, spot_df_candles, scored_candles)
+                        curr_spot = resolve_nifty_spot_price(now_time_str, trade_symbol, entry_p, spot_df_candles, scored_candles)
                         paper_db.save_active_trade(
                             strategy_name=selected_strat,
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             session_date=today_str,
                             trade_id=next_tid,
                             side="SHORT",
@@ -710,7 +725,7 @@ def render_paper_trade_module():
                             regime="TRENDING",
                             nifty_spot_price=curr_spot,
                         )
-                        st.toast(f"🔴 Executed SHORT Trade #{next_tid} on {active_instrument} @ ₹{entry_p:.2f} on {signal_bar_close_str} candle close!", icon="🔴")
+                        st.toast(f"🔴 Executed SHORT Trade #{next_tid} on {trade_symbol} @ ₹{entry_p:.2f} on {signal_bar_close_str} candle close!", icon="🔴")
                         st.rerun()
                     else:
                         sig_lbl = latest_signal.signal if latest_signal else "HOLD"

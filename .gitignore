@@ -52,6 +52,7 @@ logs/
 *.sqlite
 *.sqlite3
 data/*.db
+!data/backtest.db
 
 # ==========================================
 # Temporary Exports, Scratch Files & Downloads
@@ -69,6 +70,8 @@ data/backtest_report.txt
 data/backtest_analyse_report.txt
 data/empirical_action_plan_results.json
 data/*.py
+scratch/
+
 
 # ==========================================
 # Operating System & IDE Configs

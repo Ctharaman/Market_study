@@ -971,7 +971,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "BANKNIFTY26OCT55300PE",
       "isin": "49450",
       "equity_name": "BANKNIFTY 27-OCT-2026 55300 PE",
@@ -1096,7 +1096,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22400PE",
       "isin": "51327",
       "equity_name": "NIFTY 27-OCT-2026 22400 PE",
@@ -1110,7 +1110,8 @@
       "timeframe": 1,
       "allow_short": true,
       "lot_size": 65,
-      "tick_size": 0.05
+      "tick_size": 0.05,
+      "fo_mode": "OIPulse Mode"
     }
   },
   "HH_Consensus": {
@@ -1553,7 +1554,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1922600PE",
       "isin": "47140",
       "equity_name": "NIFTY 19-OCT-2026 22600 PE",
@@ -1670,7 +1671,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1923000CE",
       "isin": "47161",
       "equity_name": "NIFTY 19-OCT-2026 23000 CE",
@@ -1787,7 +1788,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1923100CE",
       "isin": "47167",
       "equity_name": "NIFTY 19-OCT-2026 23100 CE",
@@ -1904,7 +1905,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1923100CE",
       "isin": "47167",
       "equity_name": "NIFTY 19-OCT-2026 23100 CE",
@@ -2021,7 +2022,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1923200PE",
       "isin": "47172",
       "equity_name": "NIFTY 19-OCT-2026 23200 PE",
@@ -2138,7 +2139,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1923200CE",
       "isin": "47171",
       "equity_name": "NIFTY 19-OCT-2026 23200 CE",
@@ -2255,7 +2256,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1923200PE",
       "isin": "47172",
       "equity_name": "NIFTY 19-OCT-2026 23200 PE",
@@ -2372,7 +2373,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1923000PE",
       "isin": "47162",
       "equity_name": "NIFTY 19-OCT-2026 23000 PE",
@@ -2489,7 +2490,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1922800PE",
       "isin": "47154",
       "equity_name": "NIFTY 19-OCT-2026 22800 PE",
@@ -2606,7 +2607,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26O1922900PE",
       "isin": "47158",
       "equity_name": "NIFTY 19-OCT-2026 22900 PE",
@@ -2731,7 +2732,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT23200PE",
       "isin": "51361",
       "equity_name": "NIFTY 27-OCT-2026 23200 PE",
@@ -2856,7 +2857,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22500PE",
       "isin": "51331",
       "equity_name": "NIFTY 27-OCT-2026 22500 PE",
@@ -2981,7 +2982,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT23000PE",
       "isin": "51353",
       "equity_name": "NIFTY 27-OCT-2026 23000 PE",
@@ -3106,7 +3107,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT23000CE",
       "isin": "51352",
       "equity_name": "NIFTY 27-OCT-2026 23000 CE",
@@ -3231,7 +3232,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22800PE",
       "isin": "51345",
       "equity_name": "NIFTY 27-OCT-2026 22800 PE",
@@ -3356,7 +3357,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22700PE",
       "isin": "51341",
       "equity_name": "NIFTY 27-OCT-2026 22700 PE",
@@ -3481,7 +3482,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT23050CE",
       "isin": "51354",
       "equity_name": "NIFTY 27-OCT-2026 23050 CE",
@@ -3606,7 +3607,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22900PE",
       "isin": "51349",
       "equity_name": "NIFTY 27-OCT-2026 22900 PE",
@@ -3731,7 +3732,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22900PE",
       "isin": "51349",
       "equity_name": "NIFTY 27-OCT-2026 22900 PE",
@@ -3856,7 +3857,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22900PE",
       "isin": "51349",
       "equity_name": "NIFTY 27-OCT-2026 22900 PE",
@@ -3981,7 +3982,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22800PE",
       "isin": "51345",
       "equity_name": "NIFTY 27-OCT-2026 22800 PE",
@@ -4106,7 +4107,7 @@
       "slippage_pct": 0.0005
     },
     "instrument": {
-      "market_segment": "\ud83c\udfaf NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
       "symbol": "NIFTY26OCT22800CE",
       "isin": "51344",
       "equity_name": "NIFTY 27-OCT-2026 22800 CE",
@@ -4117,6 +4118,258 @@
       "strike": "22800",
       "start_date": "2026-10-22",
       "end_date": "2026-10-22",
+      "timeframe": 1,
+      "allow_short": true,
+      "lot_size": 65,
+      "tick_size": 0.05
+    }
+  },
+  "NIFTY26OCT22500PE_BOTH_PAPERTRADE_TEST_OI": {
+    "name": "NIFTY26OCT22500PE_BOTH_PAPERTRADE_TEST_OI",
+    "description": "User strategy: NIFTY26OCT22500PE_BOTH_PAPERTRADE_TEST_OI",
+    "created_at": "2026-10-21 04:21:17",
+    "updated_at": "2026-10-21 14:49:03",
+    "indicators": {
+      "ema_enabled": true,
+      "ema_fast": 20,
+      "ema_slow": 50,
+      "ema_weight": 1,
+      "rsi_enabled": true,
+      "rsi_period": 14,
+      "rsi_bull_low": 55.0,
+      "rsi_bull_high": 70.0,
+      "rsi_bear_low": 30.0,
+      "rsi_bear_high": 45.0,
+      "rsi_weight": 1,
+      "macd_enabled": true,
+      "macd_fast": 12,
+      "macd_slow": 26,
+      "macd_signal": 9,
+      "macd_weight": 1,
+      "vwap_enabled": true,
+      "vwap_weight": 1,
+      "atr_enabled": false,
+      "atr_period": 14,
+      "atr_stop_multiplier": 1.5,
+      "atr_reward_risk_ratio": 2.0,
+      "adx_enabled": true,
+      "adx_period": 14,
+      "adx_min": 20.0,
+      "adx_weight": 1,
+      "volume_enabled": true,
+      "volume_period": 20,
+      "volume_ratio_min": 1.2,
+      "volume_consecutive": 2,
+      "volume_weight": 1,
+      "bollinger_enabled": false,
+      "bollinger_period": 20,
+      "bollinger_std_dev": 2.0,
+      "bollinger_weight": 1,
+      "stoch_enabled": false,
+      "stoch_k": 14,
+      "stoch_d": 3,
+      "stoch_low": 20.0,
+      "stoch_high": 80.0,
+      "stoch_weight": 1,
+      "obv_enabled": false,
+      "obv_ma_period": 20,
+      "obv_weight": 2,
+      "higher_high_enabled": true,
+      "higher_high_period": 35,
+      "higher_high_weight": 1,
+      "lower_low_enabled": false,
+      "lower_low_period": 35,
+      "lower_low_weight": 1,
+      "long_threshold": 1,
+      "short_threshold": -1,
+      "fixed_target_pct": 30,
+      "fixed_stoploss_pct": 5,
+      "trailing_sl_enabled": false,
+      "trail_beyond_target": false,
+      "trade_side": "LONG",
+      "short_lot_size": 1,
+      "snooze_period_str": "5 min",
+      "snooze_minutes": 5,
+      "hma_enabled": false,
+      "hma_period": 100,
+      "hma_weight": 1,
+      "supertrend_enabled": false,
+      "supertrend_period": 10,
+      "supertrend_mult_simple": 2.0,
+      "supertrend_mult_complex": 4.0,
+      "supertrend_weight": 1
+    },
+    "risk": {
+      "capital": 100000.0,
+      "risk_per_trade_pct": 0.01,
+      "max_daily_loss": 2000.0,
+      "max_open_positions": 3,
+      "max_exposure_pct": 1.0,
+      "max_quantity": 5000,
+      "max_consecutive_losses": 3,
+      "lot_size": 65,
+      "tick_size": 0.05,
+      "trade_side": "LONG",
+      "short_lot_size": 1,
+      "snooze_period_str": "5 min",
+      "snooze_minutes": 5,
+      "atr_stop_multiplier": 1.5,
+      "reward_risk_ratio": 2.0,
+      "fixed_target_pct": 30,
+      "fixed_stoploss_pct": 5,
+      "trailing_sl_enabled": false,
+      "trail_beyond_target": false,
+      "entry_start": "09:20",
+      "entry_end": "15:00",
+      "square_off_time": "15:15",
+      "max_trades_per_day": 3
+    },
+    "cost": {
+      "cost_mode": "FLAT_PER_ORDER",
+      "flat_cost_per_order": 20.0,
+      "slippage_mode": "FLAT_PER_ORDER",
+      "flat_slippage_per_order": 20.0,
+      "slippage_pct": 0.0005
+    },
+    "instrument": {
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "fo_mode": "OIPulse Mode",
+      "symbol": "NIFTY",
+      "isin": "INF204KB14I2",
+      "equity_name": "NIFTY (OIPulse Mode)",
+      "instrument_key": "NSE_INDEX|NIFTY",
+      "underlying": "NIFTY",
+      "expiry": "",
+      "option_type": "",
+      "strike": "",
+      "start_date": "2026-09-01",
+      "end_date": "2026-09-30",
+      "timeframe": 1,
+      "allow_short": true,
+      "lot_size": 65,
+      "tick_size": 0.05
+    }
+  },
+  "NIFTY26OCT22500PE_BOTH_PAPERTRADE_TEST_OI_V1": {
+    "name": "NIFTY26OCT22500PE_BOTH_PAPERTRADE_TEST_OI_V1",
+    "description": "User strategy: NIFTY26OCT22500PE_BOTH_PAPERTRADE_TEST_OI_V1",
+    "created_at": "2026-10-21 15:03:47",
+    "updated_at": "2026-10-21 15:03:47",
+    "indicators": {
+      "ema_enabled": true,
+      "ema_fast": 20,
+      "ema_slow": 50,
+      "ema_weight": 1,
+      "rsi_enabled": true,
+      "rsi_period": 14,
+      "rsi_bull_low": 55.0,
+      "rsi_bull_high": 70.0,
+      "rsi_bear_low": 30.0,
+      "rsi_bear_high": 45.0,
+      "rsi_weight": 2,
+      "macd_enabled": true,
+      "macd_fast": 12,
+      "macd_slow": 26,
+      "macd_signal": 9,
+      "macd_weight": 2,
+      "vwap_enabled": true,
+      "vwap_weight": 1,
+      "atr_enabled": false,
+      "atr_period": 14,
+      "atr_stop_multiplier": 1.5,
+      "atr_reward_risk_ratio": 2.0,
+      "adx_enabled": true,
+      "adx_period": 14,
+      "adx_min": 20.0,
+      "adx_weight": 1,
+      "volume_enabled": true,
+      "volume_period": 20,
+      "volume_ratio_min": 1.2,
+      "volume_consecutive": 2,
+      "volume_weight": 2,
+      "bollinger_enabled": false,
+      "bollinger_period": 20,
+      "bollinger_std_dev": 2.0,
+      "bollinger_weight": 1,
+      "stoch_enabled": false,
+      "stoch_k": 14,
+      "stoch_d": 3,
+      "stoch_low": 20.0,
+      "stoch_high": 80.0,
+      "stoch_weight": 1,
+      "obv_enabled": false,
+      "obv_ma_period": 20,
+      "obv_weight": 2,
+      "higher_high_enabled": true,
+      "higher_high_period": 35,
+      "higher_high_weight": 1,
+      "lower_low_enabled": false,
+      "lower_low_period": 35,
+      "lower_low_weight": 1,
+      "long_threshold": 1,
+      "short_threshold": -1,
+      "fixed_target_pct": 30,
+      "fixed_stoploss_pct": 5,
+      "trailing_sl_enabled": false,
+      "trail_beyond_target": false,
+      "trade_side": "LONG",
+      "short_lot_size": 1,
+      "snooze_period_str": "5 min",
+      "snooze_minutes": 5,
+      "hma_enabled": false,
+      "hma_period": 100,
+      "hma_weight": 1,
+      "supertrend_enabled": false,
+      "supertrend_period": 10,
+      "supertrend_mult_simple": 2.0,
+      "supertrend_mult_complex": 4.0,
+      "supertrend_weight": 1
+    },
+    "risk": {
+      "capital": 100000.0,
+      "risk_per_trade_pct": 0.01,
+      "max_daily_loss": 2000.0,
+      "max_open_positions": 3,
+      "max_exposure_pct": 1.0,
+      "max_quantity": 5000,
+      "max_consecutive_losses": 3,
+      "lot_size": 65,
+      "tick_size": 0.05,
+      "trade_side": "LONG",
+      "short_lot_size": 1,
+      "snooze_period_str": "5 min",
+      "snooze_minutes": 5,
+      "atr_stop_multiplier": 1.5,
+      "reward_risk_ratio": 2.0,
+      "fixed_target_pct": 30,
+      "fixed_stoploss_pct": 5,
+      "trailing_sl_enabled": false,
+      "trail_beyond_target": false,
+      "entry_start": "09:20",
+      "entry_end": "15:00",
+      "square_off_time": "15:15",
+      "max_trades_per_day": 3
+    },
+    "cost": {
+      "cost_mode": "FLAT_PER_ORDER",
+      "flat_cost_per_order": 20.0,
+      "slippage_mode": "FLAT_PER_ORDER",
+      "flat_slippage_per_order": 20.0,
+      "slippage_pct": 0.0005
+    },
+    "instrument": {
+      "market_segment": "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
+      "fo_mode": "OIPulse Mode",
+      "symbol": "NIFTY",
+      "isin": "INF204KB14I2",
+      "equity_name": "NIFTY (OIPulse Mode)",
+      "instrument_key": "NSE_INDEX|NIFTY",
+      "underlying": "NIFTY",
+      "expiry": "",
+      "option_type": "",
+      "strike": "",
+      "start_date": "2026-09-01",
+      "end_date": "2026-09-30",
       "timeframe": 1,
       "allow_short": true,
       "lot_size": 65,

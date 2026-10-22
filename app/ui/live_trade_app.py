@@ -226,8 +226,11 @@ def render_live_trade_module():
     strategy_entry_end = parse_time_param(risk_cfg.get("entry_end"), time(15, 0))
 
     # Resolve active instrument
+    fo_mode = inst_cfg.get("fo_mode", "Normal Mode")
     active_instrument = inst_cfg.get("tradingsymbol") or inst_cfg.get("symbol") or "NIFTY26OCT22500PE"
-    if active_instrument in ("NIFTY", "BANKNIFTY", None, ""):
+    if fo_mode == "OIPulse Mode":
+        active_instrument = inst_cfg.get("underlying") or "NIFTY"
+    elif active_instrument in ("NIFTY", "BANKNIFTY", None, ""):
         active_instrument = "NIFTY26OCT22500PE"
 
     # Current date and previous 1 month date window (strictly 30 days)
@@ -726,6 +729,18 @@ def render_live_trade_module():
             if snooze_blocked:
                 st.warning(f"⏳ **Snooze Period Active ({snooze_val}m):** {snooze_rem_sec}s remaining before next live entry is allowed (Last exit: {last_exit_dt_disp.strftime('%H:%M:%S')}). Immediate next live trade blocked as per strategy snooze rule.")
             else:
+                # Check for new entry signal strictly within market hours & strategy entry window
+                trade_symbol = active_instrument
+                if fo_mode == "OIPulse Mode":
+                    from app.strategy.oipulse_resolver import resolve_oipulse_option
+                    oi_res = resolve_oipulse_option(
+                        underlying=inst_cfg.get("underlying") or "NIFTY",
+                        candle_dt=datetime.now(),
+                        live_ltp=live_ltp,
+                    )
+                    if oi_res.get("has_signal"):
+                        trade_symbol = oi_res["resolved_symbol"]
+
                 if is_new_bar_close:
                     # STRICTLY EVALUATE STRATEGY CONDITIONS ONLY ONCE AT SIGNAL BAR CLOSE
                     if latest_signal is not None and latest_signal.signal == "LONG" and side_val in ("BOTH", "LONG"):
@@ -736,7 +751,7 @@ def render_live_trade_module():
 
                         # Trigger Live Orders on Kotak
                         entry_order = gw.place_market_order(
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             side="BUY",
                             quantity=lot_size,
                             reference_price=entry_p,
@@ -746,7 +761,7 @@ def render_live_trade_module():
 
                         # Place Target limit order
                         gw.place_target_order(
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             side="SELL",
                             quantity=lot_size,
                             target_price=tgt_p,
@@ -754,7 +769,7 @@ def render_live_trade_module():
 
                         # Place Stop Loss SL-M order
                         gw.place_stoploss_order(
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             side="SELL",
                             quantity=lot_size,
                             stoploss_price=sl_p,
@@ -762,10 +777,10 @@ def render_live_trade_module():
 
                         # Add active record in Live Trade database
                         spot_df_candles = load_nifty_spot_historical()
-                        curr_spot = resolve_nifty_spot_price(entry_fill_time, active_instrument, entry_fill_price, spot_df_candles, scored_candles)
+                        curr_spot = resolve_nifty_spot_price(entry_fill_time, trade_symbol, entry_fill_price, spot_df_candles, scored_candles)
                         live_db.save_active_trade(
                             strategy_name=selected_strat,
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             session_date=today_str,
                             trade_id=next_tid,
                             side="LONG",
@@ -778,7 +793,7 @@ def render_live_trade_module():
                             regime="TRENDING",
                             nifty_spot_price=curr_spot,
                         )
-                        st.toast(f"🟢 Kotak Live: Executed LONG Trade #{next_tid} on {active_instrument} @ ₹{entry_fill_price:.2f} on {signal_bar_close_str} candle close!", icon="🟢")
+                        st.toast(f"🟢 Kotak Live: Executed LONG Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f} on {signal_bar_close_str} candle close!", icon="🟢")
                         st.rerun()
 
                     elif latest_signal is not None and latest_signal.signal == "SHORT" and side_val in ("BOTH", "SHORT"):
@@ -789,7 +804,7 @@ def render_live_trade_module():
 
                         # Trigger Live Orders on Kotak
                         entry_order = gw.place_market_order(
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             side="SELL",
                             quantity=lot_size,
                             reference_price=entry_p,
@@ -799,7 +814,7 @@ def render_live_trade_module():
 
                         # Place Target limit order
                         gw.place_target_order(
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             side="BUY",
                             quantity=lot_size,
                             target_price=tgt_p,
@@ -807,7 +822,7 @@ def render_live_trade_module():
 
                         # Place Stop Loss SL-M order
                         gw.place_stoploss_order(
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             side="BUY",
                             quantity=lot_size,
                             stoploss_price=sl_p,
@@ -815,10 +830,10 @@ def render_live_trade_module():
 
                         # Add active record in Live Trade database
                         spot_df_candles = load_nifty_spot_historical()
-                        curr_spot = resolve_nifty_spot_price(entry_fill_time, active_instrument, entry_fill_price, spot_df_candles, scored_candles)
+                        curr_spot = resolve_nifty_spot_price(entry_fill_time, trade_symbol, entry_fill_price, spot_df_candles, scored_candles)
                         live_db.save_active_trade(
                             strategy_name=selected_strat,
-                            symbol=active_instrument,
+                            symbol=trade_symbol,
                             session_date=today_str,
                             trade_id=next_tid,
                             side="SHORT",
@@ -831,7 +846,7 @@ def render_live_trade_module():
                             regime="TRENDING",
                             nifty_spot_price=curr_spot,
                         )
-                        st.toast(f"🔴 Kotak Live: Executed SHORT Trade #{next_tid} on {active_instrument} @ ₹{entry_fill_price:.2f} on {signal_bar_close_str} candle close!", icon="🔴")
+                        st.toast(f"🔴 Kotak Live: Executed SHORT Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f} on {signal_bar_close_str} candle close!", icon="🔴")
                         st.rerun()
                     else:
                         sig_lbl = latest_signal.signal if latest_signal else "HOLD"
