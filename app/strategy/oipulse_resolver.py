@@ -7,7 +7,14 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
-from scipy.stats import norm
+try:
+    from scipy.stats import norm
+except ImportError:
+    class _Norm:
+        @staticmethod
+        def cdf(x):
+            return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+    norm = _Norm()
 
 from app.data.instrument_loader import parse_expiry_info
 
