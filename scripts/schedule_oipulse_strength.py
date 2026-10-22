@@ -29,8 +29,14 @@ import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from selenium import webdriver
-from selenium.webdriver.common.by import By
+try:
+    from selenium import webdriver
+    from selenium.webdriver.common.by import By
+    HAS_SELENIUM = True
+except ImportError:
+    webdriver = None
+    By = None
+    HAS_SELENIUM = False
 
 DEBUG_PORT = 9222
 DEBUG_ADDRESS = f"127.0.0.1:{DEBUG_PORT}"
@@ -174,6 +180,8 @@ class OIPulseDriver:
             except Exception:
                 self.driver = None
 
+        if not HAS_SELENIUM or webdriver is None:
+            return None
         options = webdriver.ChromeOptions()
         options.add_experimental_option("debuggerAddress", self.address)
         try:

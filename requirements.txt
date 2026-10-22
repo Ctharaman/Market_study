@@ -7,3 +7,5 @@ streamlit>=1.30
 plotly>=5.18
 pyotp>=2.9.0
 kotakneoapi>=3.0.0
+scipy>=1.12.0
+selenium>=4.0.0
