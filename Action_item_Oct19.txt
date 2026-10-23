@@ -37,3 +37,5 @@ this needs to be corrected as total max trade per day should be 3.
 Action Items: 21/10/2026
 ----------------------
 1. Tradestrike price to be captured in audit trails 
+
+back test data from OI for 6 months ...

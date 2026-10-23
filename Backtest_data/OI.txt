@@ -1,0 +1,6 @@
+
+SL.No	Date	Time	LTP	Day H/L Break	Chng. In Call OI	Chng. In Put OI	Diff. in OI	Strength	Direction of chng.	Chng. In Direction	Direction of chng. %	Net PCR	Day High/Low Diff. in OI	Sentiment
+1	01-06-2026	EOD	23382.60	-	4,65,62,555	-86,37,070	-5,51,99,625	−119%	5,98,455	1.07 %	0.19	-	Bearish
+2	01-06-2026	15:30:00	23379.20	-	4,94,39,910	-63,58,170	-5,57,98,080	−113%	51,25,185	8.41 %	0.13	-	Bearish
+3	01-06-2026	15:27:00	23374.20	-	5,80,19,195	-29,04,070	-6,09,23,265	−105%	11,15,270	1.8 %	0.05	-	Bearish
+4	01-06-2026	15:24:00	23367.20	-	6,14,95,005	-5,43,530	-6,20,38,535	−101%	4,76,385	0.76 %	0.01	-	Bearish
