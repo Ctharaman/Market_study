@@ -382,6 +382,7 @@ def render_live_trade_module():
     # Check date settings against current date
     date_is_current = (strat_from == today_str and strat_to == today_str)
     is_mkt_open, mkt_msg = check_market_trading_hours()
+    mkt_badge = "🟢 `OPEN` (09:15 - 15:30 IST)" if is_mkt_open else f"🔴 `CLOSED` ({mkt_msg})"
 
     pt_col1, pt_col2, pt_col3 = st.columns([3, 2, 2])
     with pt_col1:
@@ -522,7 +523,7 @@ def render_live_trade_module():
     if live_ltp <= 0 and candles_df is not None and not candles_df.empty:
         live_ltp = float(candles_df.iloc[-1]["close"])
 
-    # Display Live Ticker & Order Book metrics
+        # Display Live Ticker & Order Book metrics
     m_col1, m_col2, m_col3, m_col4 = st.columns(4)
     m_col1.metric("Live Tick (LTP)", f"₹{live_ltp:,.2f}", f"Kotak: {depth.get('status', 'LIVE')}")
     if candles_df is not None and not candles_df.empty:
@@ -708,6 +709,7 @@ def render_live_trade_module():
             st.info(f"⏳ Current time ({now_time.strftime('%H:%M:%S')}) is past Strategy Entry End ({strategy_entry_end.strftime('%H:%M')}) / Square-off ({strategy_sq_time.strftime('%H:%M')}) from Risk Parameters. New entries are blocked.")
             risk_blocked = True
 
+
         # ---------------- CANDLE CLOSE DECOUPLING LOGIC (LIVE KOTAK) ----------------
         # 2s loop continues for LTP, chart, and MTM/exit monitoring.
         # Strategy entry signal is checked ONLY ONCE at signal bar close (e.g. 14:25:00 close -> 14:25:01 entry).
@@ -730,20 +732,109 @@ def render_live_trade_module():
                 st.warning(f"⏳ **Snooze Period Active ({snooze_val}m):** {snooze_rem_sec}s remaining before next live entry is allowed (Last exit: {last_exit_dt_disp.strftime('%H:%M:%S')}). Immediate next live trade blocked as per strategy snooze rule.")
             else:
                 # Check for new entry signal strictly within market hours & strategy entry window
-                trade_symbol = active_instrument
                 if fo_mode == "OIPulse Mode":
-                    from app.strategy.oipulse_resolver import resolve_oipulse_option
+                    from app.strategy.oipulse_resolver import (
+                        resolve_oipulse_option,
+                        calculate_option_price,
+                        get_live_oipulse_status,
+                    )
+                    underlying_name = str(inst_cfg.get("underlying") or "NIFTY").strip()
+                    oi_status = get_live_oipulse_status(underlying=underlying_name)
                     oi_res = resolve_oipulse_option(
-                        underlying=inst_cfg.get("underlying") or "NIFTY",
+                        underlying=underlying_name,
                         candle_dt=datetime.now(),
                         live_ltp=live_ltp,
+                        live_strength=oi_status.get("strength_val"),
                     )
-                    if oi_res.get("has_signal"):
+
+                    # CRITICAL FIX: If OI strength is not crossed >50 or <-50 (neutral band), BLOCK TRADE!
+                    # Trade must NEVER be executed using NIFTY instrument directly.
+                    if not oi_res.get("has_signal") or not oi_res.get("is_valid_symbol") or oi_res.get("option_type") not in ("CE", "PE"):
+                        st.info(
+                            f"📡 **OI Pulse Standby (Neutral Band):** Real-time OI Strength is **{oi_status.get('strength_str', '0%')}** "
+                            f"(within neutral band -50% to +50%). Trade entry blocked: Waiting for momentum breakout (> +50% for CE, < -50% for PE) "
+                            f"before constructing active option contract from {underlying_name} Option Chain. "
+                            f"Underlying '{underlying_name}' will NOT be traded directly."
+                        )
+                    else:
+                        opt_type = oi_res["option_type"]  # "CE" or "PE"
                         trade_symbol = oi_res["resolved_symbol"]
 
-                if is_new_bar_close:
-                    # STRICTLY EVALUATE STRATEGY CONDITIONS ONLY ONCE AT SIGNAL BAR CLOSE
-                    if latest_signal is not None and latest_signal.signal == "LONG" and side_val in ("BOTH", "LONG"):
+                        if trade_symbol == underlying_name or trade_symbol in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+                            st.error(f"Cannot execute trade: Resolved symbol '{trade_symbol}' is underlying index, not option contract.")
+                        else:
+                            signal_matched = False
+                            if opt_type == "CE" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                                signal_matched = True
+                            elif opt_type == "PE" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
+                                signal_matched = True
+
+                            if signal_matched:
+                                opt_price = float(gw.get_ltp(trade_symbol) or 0.0)
+                                if opt_price <= 0:
+                                    opt_price = calculate_option_price(
+                                        underlying_price=live_ltp,
+                                        strike_price=float(oi_res["strike"]),
+                                        option_type=opt_type,
+                                        candle_dt=datetime.now(),
+                                        expiry_dt=oi_res["expiry_date"],
+                                    )
+                                entry_p = round(max(opt_price, 10.0), 2)
+                                tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
+                                sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
+                                next_tid = 6000 + len(real_trades) + 1
+
+                                # Trigger Live Orders on Kotak for option contract
+                                entry_order = gw.place_market_order(
+                                    symbol=trade_symbol,
+                                    side="BUY",
+                                    quantity=lot_size,
+                                    reference_price=entry_p,
+                                )
+                                entry_fill_time = entry_order.fill_time or now_time_str
+                                entry_fill_price = float(entry_order.fill_price or entry_p)
+
+                                # Place Target limit order
+                                tgt_order = gw.place_target_order(
+                                    symbol=trade_symbol,
+                                    side="SELL",
+                                    quantity=lot_size,
+                                    target_price=tgt_p,
+                                )
+
+                                # Place Stop Loss SL-M order
+                                sl_order = gw.place_stoploss_order(
+                                    symbol=trade_symbol,
+                                    side="SELL",
+                                    quantity=lot_size,
+                                    stoploss_price=sl_p,
+                                )
+
+                                # Add active record in Live Trade database
+                                spot_df_candles = load_nifty_spot_historical()
+                                curr_spot = resolve_nifty_spot_price(entry_fill_time, trade_symbol, entry_fill_price, spot_df_candles, scored_candles)
+                                live_db.save_active_trade(
+                                    strategy_name=selected_strat,
+                                    symbol=trade_symbol,
+                                    session_date=today_str,
+                                    trade_id=next_tid,
+                                    side="LONG",
+                                    quantity=lot_size,
+                                    entry_time=entry_fill_time,
+                                    entry_price=entry_fill_price,
+                                    stop_loss=sl_p,
+                                    target=tgt_p,
+                                    score=latest_score,
+                                    regime="TRENDING",
+                                    nifty_spot_price=curr_spot,
+                                )
+                                st.toast(f"🚀 Kotak Live: Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}!", icon="🚀")
+                                st.rerun()
+
+                else:
+                    # Normal Mode (fo_mode != "OIPulse Mode"):
+                    trade_symbol = active_instrument
+                    if latest_score >= long_th and side_val in ("BOTH", "LONG"):
                         entry_p = live_ltp
                         tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
                         sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
@@ -760,7 +851,7 @@ def render_live_trade_module():
                         entry_fill_price = float(entry_order.fill_price or entry_p)
 
                         # Place Target limit order
-                        gw.place_target_order(
+                        tgt_order = gw.place_target_order(
                             symbol=trade_symbol,
                             side="SELL",
                             quantity=lot_size,
@@ -768,7 +859,7 @@ def render_live_trade_module():
                         )
 
                         # Place Stop Loss SL-M order
-                        gw.place_stoploss_order(
+                        sl_order = gw.place_stoploss_order(
                             symbol=trade_symbol,
                             side="SELL",
                             quantity=lot_size,
@@ -793,10 +884,10 @@ def render_live_trade_module():
                             regime="TRENDING",
                             nifty_spot_price=curr_spot,
                         )
-                        st.toast(f"🟢 Kotak Live: Executed LONG Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f} on {signal_bar_close_str} candle close!", icon="🟢")
+                        st.toast(f"🚀 Kotak Live: Executed LONG Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}!", icon="🚀")
                         st.rerun()
 
-                    elif latest_signal is not None and latest_signal.signal == "SHORT" and side_val in ("BOTH", "SHORT"):
+                    elif latest_score <= short_th and side_val in ("BOTH", "SHORT"):
                         entry_p = live_ltp
                         tgt_p = round(entry_p * (1.0 - tgt_val / 100.0), 2)
                         sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
@@ -813,7 +904,7 @@ def render_live_trade_module():
                         entry_fill_price = float(entry_order.fill_price or entry_p)
 
                         # Place Target limit order
-                        gw.place_target_order(
+                        tgt_order = gw.place_target_order(
                             symbol=trade_symbol,
                             side="BUY",
                             quantity=lot_size,
@@ -821,7 +912,7 @@ def render_live_trade_module():
                         )
 
                         # Place Stop Loss SL-M order
-                        gw.place_stoploss_order(
+                        sl_order = gw.place_stoploss_order(
                             symbol=trade_symbol,
                             side="BUY",
                             quantity=lot_size,
@@ -846,25 +937,9 @@ def render_live_trade_module():
                             regime="TRENDING",
                             nifty_spot_price=curr_spot,
                         )
-                        st.toast(f"🔴 Kotak Live: Executed SHORT Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f} on {signal_bar_close_str} candle close!", icon="🔴")
+                        st.toast(f"🔻 Kotak Live: Executed SHORT Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}!", icon="🔻")
                         st.rerun()
-                    else:
-                        sig_lbl = latest_signal.signal if latest_signal else "HOLD"
-                        reasons_lbl = ", ".join(latest_signal.reasons) if latest_signal and latest_signal.reasons else "Score threshold not met"
-                        st.caption(f"⏸️ **Kotak Live Signal Bar Close Check ({signal_bar_close_str or now_time_str}):** Signal: `{sig_lbl}` | Score: `{latest_score}` (Req: LONG ≥ {long_th}, SHORT ≤ {short_th}) | Conditions: {reasons_lbl}. No entry triggered.")
-                else:
-                    sig_lbl = latest_signal.signal if latest_signal else "HOLD"
-                    st.markdown(
-                        f"""
-                        <div style="background: rgba(0, 229, 255, 0.08); border: 1px solid rgba(0, 229, 255, 0.3); border-radius: 8px; padding: 10px 14px; margin-bottom: 10px;">
-                            <span style="font-weight: 700; color: #00e5ff;">⏳ CANDLE CLOSE TRIGGER ACTIVE (KOTAK LIVE):</span>
-                            <span style="color: #fff;"> Next signal check at <b>{timing_info['next_close_str']}</b> ({timing_info['remaining_sec']}s remaining) on <b>{timeframe_m}m</b> candle close.</span>
-                            <br>
-                            <span style="font-size: 0.85rem; color: #bbb;">Last Signal Bar: <b>{signal_bar_ts or 'Waiting...'}</b> (Closed at {signal_bar_close_str or 'N/A'}) &nbsp;|&nbsp; Signal: <b>{sig_lbl}</b> &nbsp;|&nbsp; Score: <b>{latest_score}</b> &nbsp;|&nbsp; Continuous 2s LTP, chart & exit monitoring active.</span>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
+
 
         elif active_open_trade is not None:
             # Active trade is running: watch for Square-off Time, Target, or Stop Loss execution
@@ -882,9 +957,7 @@ def render_live_trade_module():
 
             now_time = datetime.now().time()
             exit_triggered = None
-            if now_time >= strategy_sq_time:
-                exit_triggered = "SQUARE_OFF"
-            elif not candles_df.empty and pd.to_datetime(candles_df.iloc[-1]["timestamp"]).time() >= strategy_sq_time:
+            if now_time >= strategy_sq_time or (not candles_df.empty and pd.to_datetime(candles_df.iloc[-1]["timestamp"]).time() >= strategy_sq_time):
                 exit_triggered = "SQUARE_OFF"
             elif e_side == "LONG":
                 if tgt > 0 and live_ltp >= tgt:
@@ -1074,13 +1147,13 @@ def render_live_trade_module():
     # Equity Curve and Daily Net P&L Charts
     # ==============================================================================
     if not real_trades.empty:
-        ch_l, ch_r = st.columns(2)
-        with ch_l:
+        ch1, ch2, ch3 = st.columns(3)
+        with ch1:
             st.subheader("Equity Curve")
             eq = pd.concat([pd.Series([capital]), capital + real_trades.sort_values("id")["net_pnl"].cumsum()], ignore_index=True)
             st.line_chart(eq.rename("Equity (₹)"))
 
-        with ch_r:
+        with ch2:
             st.subheader("Daily Net P&L")
             if "session_date" in real_trades.columns:
                 daily_pnl = real_trades.groupby("session_date")["net_pnl"].sum()
@@ -1090,27 +1163,171 @@ def render_live_trade_module():
                 daily_pnl = real_trades.groupby("day")["net_pnl"].sum()
                 st.bar_chart(daily_pnl)
 
-        # Breakdowns
-        b_l, b_r = st.columns(2)
-        with b_l:
-            st.subheader("By Exit Reason")
-            by_exit = real_trades.groupby("exit_reason")["net_pnl"].agg(
-                Trades="count", Net_PnL="sum", Avg_Trade="mean"
-            ).round(2)
-            st.dataframe(by_exit, use_container_width=True)
+        with ch3:
+            st.subheader("Monthly Net P&L")
+            date_src = real_trades["session_date"] if "session_date" in real_trades.columns else (real_trades["exit_time"] if "exit_time" in real_trades.columns else None)
+            if date_src is not None:
+                dt = pd.to_datetime(date_src.astype(str).str.slice(0, 10), errors="coerce")
+                m_df = real_trades.assign(
+                    month_key=dt.dt.strftime("%Y-%m"),
+                    month_label=dt.dt.strftime("%b %Y")
+                ).dropna(subset=["month_key"])
+                if not m_df.empty:
+                    monthly_pnl = m_df.groupby(["month_key", "month_label"])["net_pnl"].sum().reset_index()
+                    monthly_pnl = monthly_pnl.sort_values("month_key").set_index("month_label")["net_pnl"]
+                    st.bar_chart(monthly_pnl)
 
-        with b_r:
-            st.subheader("By Side & Regime")
-            if "regime" in real_trades.columns and (real_trades["regime"] != "").any():
-                by_regime = real_trades.groupby("regime")["net_pnl"].agg(
+        import sqlite3
+        db_oi_file = PROJECT_ROOT / "data" / "backtest.db"
+        oi_conn = None
+        if os.path.exists(db_oi_file):
+            try:
+                oi_conn = sqlite3.connect(db_oi_file)
+            except Exception:
+                oi_conn = None
+        oi_cur = oi_conn.cursor() if oi_conn else None
+
+        c_ts_map = {}
+        if candles_df is not None and not candles_df.empty and "timestamp" in candles_df.columns:
+            for _, c_row in candles_df.iterrows():
+                ts_key = str(c_row["timestamp"])[:19]
+                val = c_row.get("ltp", c_row.get("close"))
+                if val is not None and pd.notna(val):
+                    c_ts_map[ts_key] = float(val)
+
+        import re
+        underlying_name = str(inst_cfg.get("underlying") or "NIFTY").strip()
+        def get_trade_instrument_and_opt_type(row):
+            # 1. Resolve active constructed instrument name
+            sym = str(row.get("symbol") or "").strip()
+            if not sym or sym.lower() in ("none", "nan", ""):
+                sym = str(active_instrument or inst_cfg.get("tradingsymbol") or inst_cfg.get("symbol") or underlying_name or "").strip()
+
+            cfg_sym = str(inst_cfg.get("tradingsymbol") or inst_cfg.get("symbol") or "").strip()
+            cfg_eq = str(inst_cfg.get("equity_name") or active_instrument or "").strip()
+
+            if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+                if cfg_sym and cfg_sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY") and re.search(r"(?:\d+[\s\-_]?|\b)(CE|PE)$", cfg_sym.upper()):
+                    sym = cfg_sym
+                elif cfg_eq and re.search(r"(?:\d+[\s\-_]?|\b)(CE|PE)$", cfg_eq.upper()) and "OIPulse" not in cfg_eq:
+                    sym = cfg_eq
+
+            # 2. Resolve Index-LTP from oi_strength table
+            idx_ltp = np.nan
+            for k in ("index_ltp", "Index-LTP", "index_price"):
+                if k in row and pd.notna(row[k]):
+                    try:
+                        idx_ltp = round(float(row[k]), 2)
+                        break
+                    except Exception:
+                        pass
+
+            if pd.isna(idx_ltp):
+                e_ts = row.get("entry_time") or row.get("signal_time")
+                if e_ts and pd.notna(e_ts):
+                    try:
+                        dt = pd.to_datetime(e_ts)
+                        d_str = dt.strftime("%d-%m-%Y")
+                        t_str = dt.strftime("%H:%M:%S")
+
+                        if oi_cur:
+                            oi_cur.execute("SELECT LTP FROM oi_strength WHERE Date = ? AND Time = ? LIMIT 1", (d_str, t_str))
+                            r_ltp = oi_cur.fetchone()
+                            if not r_ltp:
+                                oi_cur.execute("SELECT LTP FROM oi_strength WHERE Date = ? AND Time <= ? ORDER BY Time DESC LIMIT 1", (d_str, t_str))
+                                r_ltp = oi_cur.fetchone()
+                            if not r_ltp:
+                                oi_cur.execute("SELECT LTP FROM oi_strength WHERE Date = ? AND Time >= ? ORDER BY Time ASC LIMIT 1", (d_str, t_str))
+                                r_ltp = oi_cur.fetchone()
+                            if r_ltp and r_ltp[0] is not None:
+                                idx_ltp = round(float(r_ltp[0]), 2)
+                    except Exception:
+                        pass
+
+                    if pd.isna(idx_ltp):
+                        ts_k = str(e_ts)[:19]
+                        if ts_k in c_ts_map:
+                            idx_ltp = round(c_ts_map[ts_k], 2)
+
+            # 3. Resolve Option Type (CE or PE)
+            opt_t = ""
+            for k in ("opt_type", "option_type", "Option Type"):
+                if k in row and pd.notna(row[k]) and str(row[k]).strip() and str(row[k]).strip().lower() != "none":
+                    opt_t = str(row[k]).strip().upper()
+                    break
+
+            if not opt_t or opt_t == "-":
+                sym_upper = sym.upper()
+                m_sym = re.search(r"(?:^|[_\-\s\d])(CE|PE)$", sym_upper) or re.search(r"\b(CE|PE)\b", sym_upper)
+                if m_sym:
+                    opt_t = m_sym.group(1)
+                elif sym in (underlying_name, "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+                    cfg_opt = str(inst_cfg.get("option_type") or "").upper()
+                    cfg_eq_upper = cfg_eq.upper()
+                    m_eq = re.search(r"(?:\d+[\s\-_]?|\b)(CE|PE)$", cfg_eq_upper)
+                    if "CE" in cfg_opt:
+                        opt_t = "CE"
+                    elif "PE" in cfg_opt:
+                        opt_t = "PE"
+                    elif m_eq:
+                        opt_t = m_eq.group(1)
+                    else:
+                        opt_t = "-"
+                else:
+                    opt_t = "-"
+
+            return pd.Series([sym, idx_ltp, opt_t], index=["Instrument", "Index-LTP", "Option Type"])
+
+        if not real_trades.empty:
+            real_trades[["Instrument", "Index-LTP", "Option Type"]] = real_trades.apply(get_trade_instrument_and_opt_type, axis=1)
+        if not trades.empty:
+            trades[["Instrument", "Index-LTP", "Option Type"]] = trades.apply(get_trade_instrument_and_opt_type, axis=1)
+
+        if oi_conn:
+            try:
+                oi_conn.close()
+            except Exception:
+                pass
+
+        # Breakdowns
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            st.subheader("By Exit Reason")
+            if not real_trades.empty and "exit_reason" in real_trades.columns and real_trades["exit_reason"].dropna().nunique() > 0:
+                by_exit = real_trades.groupby("exit_reason")["net_pnl"].agg(
                     Trades="count", Net_PnL="sum", Avg_Trade="mean"
                 ).round(2)
-                st.dataframe(by_regime, use_container_width=True)
+                st.dataframe(by_exit, use_container_width=True)
             else:
-                by_side = real_trades.groupby("side")["net_pnl"].agg(
+                empty_exit = pd.DataFrame(columns=["Trades", "Net_PnL", "Avg_Trade"])
+                empty_exit.index.name = "exit_reason"
+                st.dataframe(empty_exit, use_container_width=True)
+
+        with b2:
+            st.subheader("Option Type PE: By Exit Reason")
+            pe_trades = real_trades[real_trades["Option Type"].astype(str).str.upper() == "PE"] if "Option Type" in real_trades.columns else pd.DataFrame()
+            if not pe_trades.empty and "exit_reason" in pe_trades.columns and pe_trades["exit_reason"].dropna().nunique() > 0:
+                by_exit_pe = pe_trades.groupby("exit_reason")["net_pnl"].agg(
                     Trades="count", Net_PnL="sum", Avg_Trade="mean"
                 ).round(2)
-                st.dataframe(by_side, use_container_width=True)
+                st.dataframe(by_exit_pe, use_container_width=True)
+            else:
+                empty_pe = pd.DataFrame(columns=["Trades", "Net_PnL", "Avg_Trade"])
+                empty_pe.index.name = "exit_reason"
+                st.dataframe(empty_pe, use_container_width=True)
+
+        with b3:
+            st.subheader("Option Type CE: By Exit Reason")
+            ce_trades = real_trades[real_trades["Option Type"].astype(str).str.upper() == "CE"] if "Option Type" in real_trades.columns else pd.DataFrame()
+            if not ce_trades.empty and "exit_reason" in ce_trades.columns and ce_trades["exit_reason"].dropna().nunique() > 0:
+                by_exit_ce = ce_trades.groupby("exit_reason")["net_pnl"].agg(
+                    Trades="count", Net_PnL="sum", Avg_Trade="mean"
+                ).round(2)
+                st.dataframe(by_exit_ce, use_container_width=True)
+            else:
+                empty_ce = pd.DataFrame(columns=["Trades", "Net_PnL", "Avg_Trade"])
+                empty_ce.index.name = "exit_reason"
+                st.dataframe(empty_ce, use_container_width=True)
 
     # ==============================================================================
     # Trade Audit Trail (All Executions)
@@ -1204,8 +1421,9 @@ def render_live_trade_module():
         df_trail["Display_ID"] = df_trail.apply(format_trade_id_display, axis=1)
 
         cols_wanted = [
-            "Display_ID", "side", "regime", "Calculated_Score", "session_date", "entry_time", "exit_time",
-            "quantity", "nifty_spot_price", "entry_price", "execution_time_sec", "Margin used", "peak_gain",
+
+            "Display_ID", "Instrument", "Index-LTP", "Option Type", "side", "regime", "Calculated_Score", "session_date", "entry_time", "exit_time", "quantity", "nifty_spot_price", "entry_price", "execution_time_sec", "Margin used", "peak_gain",
+
             "5%", "10%", "15%", "20%", "25%", "30%",
             "exit_price", "stop_loss", "target",
             "exit_reason", "gross_pnl", "charges", "net_pnl", "status",
@@ -1225,8 +1443,10 @@ def render_live_trade_module():
                 return ["color: #888888; font-style: italic; background-color: rgba(255, 255, 255, 0.02);"] * len(row)
             return [""] * len(row)
 
-        styled_trail = df_trail[display_cols].style.apply(highlight_active_rows, axis=1).format({
+
+        format_dict = {
             "nifty_spot_price": "₹{:,.2f}",
+
             "entry_price": "₹{:.2f}",
             "exit_price": "₹{:.2f}",
             "gross_pnl": "₹{:+,.2f}",
@@ -1235,7 +1455,9 @@ def render_live_trade_module():
             "Margin used": "₹{:,.2f}",
             "stop_loss": "₹{:.2f}",
             "target": "₹{:.2f}",
-        }, na_rep="-")
+            "Index-LTP": "{:.2f}",
+        }
+        styled_trail = df_trail[display_cols].style.apply(highlight_active_rows, axis=1).format(format_dict, na_rep="-")
 
         st.dataframe(
             styled_trail,
@@ -1243,6 +1465,9 @@ def render_live_trade_module():
             hide_index=True,
             column_config={
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily live trade run identifier mapped to Strategy Name"),
+                "Instrument": st.column_config.TextColumn("Instrument", help="Active constructed instrument / contract symbol (option chain name)"),
+                "Index-LTP": st.column_config.NumberColumn("Index-LTP", help="Underlying Index LTP from oi_strength table at trade entry (used to validate constructed option strike)", format="%.2f"),
+                "Option Type": st.column_config.TextColumn("Option Type", help="Option contract type: CE (Call) or PE (Put)"),
                 "session_date": st.column_config.TextColumn("Session Date"),
                 "status": st.column_config.TextColumn("Status", help="ACTIVE (Open), CLOSED, or NO_TRADE"),
                 "nifty_spot_price": st.column_config.NumberColumn(
@@ -1354,23 +1579,20 @@ def render_live_trade_module():
                 use_container_width=True,
             )
 
-        styled_trail_2 = trades_2.style.apply(highlight_active_rows, axis=1).format({
-            "nifty_spot_price": "₹{:,.2f}",
-            "entry_price": "₹{:.2f}",
-            "exit_price": "₹{:.2f}",
-            "gross_pnl": "₹{:+,.2f}",
-            "charges": "₹{:.2f}",
-            "net_pnl": "₹{:+,.2f}",
-            "Margin used": "₹{:,.2f}",
-            "stop_loss": "₹{:.2f}",
-            "target": "₹{:.2f}",
-        }, na_rep="-")
+
+        fmt_2 = {k: v for k, v in format_dict.items() if k in trades_2.columns}
+        styled_trail_2 = trades_2.style.apply(highlight_active_rows, axis=1).format(fmt_2, na_rep="-")
+
         st.dataframe(
             styled_trail_2,
             use_container_width=True,
             hide_index=True,
             column_config={
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily live trade run identifier mapped to Strategy Name"),
+
+                "Instrument": st.column_config.TextColumn("Instrument", help="Active constructed instrument / contract symbol (option chain name)"),
+                "Index-LTP": st.column_config.NumberColumn("Index-LTP", help="Underlying Index LTP from oi_strength table at trade entry (used to validate constructed option strike)", format="%.2f"),
+                "Option Type": st.column_config.TextColumn("Option Type", help="Option contract type: CE (Call) or PE (Put)"),
                 "session_date": st.column_config.TextColumn("Session Date"),
                 "status": st.column_config.TextColumn("Status", help="ACTIVE (Open), CLOSED, or NO_TRADE"),
                 "nifty_spot_price": st.column_config.NumberColumn(
@@ -1393,131 +1615,15 @@ def render_live_trade_module():
                     format="₹%.2f",
                 ),
                 "peak_gain": st.column_config.TextColumn("peak_gain", help="Crossed profit slab reached before reversing to exit / Stop."),
+
             },
         )
 
     else:
         st.info(f"No live trades recorded yet for strategy `{selected_strat}` within the previous one month.")
 
-    # ==============================================================================
-    # Historical Raw Data (All Records)
-    # Filtered strictly for regular market trading hours (09:15:00 to 15:30:00 IST)
-    # ==============================================================================
-    st.markdown("---")
-    st.subheader("📊 Historical Raw Data (All Records)")
 
-    executed_dates = live_db.get_executed_dates_for_strategy(selected_strat, max_days=30)
-    if not executed_dates and not trades.empty:
-        # Fallback to unique dates in trades table
-        executed_dates = [
-            str(d) for d in trades["session_date"].dropna().unique()
-            if str(d) >= one_month_ago_str
-        ]
-
-    # Load raw candles from local store / Kotak cache
-    timeframe_val = int(inst_cfg.get("timeframe", 5))
-    raw_df = pd.DataFrame()
-
-    if candles_df is not None and not candles_df.empty:
-        raw_df = candles_df.copy()
-    else:
-        candle_files = [
-            f"data/{active_instrument.lower()}_{timeframe_val}m.csv",
-            f"data/{active_instrument.lower()}_5m.csv",
-            f"data/{active_instrument.lower()}_1m.csv",
-        ]
-        for cf in candle_files:
-            if os.path.exists(cf):
-                raw_df = load_csv(cf)
-                if raw_df is not None and not raw_df.empty:
-                    break
-
-    if raw_df is not None and not raw_df.empty:
-        raw_df["timestamp"] = pd.to_datetime(raw_df["timestamp"])
-        if raw_df["timestamp"].dt.tz is not None:
-            raw_df["timestamp"] = raw_df["timestamp"].dt.tz_localize(None)
-
-        # Filter strictly for regular market hours (09:15 to 15:30)
-        raw_df = raw_df[
-            (raw_df["timestamp"].dt.time >= time(9, 15, 0)) &
-            (raw_df["timestamp"].dt.time <= time(15, 30, 0))
-        ].reset_index(drop=True)
-
-        # Filter strictly for previous one month
-        mask_month = (raw_df["timestamp"].dt.date >= one_month_ago) & (raw_df["timestamp"].dt.date <= today)
-
-        # Also filter strictly for dates where live trades were executed
-        if executed_dates:
-            exec_dates_set = set(pd.to_datetime(d).date() for d in executed_dates)
-            mask_exec = raw_df["timestamp"].dt.date.isin(exec_dates_set)
-            filtered_raw = raw_df[mask_month & mask_exec].copy()
-            if filtered_raw.empty:
-                filtered_raw = raw_df[mask_month].copy()
-        else:
-            filtered_raw = raw_df[mask_month].copy()
-
-        if not filtered_raw.empty:
-            filtered_raw = filtered_raw.sort_values("timestamp").reset_index(drop=True)
-
-            # Direction Of Change
-            diff = filtered_raw["close"].diff()
-            direction_col = pd.Series("", index=filtered_raw.index, dtype=str)
-            direction_col[diff > 0] = "🟢 UP"
-            direction_col[diff < 0] = "🔴 DOWN"
-            if len(direction_col) > 0:
-                direction_col.iloc[0] = ""
-            filtered_raw["Direction Of Change"] = direction_col
-
-            def style_direction_cell(val):
-                if "UP" in str(val) or "🟢" in str(val):
-                    return "background-color: rgba(38, 166, 154, 0.22); color: #26a69a; font-weight: 700; border-radius: 4px;"
-                elif "DOWN" in str(val) or "🔴" in str(val):
-                    return "background-color: rgba(239, 83, 80, 0.22); color: #ef5350; font-weight: 700; border-radius: 4px;"
-                return ""
-
-            styled_raw = filtered_raw.style.map(
-                style_direction_cell, subset=["Direction Of Change"]
-            ).format({
-                "open": "{:.2f}",
-                "high": "{:.2f}",
-                "low": "{:.2f}",
-                "close": "{:.2f}",
-                "volume": "{:,.0f}",
-            })
-
-            st.caption(
-                f"Displaying **{len(filtered_raw):,}** historical records for live trade executed dates within the previous 1 month "
-                f"(`{one_month_ago_str}` to `{today_str}`) strictly between 09:15:00 and 15:30:00 IST. Older data is excluded."
-            )
-
-            st.dataframe(
-                styled_raw,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "timestamp": st.column_config.TextColumn("timestamp"),
-                    "open": st.column_config.NumberColumn("open", format="%.2f"),
-                    "high": st.column_config.NumberColumn("high", format="%.2f"),
-                    "low": st.column_config.NumberColumn("low", format="%.2f"),
-                    "close": st.column_config.NumberColumn("close", format="%.2f"),
-                    "volume": st.column_config.NumberColumn("volume", format="%d"),
-                    "Direction Of Change": st.column_config.TextColumn("Direction Of Change"),
-                },
-            )
-
-            csv_bytes = filtered_raw.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                "⬇️ Download Historical Raw Data (CSV)",
-                data=csv_bytes,
-                file_name=f"{active_instrument}_live_trade_raw_candles_{one_month_ago_str}_{today_str}.csv",
-                mime="text/csv",
-                key="btn_dl_raw_candles_live",
-            )
-        else:
-            st.info(f"No historical raw candles found for live trade executed dates between `{one_month_ago_str}` and `{today_str}`.")
-    else:
-        st.info("No raw candle dataset available for this instrument.")
-
+    # 
     # ---------------- 2-Second Live Auto Refresh Loop ----------------
     if is_live_running or active_open_trade is not None:
         _time.sleep(2.0)
