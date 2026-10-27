@@ -49,6 +49,16 @@ from app.ui.backtest_app import (
     load_nifty_spot_historical,
     resolve_nifty_spot_price,
 )
+from app.strategy.oipulse_resolver import (
+    calculate_oipulse_strike_and_type,
+    calculate_option_price,
+    get_live_oipulse_status,
+    get_or_fetch_active_option_candles,
+    parse_oipulse_contract_symbol,
+    resolve_nearest_expiry_date,
+    resolve_oipulse_option,
+    validate_oipulse_contract_symbol,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -501,14 +511,48 @@ def render_paper_trade_module():
     strategy_entry_start = parse_time_param(risk_cfg.get("entry_start"), time(9, 20))
     strategy_entry_end = parse_time_param(risk_cfg.get("entry_end"), time(15, 0))
 
+    # Fetch accumulated paper trades for this strategy within previous 1 month
+    accumulated_trades_list = paper_db.get_accumulated_trades_for_strategy(selected_strat, max_days=30)
+    trades = pd.DataFrame(accumulated_trades_list) if accumulated_trades_list else pd.DataFrame()
+
+    active_open_trade = None
+    if not trades.empty and "status" in trades.columns:
+        open_rows = trades[trades["status"] == "ACTIVE"]
+        if not open_rows.empty:
+            active_open_trade = open_rows.iloc[0].to_dict()
+
     # Resolve active instrument
     fo_mode = inst_cfg.get("fo_mode", "Normal Mode")
     underlying_name = str(inst_cfg.get("underlying") or "NIFTY").strip()
-    active_instrument = inst_cfg.get("tradingsymbol") or inst_cfg.get("symbol") or "NIFTY26OCT22500PE"
-    if fo_mode == "OIPulse Mode":
-        active_instrument = underlying_name
-    elif active_instrument in ("NIFTY", "BANKNIFTY", None, ""):
-        active_instrument = "NIFTY26OCT22500PE"
+    ce_strength = float(inst_cfg.get("ce_strength", 50.0))
+    pe_strength = float(inst_cfg.get("pe_strength", -50.0))
+    oi_status = get_live_oipulse_status(underlying=underlying_name, ce_strength=ce_strength, pe_strength=pe_strength)
+
+    # 10-Step Lifecycle:
+    # If active open position exists (Step 7/8/9), Step 2 Strike Rotation is STOPPED!
+    if active_open_trade is not None:
+        active_instrument = str(active_open_trade.get("symbol"))
+    elif fo_mode == "OIPulse Mode":
+        # Step 1: Check OI Strength breakout (>ce_strength or <pe_strength)
+        strength_val = float(oi_status.get("strength_val", 0.0) or 0.0)
+        if strength_val > ce_strength or strength_val < pe_strength:
+            # Step 2: Construct Active Instrument
+            cand = oi_status.get("active_instrument")
+            # Step 3: Validate check
+            if cand:
+                is_valid, _ = validate_oipulse_contract_symbol(cand, underlying=underlying_name)
+                active_instrument = cand if is_valid else None
+            else:
+                active_instrument = None
+        else:
+            # Step 1: Standby (Neutral band)
+            active_instrument = None
+    else:
+        raw_sym = inst_cfg.get("tradingsymbol") or inst_cfg.get("symbol")
+        if raw_sym in ("NIFTY", "BANKNIFTY", None, ""):
+            active_instrument = "NIFTY26OCT22500PE"
+        else:
+            active_instrument = raw_sym
 
     # Current date and previous 1 month date window (strictly 30 days)
     today = date.today()
@@ -527,18 +571,18 @@ def render_paper_trade_module():
 
     # Page Heading: Display "Strategy Name" as Heading
     if fo_mode == "OIPulse Mode":
-        st.header(f"Results: {selected_strat} ({underlying_name} Option Chain)")
+        if active_open_trade is not None:
+            st.header(f"Results: {selected_strat} ({active_instrument} — In Trade)")
+        elif active_instrument:
+            st.header(f"Results: {selected_strat} ({active_instrument})")
+        else:
+            st.header(f"Results: {selected_strat} ({underlying_name} Option Chain — Standby)")
     else:
         st.header(f"Results: {selected_strat} ({active_instrument})")
     st.caption(f"Strategy: `{selected_strat}` | Period: {one_month_ago_str} to {today_str}{tsl_info} | Square-off Time: **{strategy_sq_time.strftime('%H:%M')} IST**")
 
-
     # Notice
     st.warning("⚠️ **Notice:** Past results do not predict future results. Changing parameters after seeing results turns this data into in-sample data.")
-
-    # Fetch accumulated paper trades for this strategy within previous 1 month
-    accumulated_trades_list = paper_db.get_accumulated_trades_for_strategy(selected_strat, max_days=30)
-    trades = pd.DataFrame(accumulated_trades_list) if accumulated_trades_list else pd.DataFrame()
 
     real_trades = (
         trades[trades["status"] != "NO_TRADE"].copy()
@@ -666,10 +710,9 @@ def render_paper_trade_module():
     mkt_badge = "🟢 `OPEN` (09:15 - 15:30 IST)" if is_mkt_open else f"🔴 `CLOSED` ({mkt_msg})"
 
     # Render OI Pulse Live Strength Feed & Status
-    from app.strategy.oipulse_resolver import get_live_oipulse_status
     from scripts.schedule_oipulse_strength import is_paper_trade_auto_triggered, ActiveSchedulerConfig
 
-    oi_status = get_live_oipulse_status(underlying=underlying_name)
+    oi_status = get_live_oipulse_status(underlying=underlying_name, ce_strength=ce_strength, pe_strength=pe_strength)
 
     pt_col1, pt_col2, pt_col3 = st.columns([3, 2, 2])
     with pt_col1:
@@ -677,7 +720,7 @@ def render_paper_trade_module():
             if oi_status.get("has_active_instrument") and oi_status.get("active_instrument"):
                 inst_badge = f"`{oi_status['active_instrument']}` ({oi_status.get('option_type')} Strike {oi_status.get('strike')})"
             else:
-                inst_badge = f"*Standby* (Neutral OI Strength: `{oi_status.get('strength_str', '0%')}` &bull; Waiting for >50% or <-50%)"
+                inst_badge = f"*Standby* (Neutral OI Strength: `{oi_status.get('strength_str', '0%')}` &bull; Waiting for >{ce_strength:.0f}% or <{pe_strength:.0f}%)"
             st.markdown(f"**Underlying:** `{underlying_name}` &nbsp;|&nbsp; **Constructed Active Instrument:** {inst_badge} &nbsp;|&nbsp; **Mode:** `OIPulse Mode`")
         else:
             st.markdown(f"**Active Instrument:** `{active_instrument}` &nbsp;|&nbsp; **Segment:** `{inst_cfg.get('market_segment', 'NSE F&O')}`")
@@ -799,45 +842,82 @@ def render_paper_trade_module():
                 )
 
     # ---------------- Active Execution Engine & Live Kotak Chart ----------------
-    active_open_trade = None
-    if not trades.empty and "status" in trades.columns:
-        open_rows = trades[trades["status"] == "ACTIVE"]
-        if not open_rows.empty:
-            active_open_trade = open_rows.iloc[0].to_dict()
-
     gateway = get_gateway("KOTAK")
-    # For spot index names like NIFTY, use live spot LTP from OI Pulse feed directly to prevent invalid Kotak scrip calls
-    if active_instrument in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTY 50") and oi_status.get("ltp"):
-        live_ltp = float(oi_status["ltp"])
-        depth = {"ltp": live_ltp, "buy_depth": [], "sell_depth": [], "total_buy_qty": 0, "total_sell_qty": 0}
-    else:
-        depth = gateway.get_live_market_depth(active_instrument, inst_cfg.get("instrument_key"))
-        live_ltp = float(depth.get("ltp") or 0.0)
-        if (not live_ltp or live_ltp <= 0.0) and oi_status.get("ltp"):
-            live_ltp = float(oi_status["ltp"])
+    timeframe_m = int(inst_cfg.get("timeframe", 1))
 
-    # Fetch today's intraday candles
-    timeframe_m = int(inst_cfg.get("timeframe", 5))
-    candles_df = gateway.fetch_historical_candles(
-        symbol=active_instrument,
+    # Fetch underlying intraday candles from Kotak gateway or local fallbacks
+    underlying_candles = gateway.fetch_historical_candles(
+        symbol=underlying_name,
         instrument_key=inst_cfg.get("instrument_key", ""),
         timeframe_minutes=timeframe_m,
         start_date=today,
         end_date=today,
     )
-
-    if candles_df is None or candles_df.empty:
-        # Fallback to local files for seamless testing/offline replay
-        fallbacks = [
-            f"data/{active_instrument.lower()}_{timeframe_m}m.csv",
-            f"data/{active_instrument.lower()}_5m.csv",
-            "data/nifty26oct22500pe_5m.csv",
-            "data/nifty26oct22500pe_1m.csv",
-        ]
-        for fb in fallbacks:
+    if underlying_candles is None or underlying_candles.empty:
+        for fb in [
+            f"data/{underlying_name.lower()}_{timeframe_m}m.csv",
+            f"data/{underlying_name.lower()}_5m.csv",
+            "data/nifty_5m.csv",
+            "data/nifty_1m.csv",
+        ]:
             if os.path.exists(fb):
-                candles_df = load_csv(fb)
+                underlying_candles = load_csv(fb)
                 break
+
+    if underlying_candles is not None and not underlying_candles.empty:
+        underlying_candles["timestamp"] = pd.to_datetime(underlying_candles["timestamp"])
+        if underlying_candles["timestamp"].dt.tz is not None:
+            underlying_candles["timestamp"] = underlying_candles["timestamp"].dt.tz_localize(None)
+        underlying_candles = underlying_candles[
+            (underlying_candles["timestamp"].dt.time >= time(9, 15, 0)) &
+            (underlying_candles["timestamp"].dt.time <= time(15, 30, 0))
+        ].reset_index(drop=True)
+
+    underlying_ltp = float(oi_status.get("ltp") or 0.0)
+    if underlying_ltp <= 0.0 and underlying_candles is not None and not underlying_candles.empty:
+        underlying_ltp = float(underlying_candles.iloc[-1]["close"])
+    if underlying_ltp <= 0.0:
+        q_und = gateway.get_ltp(underlying_name)
+        if q_und and float(q_und) > 0:
+            underlying_ltp = float(q_und)
+
+    # Step 4: After finding Active Instrument is valid (or in active trade), fetch live candles from Kotak & display Active Instrument chart
+    if active_instrument:
+        candles_df = get_or_fetch_active_option_candles(
+            contract_symbol=active_instrument,
+            underlying_candles=underlying_candles,
+            gateway=gateway,
+            timeframe_minutes=timeframe_m,
+            start_date=today,
+            end_date=today,
+            underlying=underlying_name,
+        )
+        if candles_df is None or candles_df.empty:
+            candles_df = underlying_candles
+
+        opt_quote = gateway.get_ltp(active_instrument)
+        if opt_quote and float(opt_quote) > 0:
+            live_ltp = float(opt_quote)
+        else:
+            parsed = parse_oipulse_contract_symbol(active_instrument, underlying=underlying_name)
+            if parsed:
+                exp_dt, _ = resolve_nearest_expiry_date(datetime.now().date(), underlying=parsed["underlying"])
+                calc_p = calculate_option_price(
+                    underlying_price=underlying_ltp,
+                    strike_price=float(parsed["strike"]),
+                    option_type=parsed["option_type"],
+                    candle_dt=datetime.now(),
+                    expiry_dt=exp_dt,
+                )
+                live_ltp = round(max(calc_p, 1.0), 2)
+            elif candles_df is not None and not candles_df.empty:
+                live_ltp = float(candles_df.iloc[-1]["close"])
+            else:
+                live_ltp = 100.0
+    else:
+        # Step 1: Standby (Neutral Band) - Display underlying index
+        candles_df = underlying_candles
+        live_ltp = underlying_ltp
 
     # Strictly filter candles to regular market trading hours (09:15:00 to 15:30:00 IST)
     if candles_df is not None and not candles_df.empty:
@@ -849,12 +929,12 @@ def render_paper_trade_module():
             (candles_df["timestamp"].dt.time <= time(15, 30, 0))
         ].reset_index(drop=True)
 
-    if live_ltp <= 0 and candles_df is not None and not candles_df.empty:
-        live_ltp = float(candles_df.iloc[-1]["close"])
-
-        # Display Live Ticker & Order Book metrics
+    # Display Live Ticker & Order Book metrics
     m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-    m_col1.metric("Live Tick (LTP)", f"₹{live_ltp:,.2f}", f"Feed: {depth.get('status', 'LIVE')}")
+    if active_instrument:
+        m_col1.metric("Option Tick (LTP)", f"₹{live_ltp:,.2f}", f"Contract: {active_instrument}")
+    else:
+        m_col1.metric("Underlying LTP", f"₹{live_ltp:,.2f}", f"OI Strength: {oi_status.get('strength_str', '0%')}")
     if candles_df is not None and not candles_df.empty:
         m_col2.metric("Day High", f"₹{max(float(candles_df['high'].max()), live_ltp):,.2f}")
         m_col3.metric("Day Low", f"₹{min(float(candles_df['low'].min()), live_ltp):,.2f}")
@@ -980,7 +1060,6 @@ def render_paper_trade_module():
             if opt_q and float(opt_q) > 0:
                 hud_trade_ltp = float(opt_q)
             elif fo_mode == "OIPulse Mode":
-                from app.strategy.oipulse_resolver import parse_oipulse_contract_symbol, calculate_option_price, resolve_nearest_expiry_date
                 parsed_sym = parse_oipulse_contract_symbol(open_sym, underlying=underlying_name)
                 if parsed_sym:
                     exp_dt, _ = resolve_nearest_expiry_date(datetime.now().date(), underlying=parsed_sym["underlying"])
@@ -1083,94 +1162,75 @@ def render_paper_trade_module():
             elif not snooze_active:
                 # Check for new entry signal strictly within market hours & strategy entry window
                 if fo_mode == "OIPulse Mode":
-                    from app.strategy.oipulse_resolver import (
-                        resolve_oipulse_option,
-                        calculate_option_price,
-                    )
-                    oi_res = resolve_oipulse_option(
-                        underlying=underlying_name,
-                        candle_dt=datetime.now(),
-                        live_ltp=live_ltp,
-                        live_strength=oi_status.get("strength_val"),
-                    )
+                    strength_val = float(oi_status.get("strength_val", 0.0) or 0.0)
 
-                    # CRITICAL FIX: If OI strength is not crossed >50 or <-50 (neutral band), BLOCK TRADE!
+                    # Step 1: If OI strength is not crossed >ce_strength or <pe_strength (neutral band), BLOCK TRADE!
                     # Trade must NEVER be executed using NIFTY instrument directly.
-                    if not oi_res.get("has_signal") or not oi_res.get("is_valid_symbol") or oi_res.get("option_type") not in ("CE", "PE"):
+                    if not (strength_val > ce_strength or strength_val < pe_strength):
                         st.info(
-                            f"📡 **OI Pulse Standby (Neutral Band):** Real-time OI Strength is **{oi_status.get('strength_str', '0%')}** "
-                            f"(within neutral band -50% to +50%). Trade entry blocked: Waiting for momentum breakout (> +50% for CE, < -50% for PE) "
-                            f"before constructing active option contract from {underlying_name} Option Chain. "
+                            f"📡 **Step 1: Standby (Neutral Band):** Real-time OI Strength is **{oi_status.get('strength_str', '0%')}** "
+                            f"(within neutral band {pe_strength:.0f}% to +{ce_strength:.0f}%). Trade entry blocked: Waiting for momentum breakout "
+                            f"(> +{ce_strength:.0f}% for CE, < {pe_strength:.0f}% for PE) before constructing active option contract from {underlying_name} Option Chain. "
                             f"Underlying '{underlying_name}' will NOT be traded directly."
                         )
+                    elif not active_instrument or active_instrument in (underlying_name, "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+                        st.error(f"🛑 Cannot execute trade: Active instrument '{active_instrument}' is invalid or is raw index.")
                     else:
-                        opt_type = oi_res["option_type"]  # "CE" or "PE"
-                        trade_symbol = oi_res["resolved_symbol"]
 
+                        opt_type = str(oi_status.get("option_type", "")).upper()
+                        trade_symbol = active_instrument
 
-                        # Prohibit trading underlying index directly
-                        if trade_symbol == underlying_name or trade_symbol in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
-                            st.error(f"Cannot execute trade: Resolved symbol '{trade_symbol}' is underlying index, not option contract.")
-                        else:
-                            # Verify signal alignment:
-                            # CE requires Bullish confirmation (latest_score >= long_th)
-                            # PE requires Bearish confirmation (latest_score <= short_th)
-                            signal_matched = False
-                            if opt_type == "CE" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
-                                signal_matched = True
-                            elif opt_type == "PE" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
-                                signal_matched = True
+                        # Step 5 & Step 7: Check strategy conditions on live candle close
+                        # Strategy Trade Side: PAPERTRADE_TEST_OI_V2 is strictly LONG (Locked to LONG via Indicator 11 Higher High)
+                        signal_matched = False
+                        if opt_type == "CE" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                            signal_matched = True
+                        elif opt_type == "PE" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
+                            signal_matched = True
 
-                            if signal_matched:
-                                # Resolve realistic option premium entry price
-                                opt_price = float(gateway.get_ltp(trade_symbol) or 0.0)
-                                if opt_price <= 0:
-                                    opt_price = calculate_option_price(
-                                        underlying_price=live_ltp,
-                                        strike_price=float(oi_res["strike"]),
-                                        option_type=opt_type,
-                                        candle_dt=datetime.now(),
-                                        expiry_dt=oi_res["expiry_date"],
-                                    )
-                                entry_p = round(max(opt_price, 10.0), 2)
-                                tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
-                                sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
-                                next_tid = 5000 + len(real_trades) + 1
+                        if signal_matched:
+                            entry_p = live_ltp
+                            tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
+                            sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
+                            next_tid = 5000 + len(real_trades) + 1
 
-                                # Dynamic Position Sizing (Fix 2)
-                                from app.risk.position_sizing import calculate_quantity
-                                risk_pct = float(risk_cfg.get("risk_per_trade_pct", 0.01))
-                                max_exp_pct = float(risk_cfg.get("max_exposure_pct", 1.0))
-                                max_quantity = int(risk_cfg.get("max_quantity", 5000))
-                                room = capital * max_exp_pct
-                                calc_qty = calculate_quantity(
-                                    capital=capital,
-                                    risk_pct=risk_pct,
-                                    entry=entry_p,
-                                    stop=sl_p,
-                                    lot_size=lot_size,
-                                    max_exposure_value=room,
-                                    max_quantity=max_quantity,
-                                )
-                                trade_qty = calc_qty if calc_qty > 0 else lot_size
+                            # Dynamic Position Sizing (Fix 2)
+                            from app.risk.position_sizing import calculate_quantity
+                            risk_pct = float(risk_cfg.get("risk_per_trade_pct", 0.01))
+                            max_exp_pct = float(risk_cfg.get("max_exposure_pct", 1.0))
+                            max_quantity = int(risk_cfg.get("max_quantity", 5000))
+                            room = capital * max_exp_pct
+                            calc_qty = calculate_quantity(
+                                capital=capital,
+                                risk_pct=risk_pct,
+                                entry=entry_p,
+                                stop=sl_p,
+                                lot_size=lot_size,
+                                max_exposure_value=room,
+                                max_quantity=max_quantity,
+                            )
+                            trade_qty = calc_qty if calc_qty > 0 else lot_size
 
-                                # Option Buying: buying CE or buying PE is entered as LONG position on option contract
-                                paper_db.save_active_trade(
-                                    strategy_name=selected_strat,
-                                    symbol=trade_symbol,
-                                    session_date=today_str,
-                                    trade_id=next_tid,
-                                    side="LONG",
-                                    quantity=trade_qty,
-                                    entry_time=now_time_str,
-                                    entry_price=entry_p,
-                                    stop_loss=sl_p,
-                                    target=tgt_p,
-                                    score=latest_score,
-                                    regime="TRENDING",
-                                )
-                                st.toast(f"🟢 Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🟢")
-                                st.rerun()
+                            # Step 7 & 8: Save active trade with Valid Active Instrument and Index-LTP
+                            # Once saved, active_open_trade is active, so Step 2 (Strike Rotation) STOPS!
+                            paper_db.save_active_trade(
+                                strategy_name=selected_strat,
+                                symbol=trade_symbol,
+                                session_date=today_str,
+                                trade_id=next_tid,
+                                side="LONG",
+                                quantity=trade_qty,
+                                entry_time=now_time_str,
+                                entry_price=entry_p,
+                                stop_loss=sl_p,
+                                target=tgt_p,
+                                score=latest_score,
+                                regime="TRENDING",
+                                index_ltp=underlying_ltp,
+                            )
+                            st.toast(f"🟢 Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🟢")
+                            st.rerun()
+
 
                 else:
                     # Normal Mode (fo_mode != "OIPulse Mode"):
@@ -1214,6 +1274,7 @@ quantity=trade_qty,
                             score=latest_score,
                             regime="TRENDING",
 nifty_spot_price=curr_spot,
+                            index_ltp=underlying_ltp,
                         )
                         st.toast(f"🚀 Executed LONG Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🚀")
 
@@ -1254,6 +1315,7 @@ quantity=trade_qty,
                             score=latest_score,
                             regime="TRENDING",
 nifty_spot_price=curr_spot,
+                            index_ltp=underlying_ltp,
                         )
                         st.toast(f"🔻 Executed SHORT Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🔻")
 
@@ -1329,17 +1391,23 @@ nifty_spot_price=curr_spot,
             rows=2, cols=1,
             shared_xaxes=True,
             vertical_spacing=0.04,
-            subplot_titles=(f"📈 Live Current Date Chart: {active_instrument} ({timeframe_m}m - Market Hours 09:15 to 15:30)", "📊 Volume"),
+            subplot_titles=(
+                f"📈 Live Current Date Chart: {active_instrument} ({timeframe_m}m - Market Hours 09:15 to 15:30)"
+                if active_instrument
+                else f"📈 Standby Chart: {underlying_name} Underlying Index (Waiting for OI Breakout >50 or <-50)",
+                "📊 Volume",
+            ),
             row_heights=[0.75, 0.25],
         )
         plot_slice = candles_df.tail(60).copy()
+        chart_inst_name = active_instrument if active_instrument else f"{underlying_name} (Standby)"
         fig.add_trace(go.Candlestick(
             x=plot_slice["timestamp"].astype(str),
             open=plot_slice["open"],
             high=plot_slice["high"],
             low=plot_slice["low"],
             close=plot_slice["close"],
-            name=active_instrument,
+            name=chart_inst_name,
             increasing_line_color="#00e676",
             decreasing_line_color="#ff5252",
         ), row=1, col=1)

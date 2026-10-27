@@ -34,6 +34,8 @@ def calculate_oipulse_strike_and_type(
     current_day: str,
     oi_strength: float,
     underlying: str = "NIFTY",
+    ce_strength: float = 50.0,
+    pe_strength: float = -50.0,
 ) -> Tuple[Optional[int], str]:
     """
     Implements OIPulse Strike and Option Type Resolution:
@@ -44,8 +46,8 @@ def calculate_oipulse_strike_and_type(
     2. Adjust based on weekday:
        Wednesday: +350, Thursday: +250, Friday: +150, Monday: 0, Tuesday: -100
     3. Signal based on OIStrength:
-       > 50  -> CE: strike = previous_bound + adjustment - 1
-       < -50 -> PE: strike = previous_bound - adjustment - 1
+       > ce_strength  -> CE: strike = previous_bound + adjustment - 1
+       < pe_strength  -> PE: strike = previous_bound - adjustment - 1
        otherwise -> No Signal
     """
     if ltp is None or oi_strength is None:
@@ -62,9 +64,9 @@ def calculate_oipulse_strike_and_type(
     previous_bound = ((int(float(ltp)) - 1) // step) * step + 1
 
     # Step 2 & 3: Determine optionTypeResult
-    if oi_strength > 50:
+    if oi_strength > ce_strength:
         option_type = "CE"
-    elif oi_strength < -50:
+    elif oi_strength < pe_strength:
         option_type = "PE"
     else:
         option_type = "No Signal"
@@ -314,6 +316,117 @@ def fetch_option_market_candles(
     return None
 
 
+def build_option_candles_from_underlying(
+    underlying_df: pd.DataFrame,
+    strike_price: float,
+    option_type: str,
+    expiry_dt: date,
+    iv: float = 0.14,
+    r: float = 0.07,
+) -> pd.DataFrame:
+    """
+    Synthesizes realistic option OHLC candles from underlying index candles using BSM pricing.
+    Ensures valid high/low bounds and standard option volume.
+    """
+    if underlying_df is None or underlying_df.empty:
+        return pd.DataFrame()
+
+    rows = []
+    for _, row in underlying_df.iterrows():
+        ts = pd.to_datetime(row["timestamp"])
+        cd_dt = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else datetime.now()
+
+        o_p = calculate_option_price(row["open"], strike_price, option_type, cd_dt, expiry_dt, iv, r)
+        c_p = calculate_option_price(row["close"], strike_price, option_type, cd_dt, expiry_dt, iv, r)
+
+        if option_type == "CE":
+            h_p = calculate_option_price(row["high"], strike_price, option_type, cd_dt, expiry_dt, iv, r)
+            l_p = calculate_option_price(row["low"], strike_price, option_type, cd_dt, expiry_dt, iv, r)
+        else:
+            h_p = calculate_option_price(row["low"], strike_price, option_type, cd_dt, expiry_dt, iv, r)
+            l_p = calculate_option_price(row["high"], strike_price, option_type, cd_dt, expiry_dt, iv, r)
+
+        real_high = max(h_p, o_p, c_p)
+        real_low = max(0.5, min(l_p, o_p, c_p))
+        vol = int(row.get("volume", 50000))
+
+        rows.append({
+            "timestamp": ts,
+            "open": round(o_p, 2),
+            "high": round(real_high, 2),
+            "low": round(real_low, 2),
+            "close": round(c_p, 2),
+            "volume": vol,
+        })
+
+    return pd.DataFrame(rows)
+
+
+def get_or_fetch_active_option_candles(
+    contract_symbol: str,
+    underlying_candles: Optional[pd.DataFrame] = None,
+    gateway: Optional[Any] = None,
+    timeframe_minutes: int = 1,
+    start_date: Any = None,
+    end_date: Any = None,
+    underlying: str = "NIFTY",
+) -> Optional[pd.DataFrame]:
+    """
+    Retrieves or synthesizes live candles for the active option contract:
+    1. Try broker gateway (Kotak Neo historical candles)
+    2. Try local cache in data/options/{symbol}.csv or data/{symbol_lower}_{tf}m.csv
+    3. Synthesize from underlying_candles using parsed strike & expiry
+    """
+    # 1. Gateway or local cache
+    cached = fetch_option_market_candles(
+        contract_symbol=contract_symbol,
+        start_date=start_date,
+        end_date=end_date,
+        timeframe_minutes=timeframe_minutes,
+        gateway=gateway,
+    )
+    if cached is not None and not cached.empty:
+        return cached
+
+    # Check local fallback patterns
+    fb_paths = [
+        os.path.join("data", f"{contract_symbol.lower()}_{timeframe_minutes}m.csv"),
+        os.path.join("data", f"{contract_symbol.lower()}_5m.csv"),
+        os.path.join("data", f"{contract_symbol.lower()}_1m.csv"),
+    ]
+    for p in fb_paths:
+        if os.path.exists(p):
+            try:
+                df = pd.read_csv(p)
+                if not df.empty and "timestamp" in df.columns:
+                    df["timestamp"] = pd.to_datetime(df["timestamp"])
+                    return df
+            except Exception:
+                pass
+
+    # 2. Synthesize from underlying candles
+    if underlying_candles is not None and not underlying_candles.empty:
+        parsed = parse_oipulse_contract_symbol(contract_symbol, underlying=underlying)
+        if parsed:
+            exp_dt, _ = resolve_nearest_expiry_date(
+                underlying_candles.iloc[-1]["timestamp"].date()
+                if hasattr(underlying_candles.iloc[-1]["timestamp"], "date")
+                else datetime.now().date(),
+                underlying=parsed["underlying"],
+            )
+            syn_df = build_option_candles_from_underlying(
+                underlying_df=underlying_candles,
+                strike_price=float(parsed["strike"]),
+                option_type=parsed["option_type"],
+                expiry_dt=exp_dt,
+            )
+            if not syn_df.empty:
+                return syn_df
+
+    return None
+
+
+
 def parse_strength_value(val) -> Optional[float]:
     """Parses raw strength string like '-109%', '+8%', '55%' to float."""
     if val is None:
@@ -393,11 +506,13 @@ def resolve_oipulse_option(
     available_expiries: Optional[List[str]] = None,
     live_ltp: Optional[float] = None,
     live_strength: Optional[float] = None,
+    ce_strength: float = 50.0,
+    pe_strength: float = -50.0,
 ) -> Dict[str, Any]:
     """
     Comprehensive dynamic resolver for OIPulse Mode:
     - Fetches LTP and OI Strength (from DB or live parameters)
-    - Resolves optionTypeResult (CE/PE/No Signal) and strikePriceResult
+    - Resolves optionTypeResult (CE/PE/No Signal) and strikePriceResult using ce_strength / pe_strength thresholds
     - Resolves nearest Tuesday expiry and formatted NSE symbol code
     - Validates dynamically constructed contract symbol
     - Builds the active contract tradingsymbol (e.g. NIFTY26S0124000CE)
@@ -415,7 +530,9 @@ def resolve_oipulse_option(
             oi_strength = db_strength
 
     current_day = candle_dt.strftime("%A")
-    strike, option_type = calculate_oipulse_strike_and_type(ltp, current_day, oi_strength, underlying=und)
+    strike, option_type = calculate_oipulse_strike_and_type(
+        ltp, current_day, oi_strength, underlying=und, ce_strength=ce_strength, pe_strength=pe_strength
+    )
     expiry_date, (expiry_display, expiry_code) = resolve_nearest_expiry_date(
         candle_dt.date(), underlying=und, available_expiries=available_expiries
     )
@@ -445,6 +562,8 @@ def resolve_oipulse_option(
         "current_day": current_day,
         "ltp": ltp,
         "oi_strength": oi_strength,
+        "ce_strength": ce_strength,
+        "pe_strength": pe_strength,
         "strike": strike,
         "option_type": option_type,
         "expiry_date": expiry_date,
@@ -462,6 +581,8 @@ def resolve_oipulse_option(
 def get_live_oipulse_status(
     underlying: str = "NIFTY",
     db_path: str = "data/backtest.db",
+    ce_strength: float = 50.0,
+    pe_strength: float = -50.0,
 ) -> Dict[str, Any]:
     """
     Fetches the latest dynamic 1-minute OI Pulse trigger from the SQLite DB/scheduler,
@@ -486,6 +607,8 @@ def get_live_oipulse_status(
             "ltp": 22600.0,
             "strength_str": "0%",
             "strength_val": 0.0,
+            "ce_strength": ce_strength,
+            "pe_strength": pe_strength,
             "option_type": "No Signal",
             "strike": None,
             "expiry_display": "",
@@ -542,7 +665,9 @@ def get_live_oipulse_status(
         current_day = "Friday"
 
     und = underlying.strip().upper()
-    strike, option_type = calculate_oipulse_strike_and_type(ltp, current_day, strength_val, underlying=und)
+    strike, option_type = calculate_oipulse_strike_and_type(
+        ltp, current_day, strength_val, underlying=und, ce_strength=ce_strength, pe_strength=pe_strength
+    )
 
     expiry_date, (expiry_display, expiry_code) = resolve_nearest_expiry_date(
         candle_dt.date(), underlying=und
@@ -573,6 +698,8 @@ def get_live_oipulse_status(
         "ltp": ltp,
         "strength_str": strength_str,
         "strength_val": strength_val,
+        "ce_strength": ce_strength,
+        "pe_strength": pe_strength,
         "option_type": option_type,
         "strike": strike,
         "expiry_display": expiry_display,
