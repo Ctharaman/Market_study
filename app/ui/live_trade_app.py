@@ -27,7 +27,6 @@ except ImportError:
     make_subplots = None
     HAS_PLOTLY = False
 
-from app.data.historical_data import load_csv
 from app.data.instrument_loader import (
     DEFAULT_INDEX_EXPIRIES,
     INDEX_LOT_SIZES,
@@ -59,6 +58,7 @@ from app.strategy.oipulse_resolver import (
     resolve_oipulse_option,
     validate_oipulse_contract_symbol,
 )
+from app.ui.paper_trade_app import build_score_details_html
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -531,23 +531,16 @@ def render_live_trade_module():
     timeframe_m = int(inst_cfg.get("timeframe", 1))
 
     # Fetch underlying intraday candles from Kotak gateway or local fallbacks
-    underlying_candles = gw.fetch_historical_candles(
-        symbol=underlying_name,
-        instrument_key=inst_cfg.get("instrument_key", ""),
-        timeframe_minutes=timeframe_m,
-        start_date=today,
-        end_date=today,
-    )
-    if underlying_candles is None or underlying_candles.empty:
-        for fb in [
-            f"data/{underlying_name.lower()}_{timeframe_m}m.csv",
-            f"data/{underlying_name.lower()}_5m.csv",
-            "data/nifty_5m.csv",
-            "data/nifty_1m.csv",
-        ]:
-            if os.path.exists(fb):
-                underlying_candles = load_csv(fb)
-                break
+    underlying_candles = pd.DataFrame()
+    if underlying_name not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTY 50"):
+        underlying_candles = gw.fetch_historical_candles(
+            symbol=underlying_name,
+            instrument_key=inst_cfg.get("instrument_key", ""),
+            timeframe_minutes=timeframe_m,
+            start_date=today,
+            end_date=today,
+        )
+    # No historical CSV fallback in live/paper trading
 
     if underlying_candles is not None and not underlying_candles.empty:
         underlying_candles["timestamp"] = pd.to_datetime(underlying_candles["timestamp"])
@@ -655,6 +648,7 @@ def render_live_trade_module():
     signal_bar = None
     signal_bar_ts = None
     signal_bar_close_str = None
+    latest_components: Dict[str, int] = {}
     scored_candles = pd.DataFrame()
     closed_scored = pd.DataFrame()
     if candles_df is not None and not candles_df.empty:
@@ -666,23 +660,26 @@ def render_live_trade_module():
             pass
         scored_candles = calculate_custom_indicators(candles_df, custom_cfg)
         if not scored_candles.empty:
-            scored_candles["consensus_score"] = [
-                int(sum(score_custom_row(r, custom_cfg).values())) for _, r in scored_candles.iterrows()
-            ]
+            all_comp = [score_custom_row(r, custom_cfg) for _, r in scored_candles.iterrows()]
+            scored_candles["consensus_score"] = [int(sum(c.values())) for c in all_comp]
             now_ts = pd.Timestamp.now()
             closed_mask = (scored_candles["timestamp"] + pd.Timedelta(minutes=timeframe_m)) <= now_ts
             closed_scored = scored_candles[closed_mask]
 
             if not closed_scored.empty:
+                closed_indices = [i for i, m in enumerate(closed_mask) if m]
+                last_closed_pos = closed_indices[-1]
                 signal_bar = closed_scored.iloc[-1]
                 signal_bar_ts = str(signal_bar["timestamp"])
                 signal_bar_close_dt = pd.to_datetime(signal_bar["timestamp"]) + pd.Timedelta(minutes=timeframe_m)
                 signal_bar_close_str = signal_bar_close_dt.strftime("%H:%M:%S")
                 latest_score = int(signal_bar["consensus_score"])
+                latest_components = all_comp[last_closed_pos] if last_closed_pos < len(all_comp) else {}
                 latest_signal = generate_custom_signal(signal_bar, active_instrument, custom_cfg)
             else:
                 last_candle = scored_candles.iloc[-1]
                 latest_score = int(last_candle["consensus_score"])
+                latest_components = all_comp[-1] if all_comp else {}
                 latest_signal = generate_custom_signal(last_candle, active_instrument, custom_cfg)
 
     # Constant Display of Both Trigger & Signal Bar Check Sections during active live session
@@ -724,6 +721,18 @@ def render_live_trade_module():
             <b style="color: #00e676;">📊 Signal bar close check</b> &nbsp;➔&nbsp; Last Signal Bar: <b>{last_bar_str}</b> (Closed at <b>{bar_closed_at_str}</b>) &nbsp;|&nbsp; Signal: <b style="color: {sig_color};">{sig_disp}</b> &nbsp;|&nbsp; Score: <b>{latest_score}</b> &nbsp;|&nbsp; <i>Continuous 2s LTP, chart & exit monitoring active.</i>
         </div>
         """, unsafe_allow_html=True)
+
+        # Section: Score details of Signal Bar Close
+        score_details_card = build_score_details_html(
+            strategy_name=selected_strat,
+            indicator_scores=latest_components,
+            ind_cfg=ind_cfg,
+            latest_score=latest_score,
+            bar_closed_at_str=bar_closed_at_str,
+            long_th=long_th,
+            short_th=short_th,
+        )
+        st.markdown(score_details_card, unsafe_allow_html=True)
 
     # If live running, check market hours and strategy square-off time; if past square-off or market closed, auto square off and stop
     if is_live_running:
@@ -1360,11 +1369,11 @@ def render_live_trade_module():
                 by_exit = real_trades.groupby("exit_reason")["net_pnl"].agg(
                     Trades="count", Net_PnL="sum", Avg_Trade="mean"
                 ).round(2)
-                st.dataframe(by_exit, use_container_width=True)
+                st.dataframe(by_exit, width="stretch")
             else:
                 empty_exit = pd.DataFrame(columns=["Trades", "Net_PnL", "Avg_Trade"])
                 empty_exit.index.name = "exit_reason"
-                st.dataframe(empty_exit, use_container_width=True)
+                st.dataframe(empty_exit, width="stretch")
 
         with b2:
             st.subheader("Option Type PE: By Exit Reason")
@@ -1373,11 +1382,11 @@ def render_live_trade_module():
                 by_exit_pe = pe_trades.groupby("exit_reason")["net_pnl"].agg(
                     Trades="count", Net_PnL="sum", Avg_Trade="mean"
                 ).round(2)
-                st.dataframe(by_exit_pe, use_container_width=True)
+                st.dataframe(by_exit_pe, width="stretch")
             else:
                 empty_pe = pd.DataFrame(columns=["Trades", "Net_PnL", "Avg_Trade"])
                 empty_pe.index.name = "exit_reason"
-                st.dataframe(empty_pe, use_container_width=True)
+                st.dataframe(empty_pe, width="stretch")
 
         with b3:
             st.subheader("Option Type CE: By Exit Reason")
@@ -1386,11 +1395,11 @@ def render_live_trade_module():
                 by_exit_ce = ce_trades.groupby("exit_reason")["net_pnl"].agg(
                     Trades="count", Net_PnL="sum", Avg_Trade="mean"
                 ).round(2)
-                st.dataframe(by_exit_ce, use_container_width=True)
+                st.dataframe(by_exit_ce, width="stretch")
             else:
                 empty_ce = pd.DataFrame(columns=["Trades", "Net_PnL", "Avg_Trade"])
                 empty_ce.index.name = "exit_reason"
-                st.dataframe(empty_ce, use_container_width=True)
+                st.dataframe(empty_ce, width="stretch")
 
     # ==============================================================================
     # Trade Audit Trail (All Executions)
@@ -1524,7 +1533,7 @@ def render_live_trade_module():
 
         st.dataframe(
             styled_trail,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily live trade run identifier mapped to Strategy Name"),
@@ -1639,7 +1648,7 @@ def render_live_trade_module():
                 file_name=f"live_trade_audit_trail_2_{selected_strat}.csv",
                 mime="text/csv",
                 key="dl_trade_audit_trail_2_live",
-                use_container_width=True,
+                width="stretch",
             )
 
 
@@ -1648,7 +1657,7 @@ def render_live_trade_module():
 
         st.dataframe(
             styled_trail_2,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily live trade run identifier mapped to Strategy Name"),
