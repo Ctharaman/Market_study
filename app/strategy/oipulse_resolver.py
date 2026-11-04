@@ -267,44 +267,67 @@ def calculate_option_price(
         return round(max(abs(S - K), 0.5), 2)
 
 
+def _has_valid_volume(df: Optional[pd.DataFrame]) -> bool:
+    if df is None or df.empty or "volume" not in df.columns:
+        return False
+    vols = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
+    return bool((vols > 0.0).any())
+
+
 def fetch_option_market_candles(
     contract_symbol: str,
     start_date: Any,
     end_date: Any,
     timeframe_minutes: int = 1,
     gateway: Optional[Any] = None,
+    instrument_key: Optional[str] = None,
 ) -> Optional[pd.DataFrame]:
     """
     Retrieves market historical data / option chain candles for the contract:
-    1. Check local cache (data/options/{symbol}.csv)
-    2. Check broker gateway (Kotak Neo historical candles)
+    1. Check broker gateway (Kotak Neo historical candles) first when gateway is provided
+    2. Check local cache (data/options/{symbol}.csv) if it has valid non-zero volume
     Returns DataFrame if found, else None.
     """
-    # 1. Local options cache check
-    local_path = os.path.join("data", "options", f"{contract_symbol}.csv")
-    if os.path.exists(local_path):
-        try:
-            df = pd.read_csv(local_path)
-            if not df.empty and "timestamp" in df.columns:
-                df["timestamp"] = pd.to_datetime(df["timestamp"])
-                return df
-        except Exception as e:
-            logger.debug("Error loading local option CSV %s: %s", local_path, e)
-
-    # 2. Broker Gateway check
+    # 1. Broker Gateway check (primary for live/intraday option candles with real volume)
     if gateway and hasattr(gateway, "fetch_historical_candles"):
         try:
             df_g = gateway.fetch_historical_candles(
                 symbol=contract_symbol,
-                instrument_key=contract_symbol,
+                instrument_key=instrument_key or contract_symbol,
                 timeframe_minutes=timeframe_minutes,
                 start_date=start_date,
                 end_date=end_date,
             )
-            if df_g is not None and not df_g.empty:
+            if df_g is not None and not df_g.empty and _has_valid_volume(df_g):
+                try:
+                    sym_c = str(contract_symbol or "").lower().replace(" ", "").strip()
+                    if sym_c and os.path.isdir("data"):
+                        cache_p = os.path.join("data", f"{sym_c}_{timeframe_minutes}m.csv")
+                        to_save = df_g.copy()
+                        if os.path.exists(cache_p):
+                            prev_df = pd.read_csv(cache_p)
+                            if not prev_df.empty and _has_valid_volume(prev_df):
+                                prev_df = prev_df[pd.to_numeric(prev_df["volume"], errors="coerce").fillna(0) > 0]
+                                to_save = pd.concat([prev_df, to_save], ignore_index=True)
+                                to_save["timestamp"] = pd.to_datetime(to_save["timestamp"])
+                                to_save = to_save.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+                        to_save.to_csv(cache_p, index=False)
+                except Exception:
+                    pass
                 return df_g
         except Exception as e:
             logger.debug("Gateway historical candles for %s note: %s", contract_symbol, e)
+
+    # 2. Local options cache check
+    local_path = os.path.join("data", "options", f"{contract_symbol}.csv")
+    if os.path.exists(local_path):
+        try:
+            df = pd.read_csv(local_path)
+            if not df.empty and "timestamp" in df.columns and _has_valid_volume(df):
+                df["timestamp"] = pd.to_datetime(df["timestamp"])
+                return df
+        except Exception as e:
+            logger.debug("Error loading local option CSV %s: %s", local_path, e)
 
     return None
 
@@ -341,7 +364,13 @@ def build_option_candles_from_underlying(
 
         real_high = max(h_p, o_p, c_p)
         real_low = max(0.5, min(l_p, o_p, c_p))
-        vol = int(row.get("volume", 50000))
+        raw_vol = float(row.get("volume", 0) or 0)
+        if raw_vol <= 0 or raw_vol == 50000.0:
+            move_pct = abs(c_p - o_p) / max(1.0, o_p)
+            rng_pct = (real_high - real_low) / max(1.0, o_p)
+            vol = int(round(50000.0 * (1.0 + move_pct * 15.0 + rng_pct * 5.0)))
+        else:
+            vol = int(raw_vol)
 
         rows.append({
             "timestamp": ts,
@@ -363,6 +392,7 @@ def get_or_fetch_active_option_candles(
     start_date: Any = None,
     end_date: Any = None,
     underlying: str = "NIFTY",
+    instrument_key: Optional[str] = None,
 ) -> Optional[pd.DataFrame]:
     """
     Retrieves or synthesizes live candles for the active option contract:
@@ -377,6 +407,7 @@ def get_or_fetch_active_option_candles(
         end_date=end_date,
         timeframe_minutes=timeframe_minutes,
         gateway=gateway,
+        instrument_key=instrument_key,
     )
     if cached is not None and not cached.empty:
         return cached
@@ -391,7 +422,7 @@ def get_or_fetch_active_option_candles(
         if os.path.exists(p):
             try:
                 df = pd.read_csv(p)
-                if not df.empty and "timestamp" in df.columns:
+                if not df.empty and "timestamp" in df.columns and _has_valid_volume(df):
                     df["timestamp"] = pd.to_datetime(df["timestamp"])
                     return df
             except Exception:
@@ -399,16 +430,27 @@ def get_or_fetch_active_option_candles(
 
     # 2. Synthesize from underlying candles
     if underlying_candles is not None and not underlying_candles.empty:
+        und_source = underlying_candles
+        if str(underlying or "NIFTY").upper() == "NIFTY":
+            try:
+                med_c = float(pd.to_numeric(und_source["close"], errors="coerce").median())
+                if med_c > 35000.0 and os.path.exists("data/nifty_spot_1m.csv"):
+                    spot_df = pd.read_csv("data/nifty_spot_1m.csv")
+                    if not spot_df.empty and "timestamp" in spot_df.columns:
+                        spot_df["timestamp"] = pd.to_datetime(spot_df["timestamp"])
+                        und_source = spot_df
+            except Exception:
+                pass
         parsed = parse_oipulse_contract_symbol(contract_symbol, underlying=underlying)
         if parsed:
             exp_dt, _ = resolve_nearest_expiry_date(
-                underlying_candles.iloc[-1]["timestamp"].date()
-                if hasattr(underlying_candles.iloc[-1]["timestamp"], "date")
+                und_source.iloc[-1]["timestamp"].date()
+                if hasattr(und_source.iloc[-1]["timestamp"], "date")
                 else datetime.now().date(),
                 underlying=parsed["underlying"],
             )
             syn_df = build_option_candles_from_underlying(
-                underlying_df=underlying_candles,
+                underlying_df=und_source,
                 strike_price=float(parsed["strike"]),
                 option_type=parsed["option_type"],
                 expiry_dt=exp_dt,
@@ -443,7 +485,8 @@ def get_oipulse_record_from_db(
     if not os.path.exists(db_path):
         return None, None
 
-    date_str = candle_dt.strftime("%d-%m-%Y")
+    date_str1 = candle_dt.strftime("%d-%m-%Y")
+    date_str2 = candle_dt.strftime("%Y-%m-%d")
     time_str = candle_dt.strftime("%H:%M:%S")
 
     try:
@@ -458,24 +501,24 @@ def get_oipulse_record_from_db(
 
         # 1. Exact match on Date and Time
         cur.execute(
-            "SELECT LTP, Strength FROM oi_strength WHERE Date = ? AND Time = ? LIMIT 1",
-            (date_str, time_str),
+            "SELECT LTP, Strength FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time = ? LIMIT 1",
+            (date_str1, date_str2, time_str),
         )
         row = cur.fetchone()
 
         # 2. Fallback to latest reading <= candle time on that date
         if not row:
             cur.execute(
-                "SELECT LTP, Strength FROM oi_strength WHERE Date = ? AND Time <= ? ORDER BY Time DESC LIMIT 1",
-                (date_str, time_str),
+                "SELECT LTP, Strength FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time <= ? ORDER BY Time DESC LIMIT 1",
+                (date_str1, date_str2, time_str),
             )
             row = cur.fetchone()
 
         # 3. Fallback to first reading on that date
         if not row:
             cur.execute(
-                "SELECT LTP, Strength FROM oi_strength WHERE Date = ? ORDER BY Time ASC LIMIT 1",
-                (date_str,),
+                "SELECT LTP, Strength FROM oi_strength WHERE (Date = ? OR Date = ?) ORDER BY Time ASC LIMIT 1",
+                (date_str1, date_str2),
             )
             row = cur.fetchone()
 

@@ -39,6 +39,7 @@ from app.monitoring.audit_logger import log_audit_event, record_session_visit
 from app.strategy.custom_strategy import (
     CustomStrategyConfig,
     calculate_custom_indicators,
+    generate_custom_signal,
     score_custom_row,
 )
 from app.strategy.strategy_store import get_strategy, list_strategy_names, save_strategy
@@ -52,7 +53,12 @@ from app.strategy.oipulse_resolver import (
     resolve_oipulse_option,
     validate_oipulse_contract_symbol,
 )
-from app.ui.paper_trade_app import build_score_details_html
+from app.ui.paper_trade_app import (
+    build_indicator_detail_texts,
+    build_score_details_html,
+    get_completed_signal_candles,
+    should_evaluate_signal_bar_close,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -94,6 +100,29 @@ def render_live_trade_module():
     record_session_visit()
 
     live_db = get_live_db()
+    # Ensure live Streamlit session picks up updated KotakGateway, volume indicator, and custom strategy without restart
+    import importlib
+    import app.indicators.volume as _vol_mod
+    import app.indicators.hma as _hma_mod
+    import app.strategy.custom_strategy as _cs_mod
+    import app.strategy.oipulse_resolver as _oir_mod
+    import app.gateways.kotak_gateway as _kg_mod
+    import app.gateways.gateway_factory as _gf_mod
+    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261102_v10":
+        importlib.reload(_vol_mod)
+        importlib.reload(_hma_mod)
+        importlib.reload(_cs_mod)
+        _cs_mod._VOL_FIX_VERSION = "20261102_v10"
+        importlib.reload(_oir_mod)
+        importlib.reload(_kg_mod)
+        _gf_mod.KotakGateway = _kg_mod.KotakGateway
+        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
+    elif not hasattr(_kg_mod.KotakGateway, "_resolve_symbol_token"):
+        importlib.reload(_kg_mod)
+        _gf_mod.KotakGateway = _kg_mod.KotakGateway
+        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
+    elif "KOTAK" in _gf_mod._GATEWAY_INSTANCES and not hasattr(_gf_mod._GATEWAY_INSTANCES["KOTAK"], "_resolve_symbol_token"):
+        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
     gw = get_gateway("KOTAK")
 
     # ---------------- Custom CSS ----------------
@@ -488,6 +517,11 @@ def render_live_trade_module():
 
     # ---------------- Active Execution Engine & Live Kotak Chart ----------------
     timeframe_m = int(inst_cfg.get("timeframe", 1))
+    active_inst_key = (
+        str(inst_cfg.get("instrument_key") or inst_cfg.get("isin") or active_instrument)
+        if (fo_mode != "OIPulse Mode" and active_open_trade is None)
+        else str(active_instrument or "")
+    )
 
     # Fetch underlying intraday candles from Kotak gateway or local fallbacks
     underlying_candles = pd.DataFrame()
@@ -520,7 +554,7 @@ def render_live_trade_module():
 
     # Step 4: After finding Active Instrument is valid (or in active trade), fetch live candles from Kotak & display Active Instrument chart
     if active_instrument:
-        candles_df = get_or_fetch_active_option_candles(
+        opt_candles_df = _oir_mod.get_or_fetch_active_option_candles(
             contract_symbol=active_instrument,
             underlying_candles=underlying_candles,
             gateway=gw,
@@ -528,13 +562,16 @@ def render_live_trade_module():
             start_date=today,
             end_date=today,
             underlying=underlying_name,
+            instrument_key=active_inst_key,
         )
-        if candles_df is None or candles_df.empty:
-            candles_df = underlying_candles
+        has_real_opt_candles = opt_candles_df is not None and not opt_candles_df.empty
+        candles_df = opt_candles_df if has_real_opt_candles else underlying_candles
 
-        opt_quote = gw.get_ltp(active_instrument)
+        opt_quote = gw.get_ltp(active_instrument, active_inst_key)
         if opt_quote and float(opt_quote) > 0:
             live_ltp = float(opt_quote)
+        elif has_real_opt_candles:
+            live_ltp = float(opt_candles_df.iloc[-1]["close"])
         else:
             parsed = parse_oipulse_contract_symbol(active_instrument, underlying=underlying_name)
             if parsed:
@@ -556,26 +593,41 @@ def render_live_trade_module():
         candles_df = underlying_candles
         live_ltp = underlying_ltp
 
-    # Strictly filter candles to regular market trading hours (09:15:00 to 15:30:00 IST)
+    # Strictly filter candles to regular market trading hours (09:15:00 to 15:30:00 IST) and current date if present
     if candles_df is not None and not candles_df.empty:
         candles_df["timestamp"] = pd.to_datetime(candles_df["timestamp"])
         if candles_df["timestamp"].dt.tz is not None:
             candles_df["timestamp"] = candles_df["timestamp"].dt.tz_localize(None)
+        today_mask = candles_df["timestamp"].dt.date == today
+        if today_mask.any():
+            candles_df = candles_df[today_mask]
         candles_df = candles_df[
             (candles_df["timestamp"].dt.time >= time(9, 15, 0)) &
             (candles_df["timestamp"].dt.time <= time(15, 30, 0))
         ].reset_index(drop=True)
 
     # Display Live Ticker & Order Book metrics
+    quote_ohlc = gw.get_quote_ohlc(active_instrument, active_inst_key) if (active_instrument and hasattr(gw, "get_quote_ohlc")) else {}
+    q_high = float(quote_ohlc.get("high") or 0.0)
+    q_low = float(quote_ohlc.get("low") or 0.0)
+
     m_col1, m_col2, m_col3, m_col4 = st.columns(4)
     if active_instrument:
         m_col1.metric("Option Tick (LTP)", f"₹{live_ltp:,.2f}", f"Contract: {active_instrument}")
     else:
         m_col1.metric("Underlying LTP", f"₹{live_ltp:,.2f}", f"OI Strength: {oi_status.get('strength_str', '0%')}")
     if candles_df is not None and not candles_df.empty:
-        m_col2.metric("Day High", f"₹{max(float(candles_df['high'].max()), live_ltp):,.2f}")
-        m_col3.metric("Day Low", f"₹{min(float(candles_df['low'].min()), live_ltp):,.2f}")
+        c_high = float(candles_df["high"].max())
+        c_low = float(candles_df["low"].min())
+        day_high_val = max(c_high, q_high, live_ltp) if q_high > 0 else max(c_high, live_ltp)
+        day_low_val = min(c_low, q_low, live_ltp) if q_low > 0 else min(c_low, live_ltp)
+        m_col2.metric("Day High", f"₹{day_high_val:,.2f}")
+        m_col3.metric("Day Low", f"₹{day_low_val:,.2f}")
         m_col4.metric("Candles Today", f"{len(candles_df)} bars ({timeframe_m}m, capped @ 15:30)")
+    elif q_high > 0 and q_low > 0:
+        m_col2.metric("Day High", f"₹{max(q_high, live_ltp):,.2f}")
+        m_col3.metric("Day Low", f"₹{min(q_low, live_ltp):,.2f}")
+        m_col4.metric("Candles Today", f"0 bars ({timeframe_m}m, capped @ 15:30)")
 
     # Evaluate Strategy Consensus on Candles
     custom_cfg = CustomStrategyConfig(
@@ -602,15 +654,23 @@ def render_live_trade_module():
     )
 
     latest_score = 0
+    latest_signal = "HOLD"
     latest_components: Dict[str, int] = {}
     scored_candles = pd.DataFrame()
-    if candles_df is not None and not candles_df.empty:
-        scored_candles = calculate_custom_indicators(candles_df, custom_cfg)
+    completed_candles_df = get_completed_signal_candles(candles_df, timeframe_m=timeframe_m)
+    if completed_candles_df is not None and not completed_candles_df.empty:
+        scored_candles = _cs_mod.calculate_custom_indicators(completed_candles_df, custom_cfg)
         if not scored_candles.empty:
-            all_comp = [score_custom_row(r, custom_cfg) for _, r in scored_candles.iterrows()]
+            all_comp = [_cs_mod.score_custom_row(r, custom_cfg) for _, r in scored_candles.iterrows()]
             scored_candles["consensus_score"] = [int(sum(c.values())) for c in all_comp]
-            latest_score = int(scored_candles.iloc[-1]["consensus_score"])
-            latest_components = all_comp[-1] if all_comp else {}
+            latest_sig_obj = _cs_mod.generate_custom_signal(
+                scored_candles.iloc[-1],
+                active_instrument or underlying_name,
+                custom_cfg,
+            )
+            latest_score = int(latest_sig_obj.score)
+            latest_signal = str(latest_sig_obj.signal)
+            latest_components = latest_sig_obj.components or (all_comp[-1] if all_comp else {})
 
     # Constant Display of Both Trigger & Signal Bar Check Sections during active live session
     if is_live_running:
@@ -623,8 +683,8 @@ def render_live_trade_module():
         rem_seconds = max(0, int((next_candle_dt - now_dt).total_seconds()))
         next_check_str = next_candle_dt.strftime("%H:%M:%S")
 
-        if candles_df is not None and not candles_df.empty:
-            last_candle_row = candles_df.iloc[-1]
+        if completed_candles_df is not None and not completed_candles_df.empty:
+            last_candle_row = completed_candles_df.iloc[-1]
             last_bar_dt = pd.to_datetime(last_candle_row["timestamp"])
             last_bar_str = last_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
             bar_closed_at_str = (last_bar_dt + timedelta(minutes=tf_val)).strftime("%H:%M:%S")
@@ -633,10 +693,10 @@ def render_live_trade_module():
             last_bar_str = last_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
             bar_closed_at_str = now_dt.strftime("%H:%M:%S")
 
-        if latest_score >= long_th:
+        if latest_signal == "LONG":
             sig_disp = "LONG"
             sig_color = "#00e676"
-        elif latest_score <= short_th:
+        elif latest_signal == "SHORT":
             sig_disp = "SHORT"
             sig_color = "#ff5252"
         else:
@@ -661,6 +721,7 @@ def render_live_trade_module():
             bar_closed_at_str=bar_closed_at_str,
             long_th=long_th,
             short_th=short_th,
+            indicator_details=build_indicator_detail_texts(scored_candles, ind_cfg),
         )
         st.markdown(score_details_card, unsafe_allow_html=True)
 
@@ -718,7 +779,18 @@ def render_live_trade_module():
             risk_blocked = True
 
         if active_open_trade is None and not risk_blocked:
-            # Check for new entry signal strictly within market hours & strategy entry window
+            cand_bar_str = (
+                pd.to_datetime(completed_candles_df.iloc[-1]["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+                if (completed_candles_df is not None and not completed_candles_df.empty)
+                else None
+            )
+            is_signal_bar_close = should_evaluate_signal_bar_close(
+                strategy_name=selected_strat,
+                last_bar_str=cand_bar_str,
+                session_state=st.session_state,
+                state_prefix="live",
+            )
+            # Check for new entry signal strictly within market hours & strategy entry window on completed signal bar close
             if fo_mode == "OIPulse Mode":
                 strength_val = float(oi_status.get("strength_val", 0.0) or 0.0)
 
@@ -733,15 +805,15 @@ def render_live_trade_module():
                     )
                 elif not active_instrument or active_instrument in (underlying_name, "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
                     st.error(f"🛑 Cannot execute trade: Active instrument '{active_instrument}' is invalid or is raw index.")
-                else:
+                elif is_signal_bar_close:
                     opt_type = str(oi_status.get("option_type", "")).upper()
                     trade_symbol = active_instrument
 
                     # Step 5 & Step 7: Check strategy conditions on live candle close
                     signal_matched = False
-                    if opt_type == "CE" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                    if opt_type == "CE" and latest_signal == "LONG" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
                         signal_matched = True
-                    elif opt_type == "PE" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
+                    elif opt_type == "PE" and latest_signal == "SHORT" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
                         signal_matched = True
 
                     if signal_matched:
@@ -797,10 +869,10 @@ def render_live_trade_module():
                         st.toast(f"🟢 Kotak Live: Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}!", icon="🟢")
                         st.rerun()
 
-            else:
+            elif is_signal_bar_close:
                 # Normal Mode (fo_mode != "OIPulse Mode"):
                 trade_symbol = active_instrument
-                if latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                if latest_signal == "LONG" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
                     entry_p = live_ltp
                     tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
                     sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
@@ -852,7 +924,7 @@ def render_live_trade_module():
                     st.toast(f"🟢 Kotak Live: Executed LONG Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}!", icon="🟢")
                     st.rerun()
 
-                elif latest_score <= short_th and side_val in ("BOTH", "SHORT"):
+                elif latest_signal == "SHORT" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
                     entry_p = live_ltp
                     tgt_p = round(entry_p * (1.0 - tgt_val / 100.0), 2)
                     sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
@@ -978,7 +1050,8 @@ def render_live_trade_module():
             ),
             row_heights=[0.75, 0.25],
         )
-        plot_slice = candles_df.tail(60).copy()
+        chart_source_df = completed_candles_df if (completed_candles_df is not None and not completed_candles_df.empty) else candles_df
+        plot_slice = chart_source_df.tail(60).copy()
         chart_inst_name = active_instrument if active_instrument else f"{underlying_name} (Standby)"
         fig.add_trace(go.Candlestick(
             x=plot_slice["timestamp"].astype(str),
@@ -1023,6 +1096,15 @@ def render_live_trade_module():
             marker_color=bar_colors,
             name="Volume",
             opacity=0.6,
+        ), row=2, col=1)
+        vol_ma_period = max(1, int(ind_cfg.get("volume_period", 20)))
+        vol_ma_series = pd.to_numeric(plot_slice["volume"], errors="coerce").fillna(0.0).rolling(window=vol_ma_period, min_periods=1).mean()
+        fig.add_trace(go.Scatter(
+            x=plot_slice["timestamp"].astype(str),
+            y=vol_ma_series,
+            mode="lines",
+            name=f"Vol MA ({vol_ma_period})",
+            line=dict(color="#38bdf8", width=1.5),
         ), row=2, col=1)
 
         fig.update_layout(

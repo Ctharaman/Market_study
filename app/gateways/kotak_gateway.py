@@ -3,7 +3,7 @@ import logging
 import os
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import requests
 
@@ -22,7 +22,27 @@ logger = logging.getLogger(__name__)
 # IPv6 connection mismatches with Kotak Trade API static IPv4 whitelisting.
 try:
     import socket as _socket
-    _orig_getaddrinfo = _socket.getaddrinfo
+    import _socket as _c_socket
+
+    def _std_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        addrlist = []
+        for res in _c_socket.getaddrinfo(host, port, family, type, proto, flags):
+            af, socktype, proto, canonname, sa = res
+            addrlist.append((
+                _socket._intenum_converter(af, _socket.AddressFamily),
+                _socket._intenum_converter(socktype, _socket.SocketKind),
+                proto, canonname,
+                sa,
+            ))
+        return addrlist
+
+    if not hasattr(_socket, "_true_orig_getaddrinfo") or getattr(_socket._true_orig_getaddrinfo, "__name__", "") == "_kotak_ipv4_getaddrinfo":
+        if getattr(_socket.getaddrinfo, "__name__", "") == "getaddrinfo":
+            _socket._true_orig_getaddrinfo = _socket.getaddrinfo
+        else:
+            _socket._true_orig_getaddrinfo = _std_getaddrinfo
+
+    _orig_getaddrinfo = _socket._true_orig_getaddrinfo
 
     def _kotak_ipv4_getaddrinfo(host, port, family=0, *args, **kwargs):
         if host and isinstance(host, str) and "kotaksecurities.com" in host:
@@ -129,6 +149,9 @@ class KotakGateway(BaseBrokerGateway):
         self._cost_cfg = CostConfig(flat_cost_per_order=0.0)
         self._order_counter = 0
         self.live_order_routing = False
+        self._symbol_token_cache: Dict[str, Tuple[str, str]] = {}
+        self._quote_ohlc_cache: Dict[str, Dict[str, float]] = {}
+        self._candles_cache: Dict[Tuple[str, str, str, str], Tuple[float, pd.DataFrame]] = {}
 
     @property
     def gateway_name(self) -> str:
@@ -173,7 +196,11 @@ class KotakGateway(BaseBrokerGateway):
                         self._client.configuration.sid = self._session_id
                         self._client.configuration.edit_sid = self._session_id
                 
-                # Persist fresh session token to .env for persistence across restarts
+                # Persist fresh session token to os.environ and .env for persistence across restarts
+                if self._access_token:
+                    os.environ["KOTAK_SESSION_TOKEN"] = str(self._access_token)
+                if self._session_id:
+                    os.environ["KOTAK_SESSION_ID"] = str(self._session_id)
                 try:
                     env_file = os.path.join(os.getcwd(), ".env")
                     if os.path.exists(env_file):
@@ -387,23 +414,149 @@ class KotakGateway(BaseBrokerGateway):
             self.sync_live_broker_records()
         return list(self._orders)
 
-    def get_ltp(self, symbol: str, instrument_key: Optional[str] = None) -> float:
-        # 1. Try Kotak Neo SDK quotes endpoint (high accuracy live tick)
-        if self._client:
-            tok = None
-            if instrument_key and "|" in str(instrument_key):
-                tok = str(instrument_key).split("|")[-1]
-            elif symbol and str(symbol).isdigit():
-                tok = str(symbol)
-            elif instrument_key and str(instrument_key).isdigit():
-                tok = str(instrument_key)
+    def _resolve_symbol_token(
+        self, symbol: str, instrument_key: Optional[str] = None
+    ) -> Tuple[Optional[str], str]:
+        """
+        Resolves the exact Kotak numeric instrument token and exchange segment for a symbol.
+        Strictly matches exact tradingsymbol (e.g. NIFTY26N0323300CE -> 53940) so weekly
+        expiry contracts are never confused with monthly or far-expiry contracts.
+        """
+        if not hasattr(self, "_symbol_token_cache"):
+            self._symbol_token_cache = {}
 
+        tok = None
+        seg = "nse_fo"
+        raw_key = str(instrument_key or "").strip()
+        raw_sym = str(symbol or "").strip()
+        target_sym = raw_sym.upper().replace(" ", "")
+
+        # 1. Check instrument_key if it has a numeric token
+        if "|" in raw_key:
+            s_part, t_part = raw_key.split("|", 1)
+            if t_part.strip().isdigit():
+                tok = t_part.strip()
+                seg = "nse_fo" if "fo" in s_part.lower() else "nse_cm"
+        elif raw_key.isdigit():
+            tok = raw_key
+            seg = "nse_fo" if len(target_sym) > 10 else "nse_cm"
+
+        # 2. Check symbol if it has a numeric token
+        if not tok:
+            if "|" in raw_sym:
+                s_part, t_part = raw_sym.split("|", 1)
+                if t_part.strip().isdigit():
+                    tok = t_part.strip()
+                    seg = "nse_fo" if "fo" in s_part.lower() else "nse_cm"
+            elif raw_sym.isdigit():
+                tok = raw_sym
+
+        if tok and str(tok).isdigit():
+            if target_sym and not target_sym.isdigit():
+                self._symbol_token_cache[target_sym] = (str(tok), seg)
+            return str(tok), seg
+
+        # 3. Check in-memory cache for exact symbol
+        if target_sym in self._symbol_token_cache:
+            return self._symbol_token_cache[target_sym]
+
+        # 4. Resolve from NIFTY_STANDARD_INSTRUMENTS, saved_strategies.json, or Kotak scrip search
+        if target_sym:
+            try:
+                from app.data.instrument_loader import NIFTY_STANDARD_INSTRUMENTS
+                for item in NIFTY_STANDARD_INSTRUMENTS:
+                    if item.get("tradingsymbol", "").upper().replace(" ", "") == target_sym:
+                        part = item.get("instrument_key", "").split("|")[-1].strip()
+                        if part.isdigit():
+                            tok = part
+                            seg = "nse_fo" if "fo" in item.get("instrument_key", "").lower() else "nse_cm"
+                            self._symbol_token_cache[target_sym] = (tok, seg)
+                            return tok, seg
+            except Exception:
+                pass
+
+            try:
+                from app.strategy.strategy_store import load_all_strategies
+                all_strats = load_all_strategies()
+                for s_obj in (all_strats.values() if isinstance(all_strats, dict) else []):
+                    inst_d = s_obj.get("instrument", {}) if isinstance(s_obj, dict) else {}
+                    s_sym = str(inst_d.get("symbol") or inst_d.get("tradingsymbol") or "").upper().replace(" ", "").strip()
+                    if s_sym == target_sym:
+                        s_key = str(inst_d.get("instrument_key") or "").strip()
+                        s_isin = str(inst_d.get("isin") or "").strip()
+                        cand_tok = s_key.split("|")[-1].strip() if "|" in s_key else (s_key if s_key.isdigit() else s_isin)
+                        if cand_tok and cand_tok.isdigit():
+                            tok = cand_tok
+                            seg = "nse_fo" if ("fo" in s_key.lower() or len(target_sym) > 10) else "nse_cm"
+                            self._symbol_token_cache[target_sym] = (tok, seg)
+                            return tok, seg
+            except Exception:
+                pass
+
+            if target_sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTY50", "NIFTY 50"):
+                try:
+                    scrips = self.smart_search_instruments(raw_sym, limit=50)
+                    # Pass 1: Strict exact tradingsymbol match (critical for weekly vs monthly expiry)
+                    for sc in scrips:
+                        sc_tsym = str(sc.get("tradingsymbol") or "").upper().replace(" ", "").strip()
+                        p_sym = str(sc.get("pSymbol") or "").strip()
+                        if sc_tsym == target_sym and p_sym.isdigit():
+                            tok = p_sym
+                            seg = sc.get("exchange_segment") or sc.get("pExchSeg") or "nse_fo"
+                            self._symbol_token_cache[target_sym] = (tok, seg)
+                            return tok, seg
+                    # Pass 2: Fallback only if query was not a compact option symbol
+                    is_compact_opt = bool(re.match(r"^([A-Z]+)(\d{2}[A-Z0-9]{3})(\d{4,6})(CE|PE)$", target_sym))
+                    if not is_compact_opt:
+                        for sc in scrips:
+                            p_sym = str(sc.get("pSymbol") or "").strip()
+                            if p_sym.isdigit():
+                                tok = p_sym
+                                seg = sc.get("exchange_segment") or sc.get("pExchSeg") or "nse_fo"
+                                self._symbol_token_cache[target_sym] = (tok, seg)
+                                return tok, seg
+                except Exception:
+                    pass
+
+        return None, seg
+
+    def get_quote_ohlc(self, symbol: str, instrument_key: Optional[str] = None) -> Dict[str, float]:
+        """Returns live quote LTP and day OHLC {'ltp', 'open', 'high', 'low', 'close'} from Kotak quotes API."""
+        if not hasattr(self, "_quote_ohlc_cache"):
+            self._quote_ohlc_cache = {}
+        target_sym = str(symbol or "").upper().replace(" ", "").strip()
+        ltp_val = self.get_ltp(symbol, instrument_key)
+        cached = dict(self._quote_ohlc_cache.get(target_sym, {}))
+        if ltp_val > 0 and "ltp" not in cached:
+            cached["ltp"] = ltp_val
+        return cached
+
+    def get_ltp(self, symbol: str, instrument_key: Optional[str] = None) -> float:
+        if not hasattr(self, "_quote_ohlc_cache"):
+            self._quote_ohlc_cache = {}
+        target_sym = str(symbol or "").upper().replace(" ", "").strip()
+
+        # 1. Try Kotak Neo SDK quotes endpoint (high accuracy live tick with exact token resolution)
+        if self._client:
+            tok, seg = self._resolve_symbol_token(symbol, instrument_key)
             if tok and tok.isdigit():
                 try:
-                    seg = "nse_fo" if ("fo" in str(instrument_key).lower() or len(symbol) > 10) else "nse_cm"
+                    if "fo" in str(instrument_key or "").lower() or len(str(symbol or "")) > 10:
+                        seg = "nse_fo"
                     q = self._client.quotes([{"instrument_token": str(tok), "exchange_segment": seg}])
-                    if isinstance(q, list) and q and "ltp" in q[0]:
-                        return float(q[0]["ltp"])
+                    if isinstance(q, list) and q and isinstance(q[0], dict) and "ltp" in q[0]:
+                        item = q[0]
+                        ltp_f = float(item.get("ltp") or 0.0)
+                        ohlc = item.get("ohlc") if isinstance(item.get("ohlc"), dict) else {}
+                        if ltp_f > 0:
+                            self._quote_ohlc_cache[target_sym] = {
+                                "ltp": ltp_f,
+                                "open": float(ohlc.get("open") or ltp_f),
+                                "high": max(float(ohlc.get("high") or ltp_f), ltp_f),
+                                "low": min(float(ohlc.get("low") or ltp_f), ltp_f) if float(ohlc.get("low") or 0.0) > 0 else ltp_f,
+                                "close": float(ohlc.get("close") or ltp_f),
+                            }
+                            return ltp_f
                 except Exception as e:
                     logger.debug("Kotak SDK quotes LTP error: %s", e)
 
@@ -421,6 +574,9 @@ class KotakGateway(BaseBrokerGateway):
                         return float(data["lastTradedPrice"])
             except Exception as e:
                 logger.debug("Kotak live LTP fetch error: %s", e)
+
+        if target_sym in self._quote_ohlc_cache and self._quote_ohlc_cache[target_sym].get("ltp", 0.0) > 0:
+            return float(self._quote_ohlc_cache[target_sym]["ltp"])
 
         if symbol in self._positions:
             return self._positions[symbol].ltp
@@ -584,46 +740,7 @@ class KotakGateway(BaseBrokerGateway):
         Fetches live Level-2 market depth (5 best bids, 5 best asks, total buy/sell qty, spread)
         directly from Kotak Neo quotes endpoint with sub-second response times.
         """
-        tok = None
-        # 1. Check instrument_key only if the token portion is numeric digits
-        if instrument_key and "|" in str(instrument_key):
-            part = str(instrument_key).split("|")[-1].strip()
-            if part.isdigit():
-                tok = part
-        elif instrument_key and str(instrument_key).strip().isdigit():
-            tok = str(instrument_key).strip()
-
-        # 2. Check symbol if it is directly a numeric token
-        if not tok and symbol and str(symbol).strip().isdigit():
-            tok = str(symbol).strip()
-
-        # 3. Resolve numeric token from symbol / tradingsymbol
-        if not tok and symbol:
-            target_sym = str(symbol).upper().replace(" ", "").strip()
-            try:
-                from app.data.instrument_loader import NIFTY_STANDARD_INSTRUMENTS
-                for item in NIFTY_STANDARD_INSTRUMENTS:
-                    if item.get("tradingsymbol", "").upper() == target_sym:
-                        part = item.get("instrument_key", "").split("|")[-1].strip()
-                        if part.isdigit():
-                            tok = part
-                            break
-            except Exception:
-                pass
-
-            # CRITICAL: Do NOT run fuzzy search for base index symbols (NIFTY, BANKNIFTY, etc.)
-            # as it will match arbitrary futures/options (e.g. MIDCPNIFTY 48703) and query the wrong segment!
-            if not tok and target_sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTY50", "NIFTY 50"):
-                try:
-                    scrips = self.smart_search_instruments(symbol)
-                    for sc in scrips:
-                        p_sym = str(sc.get("pSymbol") or "").strip()
-                        if p_sym.isdigit():
-                            tok = p_sym
-                            seg = sc.get("exchange_segment") or sc.get("pExchSeg") or "nse_fo"
-                            break
-                except Exception:
-                    pass
+        tok, seg = self._resolve_symbol_token(symbol, instrument_key)
 
         # CRITICAL SAFETY: Only query Kotak quotes API if tok is confirmed numeric digits!
         # Non-numeric tokens (e.g. "NIFTY") will cause Kotak Neo API to return 400 Bad Request ("Invalid neosymbol values").
@@ -775,22 +892,36 @@ class KotakGateway(BaseBrokerGateway):
                     exp_param = datetime.strptime(expiry, "%Y-%m-%d").strftime("%d-%b-%Y")
                 except Exception:
                     pass
-            res = self._client.search_scrip(
-                exchange_segment=exchange_segment,
-                symbol=symbol,
-                expiry=exp_param,
-                option_type=option_type,
-                strike_price=strike_price,
-            )
-            if not res and expiry:
-                # Retry without expiry to let Kotak match by symbol, strike and option type
+            import time as _t
+            if not hasattr(self, "_hist_api_lock"):
+                import threading as _threading
+                self._hist_api_lock = _threading.Lock()
+            with self._hist_api_lock:
+                elapsed = _t.time() - getattr(self, "_last_hist_api_ts", 0.0)
+                if elapsed < 1.15:
+                    _t.sleep(1.15 - elapsed)
+                self._last_hist_api_ts = _t.time()
                 res = self._client.search_scrip(
                     exchange_segment=exchange_segment,
                     symbol=symbol,
-                    expiry=None,
+                    expiry=exp_param,
                     option_type=option_type,
                     strike_price=strike_price,
                 )
+            if not res and expiry:
+                # Retry without expiry to let Kotak match by symbol, strike and option type
+                with self._hist_api_lock:
+                    elapsed = _t.time() - getattr(self, "_last_hist_api_ts", 0.0)
+                    if elapsed < 1.15:
+                        _t.sleep(1.15 - elapsed)
+                    self._last_hist_api_ts = _t.time()
+                    res = self._client.search_scrip(
+                        exchange_segment=exchange_segment,
+                        symbol=symbol,
+                        expiry=None,
+                        option_type=option_type,
+                        strike_price=strike_price,
+                    )
             if isinstance(res, list):
                 return res
         except Exception as e:
@@ -834,12 +965,17 @@ class KotakGateway(BaseBrokerGateway):
             strike_price=strike,
         )
 
-        formatted = []
+        q_clean = q.replace(" ", "")
+        exact_matches = []
+        underlying_matches = []
+        other_matches = []
+
         for s in raw_scrips:
             tsym = s.get("pTrdSymbol", "")
             if not tsym:
                 continue
 
+            sym_name = str(s.get("pSymbolName") or underlying).strip().upper()
             lot = int(s.get("lLotSize", 65))
             strike_val = s.get("dStrikePrice;") or s.get("dStrikePrice", "")
             exp_date = s.get("lExpiryDate", "")
@@ -850,7 +986,7 @@ class KotakGateway(BaseBrokerGateway):
                 except Exception:
                     exp_str = str(exp_date)
 
-            formatted.append({
+            rec = {
                 "tradingsymbol": tsym,
                 "name": f"{s.get('pSymbolName', underlying)} {s.get('pOptionType', '')} {strike_val}".strip(),
                 "pSymbol": str(s.get("pSymbol", "")),
@@ -860,11 +996,17 @@ class KotakGateway(BaseBrokerGateway):
                 "option_type": s.get("pOptionType", ""),
                 "strike_price": strike_val,
                 "exchange_segment": s.get("pExchSeg", exchange_segment),
-            })
-            if len(formatted) >= limit:
-                break
+            }
+            tsym_clean = tsym.strip().upper().replace(" ", "")
+            if tsym_clean == q_clean:
+                exact_matches.append(rec)
+            elif sym_name == underlying.upper():
+                underlying_matches.append(rec)
+            else:
+                other_matches.append(rec)
 
-        return formatted
+        combined = exact_matches + underlying_matches + other_matches
+        return combined[:limit]
 
     def place_market_order(
         self,
@@ -1331,61 +1473,24 @@ class KotakGateway(BaseBrokerGateway):
         if start_d > end_d:
             start_d, end_d = end_d, start_d
 
-        # Format neosymbol: e.g. "nse_fo|51331", "nse_cm|2885"
-        tok = None
-        seg = "nse_fo"
+        if not hasattr(self, "_candles_cache"):
+            self._candles_cache = {}
         raw_key = str(instrument_key or "").strip()
         raw_sym = str(symbol or "").strip()
-
-        # 1. Try to extract numeric token from instrument_key
-        if "|" in raw_key:
-            s_part, t_part = raw_key.split("|", 1)
-            if t_part.strip().isdigit():
-                tok = t_part.strip()
-                seg = "nse_fo" if "fo" in s_part.lower() else "nse_cm"
-        elif raw_key.isdigit():
-            tok = raw_key
-
-        # 2. Try to extract numeric token from symbol
-        if not tok:
-            if "|" in raw_sym:
-                s_part, t_part = raw_sym.split("|", 1)
-                if t_part.strip().isdigit():
-                    tok = t_part.strip()
-                    seg = "nse_fo" if "fo" in s_part.lower() else "nse_cm"
-            elif raw_sym.isdigit():
-                tok = raw_sym
-
-        # 3. Resolve numeric token from symbol name
-        if not tok and raw_sym:
-            target_sym = raw_sym.upper().replace(" ", "")
-            try:
-                from app.data.instrument_loader import NIFTY_STANDARD_INSTRUMENTS
-                for item in NIFTY_STANDARD_INSTRUMENTS:
-                    if item.get("tradingsymbol", "").upper() == target_sym:
-                        part = item.get("instrument_key", "").split("|")[-1].strip()
-                        if part.isdigit():
-                            tok = part
-                            seg = "nse_fo" if "fo" in item.get("instrument_key", "").lower() else "nse_cm"
-                            break
-            except Exception:
-                pass
-            if not tok and target_sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTY50", "NIFTY 50"):
-                try:
-                    scrips = self.smart_search_instruments(raw_sym)
-                    for sc in scrips:
-                        p_sym = str(sc.get("pSymbol") or "").strip()
-                        if p_sym.isdigit():
-                            tok = p_sym
-                            seg = sc.get("exchange_segment") or sc.get("pExchSeg") or "nse_fo"
-                            break
-                except Exception:
-                    pass
-
+        tok, seg = self._resolve_symbol_token(raw_sym, raw_key)
         neosym = f"{seg}|{tok}" if (tok and str(tok).isdigit()) else None
 
-        # Build date chunks: 25 calendar days max to strictly stay under Kotak 30-day API limit
-        chunk_days = 25
+        cache_key = (neosym or raw_sym, interval_str, start_d.strftime("%Y-%m-%d"), end_d.strftime("%Y-%m-%d"))
+        now_epoch = _t.time()
+        cached_entry = self._candles_cache.get(cache_key)
+        if cached_entry is not None:
+            cached_ts, cached_df = cached_entry
+            # Reuse cached candles within 55s if inside the same clock minute to prevent Kotak 429 rate-limit on 2s UI loop
+            if (now_epoch - cached_ts) < 55.0 and int(now_epoch // 60) == int(cached_ts // 60) and not cached_df.empty:
+                return cached_df.copy()
+
+        # Build date chunks: 30 calendar days max per Kotak Neo 1min API window
+        chunk_days = 30
         chunks = []
         cursor = start_d
         while cursor <= end_d:
@@ -1393,18 +1498,39 @@ class KotakGateway(BaseBrokerGateway):
             chunks.append((cursor.strftime("%Y-%m-%d"), chunk_end.strftime("%Y-%m-%d")))
             cursor = chunk_end + timedelta(days=1)
 
+        if not hasattr(self, "_hist_api_lock"):
+            import threading as _threading
+            self._hist_api_lock = _threading.Lock()
+        if not hasattr(self, "_last_hist_api_ts"):
+            self._last_hist_api_ts = 0.0
+
         def _fetch_single_window(target_neosym: str, c_from: str, c_to: str) -> pd.DataFrame:
+            if not self._client and HAS_NEO_SDK:
+                try:
+                    ck = self._consumer_key or "b800d632-8a0f-4a2e-9ca5-fff80c81f64b"
+                    self._client = NeoAPI(
+                        consumer_key=ck,
+                        access_token=self._access_token or None,
+                        environment="prod",
+                    )
+                except Exception:
+                    pass
             if not self._client or not target_neosym:
                 return pd.DataFrame()
-            max_retries = 3
+            max_retries = 5
             for attempt in range(max_retries):
                 try:
-                    res = self._client.historical_data(
-                        neosymbol=target_neosym,
-                        interval=interval_str,
-                        from_date=c_from,
-                        to_date=c_to,
-                    )
+                    with self._hist_api_lock:
+                        elapsed = _t.time() - getattr(self, "_last_hist_api_ts", 0.0)
+                        if elapsed < 1.15:
+                            _t.sleep(1.15 - elapsed)
+                        self._last_hist_api_ts = _t.time()
+                        res = self._client.historical_data(
+                            neosymbol=target_neosym,
+                            interval=interval_str,
+                            from_date=c_from,
+                            to_date=c_to,
+                        )
                     if isinstance(res, dict) and res.get("status") == "SUCCESS":
                         candles = res.get("data", {}).get("candles", [])
                         if candles:
@@ -1418,8 +1544,8 @@ class KotakGateway(BaseBrokerGateway):
                             df = df[(df["timestamp"].dt.time >= _dt.time(9, 15)) & (df["timestamp"].dt.time <= _dt.time(15, 30))]
                             return df.dropna().reset_index(drop=True)
                         return pd.DataFrame()
-                    elif isinstance(res, dict) and res.get("code") == 429:
-                        _t.sleep(1.0 + attempt * 0.5)
+                    elif isinstance(res, dict) and (res.get("code") == 429 or "429" in str(res) or "rate limit" in str(res).lower()):
+                        _t.sleep(1.25 + attempt * 0.75)
                         continue
                     elif isinstance(res, dict) and (res.get("stCode") == 100022 or "invalid session" in str(res).lower() or res.get("status") == 401 or res.get("code") == 401):
                         logger.info("Kotak session token expired, attempting auto-relogin...")
@@ -1433,7 +1559,7 @@ class KotakGateway(BaseBrokerGateway):
                 except Exception as err:
                     err_msg = str(err).lower()
                     if "429" in err_msg or "rate limit" in err_msg:
-                        _t.sleep(1.0 + attempt * 0.5)
+                        _t.sleep(1.25 + attempt * 0.75)
                         continue
                     if "100022" in err_msg or "invalid session" in err_msg or "unauthorized" in err_msg or "401" in err_msg:
                         logger.info("Kotak session expired exception, auto-relogin...")
@@ -1445,42 +1571,38 @@ class KotakGateway(BaseBrokerGateway):
             return pd.DataFrame()
 
         # 1. Primary: Use Kotak Neo SDK historical_data with chunking
-        if self._client and neosym:
+        if neosym:
             chunk_dfs = []
             for idx, (c_from, c_to) in enumerate(chunks):
-                if idx > 0:
-                    _t.sleep(0.35)  # Politeness interval to prevent rate limit (429)
                 cdf = _fetch_single_window(neosym, c_from, c_to)
                 if not cdf.empty:
                     chunk_dfs.append(cdf)
             if chunk_dfs:
                 combined = pd.concat(chunk_dfs, ignore_index=True)
                 combined = combined.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+                self._candles_cache[cache_key] = (_t.time(), combined.copy())
+                try:
+                    if not hasattr(self, "_quote_ohlc_cache"):
+                        self._quote_ohlc_cache = {}
+                    t_sym_u = raw_sym.upper().replace(" ", "").strip()
+                    if t_sym_u and t_sym_u not in self._quote_ohlc_cache and not combined.empty:
+                        last_d = combined["timestamp"].dt.date.max()
+                        day_slice = combined[combined["timestamp"].dt.date == last_d]
+                        if not day_slice.empty:
+                            self._quote_ohlc_cache[t_sym_u] = {
+                                "ltp": float(day_slice.iloc[-1]["close"]),
+                                "open": float(day_slice.iloc[0]["open"]),
+                                "high": float(day_slice["high"].max()),
+                                "low": float(day_slice["low"].min()),
+                                "close": float(day_slice.iloc[-1]["close"]),
+                            }
+                except Exception:
+                    pass
                 return combined
 
-        # 2. Token resolution retry: If primary neosymbol returned no candles, resolve actual token from symbol
-        target_sym_clean = str(symbol or "").upper().replace(" ", "").strip()
-        if self._client and (symbol or neosym) and target_sym_clean not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTY50", "NIFTY 50"):
-            try:
-                search_query = symbol or neosym
-                scrips = self.smart_search_instruments(search_query)
-                for sc in (scrips[:2] if scrips else []):
-                    target_tok = str(sc.get("pSymbol") or "")
-                    if target_tok and f"nse_fo|{target_tok}" != neosym:
-                        logger.info("Retrying Kotak historical_data with resolved token %s for %s", target_tok, search_query)
-                        retry_chunks = []
-                        for idx, (c_from, c_to) in enumerate(chunks):
-                            if idx > 0:
-                                _t.sleep(0.35)
-                            cdf = _fetch_single_window(f"nse_fo|{target_tok}", c_from, c_to)
-                            if not cdf.empty:
-                                retry_chunks.append(cdf)
-                        if retry_chunks:
-                            combined = pd.concat(retry_chunks, ignore_index=True)
-                            combined = combined.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-                            return combined
-            except Exception as e:
-                logger.debug("Kotak smart token retry error: %s", e)
+        # 2. If rate-limited (429) or transient failure, return last cached candles for this exact contract
+        if cached_entry is not None and not cached_entry[1].empty:
+            return cached_entry[1].copy()
 
         # 3. Fallback to Upstox only if key is standard Upstox format
         if instrument_key and ("NSE_EQ" in instrument_key or "NSE_INDEX" in instrument_key):

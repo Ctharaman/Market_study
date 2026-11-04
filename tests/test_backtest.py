@@ -175,3 +175,46 @@ def test_metrics_known_values():
 def test_metrics_with_no_trades():
     m = compute_metrics(pd.DataFrame(columns=["net_pnl"]), 1000.0, [])
     assert m["num_trades"] == 0 and m["net_pnl"] == 0.0
+
+
+def test_database_persists_peak_gain_pct():
+    from app.database.backtest_database import BacktestDatabase
+    db = BacktestDatabase(path=":memory:")
+    trades_df = pd.DataFrame([{
+        "symbol": "NIFTY26N0924050CE",
+        "side": "LONG",
+        "strategy_version": "test",
+        "regime": "TRENDING_UP",
+        "score": 5,
+        "signal_time": "2026-11-04 12:26:00",
+        "entry_time": "2026-11-04 12:26:00",
+        "exit_time": "2026-11-04 12:32:00",
+        "quantity": 50,
+        "entry_price": 79.85,
+        "exit_price": 75.75,
+        "stop_loss": 75.0,
+        "target": 95.0,
+        "exit_reason": "STOP",
+        "gross_pnl": -205.0,
+        "costs": 35.0,
+        "slippage_cost": 5.0,
+        "net_pnl": -245.0,
+        "opt_type": "CE",
+        "index_ltp": 23793.05,
+        "peak_gain_pct": 10.08,
+    }])
+    run_id = db.save_run(
+        symbol="NIFTY26N0924050CE",
+        isin="TEST",
+        date_from="2026-11-04",
+        date_to="2026-11-04",
+        timeframe="1m",
+        strategy_version="test",
+        config={},
+        trades_df=trades_df,
+    )
+    loaded_trades = db.get_trades(run_id)
+    assert len(loaded_trades) == 1
+    assert "peak_gain_pct" in loaded_trades.columns
+    assert loaded_trades.iloc[0]["peak_gain_pct"] == 10.08
+    assert loaded_trades.iloc[0]["index_ltp"] == 23793.05

@@ -40,6 +40,7 @@ from app.monitoring.audit_logger import log_audit_event, record_session_visit
 from app.strategy.custom_strategy import (
     CustomStrategyConfig,
     calculate_custom_indicators,
+    generate_custom_signal,
     score_custom_row,
 )
 from app.strategy.strategy_store import get_strategy, list_strategy_names, save_strategy
@@ -89,6 +90,130 @@ def parse_time_param(val, default_time: time) -> time:
     return default_time
 
 
+def should_evaluate_signal_bar_close(
+    strategy_name: str,
+    last_bar_str: Optional[str],
+    session_state: Any,
+    state_prefix: str = "paper",
+) -> bool:
+    """
+    Ensures trade entry signals are evaluated strictly ONCE at the close of a new completed
+    signal bar, and NEVER instantly upon strategy initiation/selection on a pre-existing candle.
+    """
+    if not strategy_name or not last_bar_str:
+        return False
+
+    baseline_key = f"{state_prefix}_baseline_bar_map"
+    checked_key = f"{state_prefix}_last_checked_bar_map"
+    active_strat_key = f"{state_prefix}_active_strategy_tracker"
+
+    if baseline_key not in session_state or not isinstance(session_state[baseline_key], dict):
+        session_state[baseline_key] = {}
+    if checked_key not in session_state or not isinstance(session_state[checked_key], dict):
+        session_state[checked_key] = {}
+
+    baseline_map = session_state[baseline_key]
+    checked_map = session_state[checked_key]
+    prev_active_strat = session_state.get(active_strat_key)
+
+    # When initiating or switching strategies, baseline the existing latest bar so we wait for the next bar close
+    if prev_active_strat != strategy_name or strategy_name not in baseline_map:
+        session_state[active_strat_key] = strategy_name
+        baseline_map[strategy_name] = last_bar_str
+        checked_map[strategy_name] = last_bar_str
+        return False
+
+    prev_checked_bar = checked_map.get(strategy_name)
+    if prev_checked_bar is None:
+        checked_map[strategy_name] = last_bar_str
+        return False
+
+    if last_bar_str > prev_checked_bar:
+        checked_map[strategy_name] = last_bar_str
+        return True
+
+    return False
+
+
+def get_completed_signal_candles(
+    candles_df: Optional[pd.DataFrame],
+    timeframe_m: int = 1,
+    now_dt: Optional[datetime] = None,
+) -> pd.DataFrame:
+    """
+    Returns completed intraday candles by excluding any trailing unclosed / in-progress
+    forming candle (where bar_timestamp + timeframe > now_dt on the current session date,
+    or where trailing bar volume is 0 while earlier bars have positive volume).
+    Ensures Volume and all strategy indicators evaluate on the last completed Signal Bar Close.
+    """
+    if candles_df is None or candles_df.empty or len(candles_df) <= 1:
+        return candles_df if candles_df is not None else pd.DataFrame()
+
+    df = candles_df.copy()
+    tf_val = max(1, int(timeframe_m or 1))
+    ref_now = now_dt or datetime.now()
+
+    while len(df) > 1:
+        last_row = df.iloc[-1]
+        try:
+            last_ts = pd.to_datetime(last_row["timestamp"])
+            if getattr(last_ts, "tzinfo", None) is not None:
+                last_ts = last_ts.tz_localize(None)
+        except Exception:
+            break
+
+        bar_close_dt = last_ts + timedelta(minutes=tf_val)
+        is_unclosed_time = (last_ts.date() == ref_now.date()) and (bar_close_dt > ref_now)
+
+        last_vol = float(pd.to_numeric(last_row.get("volume", 0), errors="coerce") or 0.0)
+        prev_vols = pd.to_numeric(df.iloc[:-1]["volume"], errors="coerce").fillna(0.0)
+        is_trailing_zero_vol = (last_vol <= 0.0) and bool((prev_vols > 0.0).any())
+
+        if is_unclosed_time or is_trailing_zero_vol:
+            df = df.iloc[:-1].reset_index(drop=True)
+        else:
+            break
+
+    return df
+
+
+
+def build_indicator_detail_texts(scored_candles: Optional[pd.DataFrame], ind_cfg: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """
+    Builds human-readable actual values for the completed Signal Bar (last row of scored_candles)
+    so the 'Score details of Signal Bar Close' card shows WHY each indicator scored tick / cross
+    (e.g. RSI value vs configured bands, Volume ratio vs min ratio and consecutive close trend).
+    Display only - does not change any scoring condition.
+    """
+    out: Dict[str, str] = {}
+    if scored_candles is None or scored_candles.empty:
+        return out
+    cfg = ind_cfg or {}
+    row = scored_candles.iloc[-1]
+    try:
+        rsi_col = "rsi14" if "rsi14" in scored_candles.columns else None
+        if rsi_col is not None and pd.notna(row.get(rsi_col)):
+            out["rsi"] = (
+                f"RSI({int(cfg.get('rsi_period', 14))}) = {float(row[rsi_col]):.2f} | "
+                f"Bull {float(cfg.get('rsi_bull_low', 55)):g}-{float(cfg.get('rsi_bull_high', 70)):g}, "
+                f"Bear {float(cfg.get('rsi_bear_low', 30)):g}-{float(cfg.get('rsi_bear_high', 45)):g}"
+            )
+    except Exception:
+        pass
+    try:
+        if "volume_ratio" in scored_candles.columns and pd.notna(row.get("volume_ratio")):
+            k = max(1, int(cfg.get("volume_consecutive", 3)))
+            closes = pd.to_numeric(scored_candles["close"], errors="coerce").tail(k + 1).tolist()
+            arrows = "".join("?" if b > a else ("?" if b < a else "=") for a, b in zip(closes[:-1], closes[1:]))
+            out["volume"] = (
+                f"Vol {float(row.get('volume', 0)):,.0f} / MA{int(cfg.get('volume_period', 20))} "
+                f"{float(row.get('volume_ma', 0) or 0):,.0f} = {float(row['volume_ratio']):.2f}x "
+                f"(min {float(cfg.get('volume_ratio_min', 1.2)):g}x) | {k}-bar close trend: {arrows}"
+            )
+    except Exception:
+        pass
+    return out
+
 
 def render_html_block(html_content: str):
     """
@@ -108,6 +233,7 @@ def build_score_details_html(
     bar_closed_at_str: Optional[str] = None,
     long_th: int = 1,
     short_th: int = -1,
+    indicator_details: Optional[Dict[str, str]] = None,
 ) -> str:
     """
     Renders the 'Score details of Signal Bar Close' section displaying all enabled indicators
@@ -115,6 +241,7 @@ def build_score_details_html(
     and the total consensus score.
     """
     scores = indicator_scores or {}
+    details = indicator_details or {}
     cfg = ind_cfg or {}
     if not cfg and strategy_name:
         strat_def = get_strategy(strategy_name)
@@ -168,13 +295,14 @@ def build_score_details_html(
                 "color": badge_color,
                 "bg": badge_bg,
                 "border": badge_border,
+                "detail": details.get(comp_key, ""),
             })
 
     items_html = ""
     for item in active_items:
         items_html += f"""
         <div style="background: rgba(30, 41, 59, 0.7); border: 1px solid {item['border']}; border-radius: 6px; padding: 7px 12px; display: flex; justify-content: space-between; align-items: center;">
-            <span style="color: #cbd5e1; font-weight: 600; font-size: 0.88rem;">{item['label']}:</span>
+            <span style="color: #cbd5e1; font-weight: 600; font-size: 0.88rem;">{item['label']}:{f'<br><span style="color: #94a3b8; font-weight: 400; font-size: 0.74rem;">{item["detail"]}</span>' if item.get('detail') else ''}</span>
             <span style="color: {item['color']}; font-weight: 700; font-size: 0.88rem; background: {item['bg']}; border: 1px solid {item['border']}; padding: 2px 8px; border-radius: 4px;">
                 {item['score_str']} {item['icon']}
             </span>
@@ -239,6 +367,7 @@ def render_paper_trade_hud_and_watchtower(
     indicator_scores: Optional[Dict[str, int]] = None,
     ind_cfg: Optional[Dict[str, Any]] = None,
     bar_closed_at_str: Optional[str] = None,
+    indicator_details: Optional[Dict[str, str]] = None,
 ):
     """
     Renders Hybrid Live Trade Status:
@@ -372,6 +501,7 @@ def render_paper_trade_hud_and_watchtower(
             bar_closed_at_str=bar_closed_at_str,
             long_th=long_th,
             short_th=short_th,
+            indicator_details=indicator_details,
         )
         render_html_block(score_details_card)
 
@@ -463,6 +593,7 @@ def render_paper_trade_hud_and_watchtower(
             bar_closed_at_str=bar_closed_at_str,
             long_th=long_th,
             short_th=short_th,
+            indicator_details=indicator_details,
         )
         render_html_block(score_details_card)
 
@@ -581,6 +712,7 @@ def render_paper_trade_module():
 
     def on_strategy_change():
         st.session_state.paper_strategy_user_manually_selected = True
+        st.session_state.paper_active_strategy_tracker = None
 
     selected_strat = st.sidebar.selectbox(
         "Strategy Name",
@@ -593,6 +725,7 @@ def render_paper_trade_module():
 
     if st.sidebar.button("👁️ View Run", type="primary", use_container_width=True, key="paper_btn_view_run"):
         st.session_state.paper_selected_strategy = selected_strat
+        st.session_state.paper_active_strategy_tracker = None
         st.rerun()
 
 
@@ -882,6 +1015,7 @@ def render_paper_trade_module():
             if st.button("⏹️ Stop Paper Trade Session", type="secondary", use_container_width=True, key="btn_stop_paper_live"):
                 st.session_state.paper_executing_live = False
                 st.session_state.paper_user_paused = True
+                st.session_state.paper_active_strategy_tracker = None
                 st.rerun()
         elif user_paused:
             if st.button("▶️ Resume Watching OI Strength", type="primary", use_container_width=True, key="btn_resume_paper_live"):
@@ -890,6 +1024,7 @@ def render_paper_trade_module():
                 st.session_state.paper_user_paused = False
                 st.session_state.paper_executing_live = True
                 st.session_state.paper_live_start_time = datetime.now().strftime("%H:%M:%S")
+                st.session_state.paper_active_strategy_tracker = None
                 st.rerun()
         else:
             st.markdown(
@@ -936,8 +1071,36 @@ def render_paper_trade_module():
                 )
 
     # ---------------- Active Execution Engine & Live Kotak Chart ----------------
+    # Ensure live Streamlit session picks up updated KotakGateway, volume indicator, and custom strategy without restart
+    import importlib
+    import app.indicators.volume as _vol_mod
+    import app.indicators.hma as _hma_mod
+    import app.strategy.custom_strategy as _cs_mod
+    import app.strategy.oipulse_resolver as _oir_mod
+    import app.gateways.kotak_gateway as _kg_mod
+    import app.gateways.gateway_factory as _gf_mod
+    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261102_v10":
+        importlib.reload(_vol_mod)
+        importlib.reload(_hma_mod)
+        importlib.reload(_cs_mod)
+        _cs_mod._VOL_FIX_VERSION = "20261102_v10"
+        importlib.reload(_oir_mod)
+        importlib.reload(_kg_mod)
+        _gf_mod.KotakGateway = _kg_mod.KotakGateway
+        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
+    elif not hasattr(_kg_mod.KotakGateway, "_resolve_symbol_token"):
+        importlib.reload(_kg_mod)
+        _gf_mod.KotakGateway = _kg_mod.KotakGateway
+        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
+    elif "KOTAK" in _gf_mod._GATEWAY_INSTANCES and not hasattr(_gf_mod._GATEWAY_INSTANCES["KOTAK"], "_resolve_symbol_token"):
+        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
     gateway = get_gateway("KOTAK")
     timeframe_m = int(inst_cfg.get("timeframe", 1))
+    active_inst_key = (
+        str(inst_cfg.get("instrument_key") or inst_cfg.get("isin") or active_instrument)
+        if (fo_mode != "OIPulse Mode" and active_open_trade is None)
+        else str(active_instrument or "")
+    )
 
     # Fetch underlying intraday candles from Kotak gateway or local fallbacks
     underlying_candles = pd.DataFrame()
@@ -951,8 +1114,11 @@ def render_paper_trade_module():
         )
     if underlying_candles is None or underlying_candles.empty:
         for fb in [
+            f"data/{underlying_name.lower()}_spot_{timeframe_m}m.csv",
+            f"data/{underlying_name.lower()}_spot_1m.csv",
             f"data/{underlying_name.lower()}_{timeframe_m}m.csv",
             f"data/{underlying_name.lower()}_5m.csv",
+            "data/nifty_spot_1m.csv",
             "data/nifty_5m.csv",
             "data/nifty_1m.csv",
         ]:
@@ -979,7 +1145,7 @@ def render_paper_trade_module():
 
     # Step 4: After finding Active Instrument is valid (or in active trade), fetch live candles from Kotak & display Active Instrument chart
     if active_instrument:
-        candles_df = get_or_fetch_active_option_candles(
+        opt_candles_df = _oir_mod.get_or_fetch_active_option_candles(
             contract_symbol=active_instrument,
             underlying_candles=underlying_candles,
             gateway=gateway,
@@ -987,13 +1153,16 @@ def render_paper_trade_module():
             start_date=today,
             end_date=today,
             underlying=underlying_name,
+            instrument_key=active_inst_key,
         )
-        if candles_df is None or candles_df.empty:
-            candles_df = underlying_candles
+        has_real_opt_candles = opt_candles_df is not None and not opt_candles_df.empty
+        candles_df = opt_candles_df if has_real_opt_candles else underlying_candles
 
-        opt_quote = gateway.get_ltp(active_instrument)
+        opt_quote = gateway.get_ltp(active_instrument, active_inst_key)
         if opt_quote and float(opt_quote) > 0:
             live_ltp = float(opt_quote)
+        elif has_real_opt_candles:
+            live_ltp = float(opt_candles_df.iloc[-1]["close"])
         else:
             parsed = parse_oipulse_contract_symbol(active_instrument, underlying=underlying_name)
             if parsed:
@@ -1015,26 +1184,41 @@ def render_paper_trade_module():
         candles_df = underlying_candles
         live_ltp = underlying_ltp
 
-    # Strictly filter candles to regular market trading hours (09:15:00 to 15:30:00 IST)
+    # Strictly filter candles to regular market trading hours (09:15:00 to 15:30:00 IST) and current date if present
     if candles_df is not None and not candles_df.empty:
         candles_df["timestamp"] = pd.to_datetime(candles_df["timestamp"])
         if candles_df["timestamp"].dt.tz is not None:
             candles_df["timestamp"] = candles_df["timestamp"].dt.tz_localize(None)
+        today_mask = candles_df["timestamp"].dt.date == today
+        if today_mask.any():
+            candles_df = candles_df[today_mask]
         candles_df = candles_df[
             (candles_df["timestamp"].dt.time >= time(9, 15, 0)) &
             (candles_df["timestamp"].dt.time <= time(15, 30, 0))
         ].reset_index(drop=True)
 
     # Display Live Ticker & Order Book metrics
+    quote_ohlc = gateway.get_quote_ohlc(active_instrument, active_inst_key) if (active_instrument and hasattr(gateway, "get_quote_ohlc")) else {}
+    q_high = float(quote_ohlc.get("high") or 0.0)
+    q_low = float(quote_ohlc.get("low") or 0.0)
+
     m_col1, m_col2, m_col3, m_col4 = st.columns(4)
     if active_instrument:
         m_col1.metric("Option Tick (LTP)", f"₹{live_ltp:,.2f}", f"Contract: {active_instrument}")
     else:
         m_col1.metric("Underlying LTP", f"₹{live_ltp:,.2f}", f"OI Strength: {oi_status.get('strength_str', '0%')}")
     if candles_df is not None and not candles_df.empty:
-        m_col2.metric("Day High", f"₹{max(float(candles_df['high'].max()), live_ltp):,.2f}")
-        m_col3.metric("Day Low", f"₹{min(float(candles_df['low'].min()), live_ltp):,.2f}")
+        c_high = float(candles_df["high"].max())
+        c_low = float(candles_df["low"].min())
+        day_high_val = max(c_high, q_high, live_ltp) if q_high > 0 else max(c_high, live_ltp)
+        day_low_val = min(c_low, q_low, live_ltp) if q_low > 0 else min(c_low, live_ltp)
+        m_col2.metric("Day High", f"₹{day_high_val:,.2f}")
+        m_col3.metric("Day Low", f"₹{day_low_val:,.2f}")
         m_col4.metric("Candles Today", f"{len(candles_df)} bars ({timeframe_m}m, capped @ 15:30)")
+    elif q_high > 0 and q_low > 0:
+        m_col2.metric("Day High", f"₹{max(q_high, live_ltp):,.2f}")
+        m_col3.metric("Day Low", f"₹{min(q_low, live_ltp):,.2f}")
+        m_col4.metric("Candles Today", f"0 bars ({timeframe_m}m, capped @ 15:30)")
 
     # Evaluate Strategy Consensus on Candles
     custom_cfg = CustomStrategyConfig(
@@ -1061,15 +1245,23 @@ def render_paper_trade_module():
     )
 
     latest_score = 0
+    latest_signal = "HOLD"
     latest_components: Dict[str, int] = {}
     scored_candles = pd.DataFrame()
-    if candles_df is not None and not candles_df.empty:
-        scored_candles = calculate_custom_indicators(candles_df, custom_cfg)
+    completed_candles_df = get_completed_signal_candles(candles_df, timeframe_m=timeframe_m)
+    if completed_candles_df is not None and not completed_candles_df.empty:
+        scored_candles = _cs_mod.calculate_custom_indicators(completed_candles_df, custom_cfg)
         if not scored_candles.empty:
-            all_comp = [score_custom_row(r, custom_cfg) for _, r in scored_candles.iterrows()]
+            all_comp = [_cs_mod.score_custom_row(r, custom_cfg) for _, r in scored_candles.iterrows()]
             scored_candles["consensus_score"] = [int(sum(c.values())) for c in all_comp]
-            latest_score = int(scored_candles.iloc[-1]["consensus_score"])
-            latest_components = all_comp[-1] if all_comp else {}
+            latest_sig_obj = _cs_mod.generate_custom_signal(
+                scored_candles.iloc[-1],
+                active_instrument or underlying_name,
+                custom_cfg,
+            )
+            latest_score = int(latest_sig_obj.score)
+            latest_signal = str(latest_sig_obj.signal)
+            latest_components = latest_sig_obj.components or (all_comp[-1] if all_comp else {})
 
     # Constant Display of Both Trigger & Signal Bar Check Sections during active session
     if is_live_running:
@@ -1082,8 +1274,8 @@ def render_paper_trade_module():
         rem_seconds = max(0, int((next_candle_dt - now_dt).total_seconds()))
         next_check_str = next_candle_dt.strftime("%H:%M:%S")
 
-        if candles_df is not None and not candles_df.empty:
-            last_candle_row = candles_df.iloc[-1]
+        if completed_candles_df is not None and not completed_candles_df.empty:
+            last_candle_row = completed_candles_df.iloc[-1]
             last_bar_dt = pd.to_datetime(last_candle_row["timestamp"])
             last_bar_str = last_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
             bar_closed_at_str = (last_bar_dt + timedelta(minutes=tf_val)).strftime("%H:%M:%S")
@@ -1092,10 +1284,10 @@ def render_paper_trade_module():
             last_bar_str = last_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
             bar_closed_at_str = now_dt.strftime("%H:%M:%S")
 
-        if latest_score >= long_th:
+        if latest_signal == "LONG":
             sig_disp = "LONG"
             sig_color = "#00e676"
-        elif latest_score <= short_th:
+        elif latest_signal == "SHORT":
             sig_disp = "SHORT"
             sig_color = "#ff5252"
         else:
@@ -1130,12 +1322,14 @@ def render_paper_trade_module():
             opt_q = gateway.get_ltp(open_sym)
             if opt_q and float(opt_q) > 0:
                 hud_trade_ltp = float(opt_q)
+            elif open_sym == active_instrument and live_ltp > 0:
+                hud_trade_ltp = float(live_ltp)
             elif fo_mode == "OIPulse Mode":
                 parsed_sym = parse_oipulse_contract_symbol(open_sym, underlying=underlying_name)
-                if parsed_sym:
+                if parsed_sym and underlying_ltp > 0:
                     exp_dt, _ = resolve_nearest_expiry_date(datetime.now().date(), underlying=parsed_sym["underlying"])
                     calc_p = calculate_option_price(
-                        underlying_price=live_ltp,
+                        underlying_price=underlying_ltp,
                         strike_price=float(parsed_sym["strike"]),
                         option_type=parsed_sym["option_type"],
                         candle_dt=datetime.now(),
@@ -1170,6 +1364,7 @@ def render_paper_trade_module():
             indicator_scores=latest_components,
             ind_cfg=ind_cfg,
             bar_closed_at_str=bar_closed_at_str,
+            indicator_details=build_indicator_detail_texts(scored_candles, ind_cfg),
         )
 
     # If live running, check market hours and strategy square-off time; if past square-off or market closed, auto square off and stop
@@ -1222,6 +1417,17 @@ def render_paper_trade_module():
                 st.info(f"⏳ **Cooldown Active:** Waiting **{rem_m}m {rem_s}s** after previous trade exit ({snooze_min}m snooze). New entries are blocked.")
 
         if active_open_trade is None:
+            cand_bar_str = (
+                pd.to_datetime(completed_candles_df.iloc[-1]["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+                if (completed_candles_df is not None and not completed_candles_df.empty)
+                else None
+            )
+            is_signal_bar_close = should_evaluate_signal_bar_close(
+                strategy_name=selected_strat,
+                last_bar_str=cand_bar_str,
+                session_state=st.session_state,
+                state_prefix="paper",
+            )
             now_time = datetime.now().time()
             if now_time >= strategy_sq_time or now_time > strategy_entry_end:
                 st.info(f"⏳ Current time ({now_time.strftime('%H:%M:%S')}) is past Strategy Entry End ({strategy_entry_end.strftime('%H:%M')}) / Square-off ({strategy_sq_time.strftime('%H:%M')}) from Risk Parameters. New entries are blocked.")
@@ -1241,16 +1447,16 @@ def render_paper_trade_module():
                         )
                     elif not active_instrument or active_instrument in (underlying_name, "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
                         st.error(f"🛑 Cannot execute trade: Active instrument '{active_instrument}' is invalid or is raw index.")
-                    else:
+                    elif is_signal_bar_close:
                         opt_type = str(oi_status.get("option_type", "")).upper()
                         trade_symbol = active_instrument
 
                         # Step 5 & Step 7: Check strategy conditions on live candle close
                         # Strategy Trade Side: PAPERTRADE_TEST_OI_V2 is strictly LONG (Locked to LONG via Indicator 11 Higher High)
                         signal_matched = False
-                        if opt_type == "CE" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                        if opt_type == "CE" and latest_signal == "LONG" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
                             signal_matched = True
-                        elif opt_type == "PE" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
+                        elif opt_type == "PE" and latest_signal == "SHORT" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
                             signal_matched = True
 
                         if signal_matched:
@@ -1296,10 +1502,10 @@ def render_paper_trade_module():
                             st.toast(f"🟢 Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🟢")
                             st.rerun()
 
-                else:
+                elif is_signal_bar_close:
                     # Normal Mode (fo_mode != "OIPulse Mode"):
                     trade_symbol = active_instrument
-                    if latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                    if latest_signal == "LONG" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
                         entry_p = live_ltp
                         tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
                         sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
@@ -1339,7 +1545,7 @@ def render_paper_trade_module():
                         st.toast(f"🟢 Executed LONG Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🟢")
                         st.rerun()
 
-                    elif latest_score <= short_th and side_val in ("BOTH", "SHORT"):
+                    elif latest_signal == "SHORT" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
                         entry_p = live_ltp
                         tgt_p = round(entry_p * (1.0 - tgt_val / 100.0), 2)
                         sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
@@ -1450,7 +1656,8 @@ def render_paper_trade_module():
             ),
             row_heights=[0.75, 0.25],
         )
-        plot_slice = candles_df.tail(60).copy()
+        chart_source_df = completed_candles_df if (completed_candles_df is not None and not completed_candles_df.empty) else candles_df
+        plot_slice = chart_source_df.tail(60).copy()
         chart_inst_name = active_instrument if active_instrument else f"{underlying_name} (Standby)"
         fig.add_trace(go.Candlestick(
             x=plot_slice["timestamp"].astype(str),
@@ -1495,6 +1702,15 @@ def render_paper_trade_module():
             marker_color=bar_colors,
             name="Volume",
             opacity=0.6,
+        ), row=2, col=1)
+        vol_ma_period = max(1, int(ind_cfg.get("volume_period", 20)))
+        vol_ma_series = pd.to_numeric(plot_slice["volume"], errors="coerce").fillna(0.0).rolling(window=vol_ma_period, min_periods=1).mean()
+        fig.add_trace(go.Scatter(
+            x=plot_slice["timestamp"].astype(str),
+            y=vol_ma_series,
+            mode="lines",
+            name=f"Vol MA ({vol_ma_period})",
+            line=dict(color="#38bdf8", width=1.5),
         ), row=2, col=1)
 
         fig.update_layout(

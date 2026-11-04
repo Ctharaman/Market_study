@@ -22,7 +22,7 @@ def test_strategy_store_adx_and_default_templates():
     assert adx_def["name"] == "ADX"
     inst = adx_def.get("instrument", {})
     assert "symbol" in inst
-    assert inst["symbol"] in ("BANKNIFTY26OCT55300PE", "NIFTY26OCT22500PE")
+    assert inst["symbol"] in ("BANKNIFTY26OCT55300PE", "NIFTY26OCT22500PE", "NIFTY26N0322850PE")
     assert "start_date" in inst and "end_date" in inst
 
 
@@ -761,8 +761,137 @@ def test_build_score_details_html_automatic_strategy_resolution():
     assert "RSI:" in html
 
 
+def test_should_evaluate_signal_bar_close_prevents_instant_trade_on_initiation():
+    """
+    Verifies that initiating/selecting a strategy in Paper Trading Studio:
+    1. Does NOT instantly trigger a trade on the pre-existing candle at initiation (returns False).
+    2. Does NOT trigger on 2-second UI refreshes while on the same candle bar (returns False).
+    3. Triggers strictly ONCE when the next signal bar closes (returns True once, then False).
+    4. Switching strategies re-baselines and blocks instant entry on the new strategy's existing bar.
+    """
+    from app.ui.paper_trade_app import should_evaluate_signal_bar_close
+
+    session_state = {}
+    strat = "NIFTY_With_OI_0211_1030AM"
+
+    # 1. Strategy initiated mid-candle at 10:33:22 when 10:33:00 bar is already in candles_df -> False
+    assert should_evaluate_signal_bar_close(strat, "2026-11-02 10:33:00", session_state) is False
+
+    # 2. Subsequent 2s refreshes on same 10:33:00 bar -> False
+    assert should_evaluate_signal_bar_close(strat, "2026-11-02 10:33:00", session_state) is False
+    assert should_evaluate_signal_bar_close(strat, "2026-11-02 10:33:00", session_state) is False
+
+    # 3. Next signal bar closes (10:34:00) -> True strictly ONCE
+    assert should_evaluate_signal_bar_close(strat, "2026-11-02 10:34:00", session_state) is True
+    # Subsequent 2s refreshes on 10:34:00 bar -> False
+    assert should_evaluate_signal_bar_close(strat, "2026-11-02 10:34:00", session_state) is False
+
+    # 4. Switching to another strategy or re-initiating resets baseline -> False on first pass
+    session_state["paper_active_strategy_tracker"] = None
+    assert should_evaluate_signal_bar_close(strat, "2026-11-02 10:34:00", session_state) is False
 
 
+def test_kotak_gateway_resolves_exact_weekly_expiry_contract_over_monthly():
+    """
+    Verifies that when Kotak search_scrip returns both monthly (NIFTY26NOV23300CE) and
+    weekly (NIFTY26N0323300CE) contracts for strike 23300 CE, smart_search_instruments
+    and _resolve_symbol_token strictly select the exact weekly contract (53940) rather
+    than the monthly contract (64357).
+    """
+    from unittest.mock import patch
+    from app.gateways.kotak_gateway import KotakGateway
+
+    gw = KotakGateway()
+    mock_raw_scrips = [
+        {"pTrdSymbol": "NIFTY26NOV23300CE", "pSymbolName": "NIFTY", "pSymbol": "64357", "lLotSize": 65, "dStrikePrice;": 2330000.0, "pOptionType": "CE", "pExchSeg": "nse_fo"},
+        {"pTrdSymbol": "NIFTY26N0323300CE", "pSymbolName": "NIFTY", "pSymbol": "53940", "lLotSize": 65, "dStrikePrice;": 2330000.0, "pOptionType": "CE", "pExchSeg": "nse_fo"},
+        {"pTrdSymbol": "NIFTY26N1723300CE", "pSymbolName": "NIFTY", "pSymbol": "45277", "lLotSize": 65, "dStrikePrice;": 2330000.0, "pOptionType": "CE", "pExchSeg": "nse_fo"},
+    ]
+    with patch.object(gw, "search_scrip", return_value=mock_raw_scrips):
+        scrips = gw.smart_search_instruments("NIFTY26N0323300CE")
+        assert len(scrips) >= 2
+        assert scrips[0]["tradingsymbol"] == "NIFTY26N0323300CE"
+        assert scrips[0]["pSymbol"] == "53940"
+
+        tok, seg = gw._resolve_symbol_token("NIFTY26N0323300CE")
+        assert tok == "53940"
+        assert seg == "nse_fo"
 
 
+def test_get_completed_signal_candles_excludes_unclosed_and_zero_volume_trailing_bar():
+    """
+    Verifies that get_completed_signal_candles excludes the trailing in-progress forming bar
+    (where bar_timestamp + timeframe > now_dt or volume == 0 while prior bars have positive volume),
+    ensuring PAPERTRADE_TEST_OI_V2 evaluates Volume and indicators on the completed Signal Bar Close.
+    """
+    from datetime import datetime
+    from app.ui.paper_trade_app import get_completed_signal_candles
 
+    df = pd.DataFrame([
+        {"timestamp": "2026-11-02 12:19:00", "open": 95.0, "high": 98.0, "low": 94.5, "close": 97.5, "volume": 2800000},
+        {"timestamp": "2026-11-02 12:20:00", "open": 97.5, "high": 102.0, "low": 97.0, "close": 101.2, "volume": 3100000},
+        {"timestamp": "2026-11-02 12:21:00", "open": 101.2, "high": 107.5, "low": 101.0, "close": 107.0, "volume": 4850000},
+        {"timestamp": "2026-11-02 12:22:00", "open": 107.0, "high": 107.0, "low": 107.0, "close": 107.0, "volume": 0},
+    ])
+
+    # At 12:22:10, 12:22:00 bar closes at 12:23:00 and has volume=0 -> excluded
+    completed = get_completed_signal_candles(df, timeframe_m=1, now_dt=datetime(2026, 11, 2, 12, 22, 10))
+    assert len(completed) == 3
+    assert str(completed.iloc[-1]["timestamp"]) == "2026-11-02 12:21:00"
+    assert float(completed.iloc[-1]["volume"]) == 4850000.0
+
+
+def test_papertrade_test_oi_v2_volume_indicator_scoring():
+    """
+    Verifies that PAPERTRADE_TEST_OI_V2 volume indicator produces proper non-zero results:
+    1. Early session bars (<20 bars) have valid volume_ma and volume_ratio (no NaN suppression).
+    2. Breakout bars with volume expansion and consecutive bullish closes score Volume = +1.
+    3. Trailing unclosed zero-volume bar does not corrupt the completed signal bar's Volume score.
+    """
+    from datetime import datetime
+    from app.strategy.custom_strategy import (
+        CustomStrategyConfig,
+        calculate_custom_indicators,
+        generate_custom_signal,
+    )
+    from app.ui.paper_trade_app import get_completed_signal_candles
+
+    strat = get_strategy("PAPERTRADE_TEST_OI_V2")
+    assert strat is not None
+    ind_cfg = strat["indicators"]
+
+    cfg = CustomStrategyConfig(
+        name="PAPERTRADE_TEST_OI_V2",
+        ema_enabled=ind_cfg.get("ema_enabled", True), ema_fast=ind_cfg.get("ema_fast", 9), ema_slow=ind_cfg.get("ema_slow", 21), ema_weight=ind_cfg.get("ema_weight", 1),
+        rsi_enabled=ind_cfg.get("rsi_enabled", True), rsi_period=ind_cfg.get("rsi_period", 14), rsi_bull_low=ind_cfg.get("rsi_bull_low", 55.0),
+        rsi_bull_high=ind_cfg.get("rsi_bull_high", 70.0), rsi_bear_low=ind_cfg.get("rsi_bear_low", 30.0), rsi_bear_high=ind_cfg.get("rsi_bear_high", 45.0), rsi_weight=ind_cfg.get("rsi_weight", 1),
+        macd_enabled=ind_cfg.get("macd_enabled", True), macd_fast=ind_cfg.get("macd_fast", 12), macd_slow=ind_cfg.get("macd_slow", 26), macd_signal=ind_cfg.get("macd_signal", 9), macd_weight=ind_cfg.get("macd_weight", 1),
+        vwap_enabled=ind_cfg.get("vwap_enabled", True), vwap_weight=ind_cfg.get("vwap_weight", 1),
+        adx_enabled=ind_cfg.get("adx_enabled", True), adx_period=ind_cfg.get("adx_period", 14), adx_min=ind_cfg.get("adx_min", 20.0), adx_weight=ind_cfg.get("adx_weight", 1),
+        volume_enabled=ind_cfg.get("volume_enabled", True), volume_period=ind_cfg.get("volume_period", 20), volume_ratio_min=ind_cfg.get("volume_ratio_min", 1.2),
+        volume_consecutive=int(ind_cfg.get("volume_consecutive", 2)), volume_weight=ind_cfg.get("volume_weight", 1),
+        higher_high_enabled=bool(ind_cfg.get("higher_high_enabled", True)), higher_high_period=int(ind_cfg.get("higher_high_period", 3)), higher_high_weight=int(ind_cfg.get("higher_high_weight", 1)),
+        lower_low_enabled=bool(ind_cfg.get("lower_low_enabled", False)),
+        long_threshold=ind_cfg.get("long_threshold", 4), short_threshold=ind_cfg.get("short_threshold", -4),
+    )
+
+    # Construct 10 intraday candles (early session < 20 bars) plus a trailing unclosed 0-volume candle
+    rows = [
+        {"timestamp": f"2026-11-02 09:{15+i:02d}:00", "open": 80.0 + i, "high": 81.5 + i, "low": 79.5 + i, "close": 81.0 + i, "volume": 2000000}
+        for i in range(8)
+    ]
+    # Add 2 consecutive bullish candles with strong volume expansion
+    rows.append({"timestamp": "2026-11-02 09:23:00", "open": 88.0, "high": 92.0, "low": 87.8, "close": 91.5, "volume": 2250000})
+    rows.append({"timestamp": "2026-11-02 09:24:00", "open": 91.5, "high": 98.0, "low": 91.2, "close": 97.4, "volume": 4600000})
+    # Trailing unclosed bar at 09:25:00 with volume=0
+    rows.append({"timestamp": "2026-11-02 09:25:00", "open": 97.4, "high": 97.4, "low": 97.4, "close": 97.4, "volume": 0})
+
+    raw_df = pd.DataFrame(rows)
+    raw_df["timestamp"] = pd.to_datetime(raw_df["timestamp"])
+    completed_df = get_completed_signal_candles(raw_df, timeframe_m=1, now_dt=datetime(2026, 11, 2, 9, 25, 12))
+    scored = calculate_custom_indicators(completed_df, cfg)
+    sig = generate_custom_signal(scored.iloc[-1], "NIFTY26N0323300CE", cfg)
+
+    assert sig.components["volume"] == 1
+    assert bool(scored.iloc[-1]["volume_trend_bullish"]) is True
+    assert float(scored.iloc[-1]["volume_ratio"]) >= 1.2

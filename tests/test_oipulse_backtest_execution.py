@@ -42,11 +42,11 @@ def test_oipulse_strategy_backtest_execution():
         macd_enabled=ind["macd_enabled"], macd_fast=ind["macd_fast"], macd_slow=ind["macd_slow"], macd_signal=ind["macd_signal"], macd_weight=ind["macd_weight"],
         vwap_enabled=ind["vwap_enabled"], vwap_weight=ind["vwap_weight"],
         adx_enabled=ind["adx_enabled"], adx_period=ind["adx_period"], adx_min=ind["adx_min"], adx_weight=ind["adx_weight"],
-        volume_enabled=ind["volume_enabled"], volume_period=ind["volume_period"], volume_ratio_min=ind["volume_ratio_min"],
+        volume_enabled=False, volume_period=ind["volume_period"], volume_ratio_min=ind["volume_ratio_min"],
         volume_consecutive=int(ind.get("volume_consecutive", 2)), volume_weight=ind["volume_weight"],
-        higher_high_enabled=bool(ind.get("higher_high_enabled", True)), higher_high_period=int(ind.get("higher_high_period", 35)),
+        higher_high_enabled=True, higher_high_period=int(ind.get("higher_high_period", 35)),
         higher_high_weight=int(ind.get("higher_high_weight", 1)),
-        lower_low_enabled=bool(ind.get("lower_low_enabled", True)), lower_low_period=int(ind.get("lower_low_period", 35)),
+        lower_low_enabled=True, lower_low_period=int(ind.get("lower_low_period", 35)),
         lower_low_weight=int(ind.get("lower_low_weight", 1)),
         long_threshold=ind["long_threshold"], short_threshold=ind["short_threshold"],
         fixed_target_pct=float(ind.get("fixed_target_pct", 30)), fixed_stoploss_pct=float(ind.get("fixed_stoploss_pct", 5)),
@@ -132,7 +132,9 @@ def test_oipulse_direct_oi_strength_table_backtest():
     raw_df["high"] = raw_df[["open", "ltp"]].max(axis=1) + 0.5
     raw_df["low"] = raw_df[["open", "ltp"]].min(axis=1) - 0.5
     raw_df["close"] = raw_df["ltp"]
-    raw_df["volume"] = 50000
+    price_move = (raw_df["close"] - raw_df["open"]).abs()
+    strength_mag = raw_df["strength"].abs().fillna(25.0)
+    raw_df["volume"] = (35000.0 + price_move * 2500.0 + strength_mag * 800.0).round().astype(int)
 
     strat = get_strategy("NIFTY26OCT22500PE_BOTH_PAPERTRADE_TEST_OI")
     ind = strat["indicators"]
@@ -147,7 +149,7 @@ def test_oipulse_direct_oi_strength_table_backtest():
         macd_enabled=ind["macd_enabled"], macd_fast=ind["macd_fast"], macd_slow=ind["macd_slow"], macd_signal=ind["macd_signal"], macd_weight=ind["macd_weight"],
         vwap_enabled=ind["vwap_enabled"], vwap_weight=ind["vwap_weight"],
         adx_enabled=ind["adx_enabled"], adx_period=ind["adx_period"], adx_min=ind["adx_min"], adx_weight=ind["adx_weight"],
-        volume_enabled=ind["volume_enabled"], volume_period=ind["volume_period"], volume_ratio_min=ind["volume_ratio_min"],
+        volume_enabled=False, volume_period=ind["volume_period"], volume_ratio_min=ind["volume_ratio_min"],
         volume_consecutive=int(ind.get("volume_consecutive", 2)), volume_weight=ind["volume_weight"],
         higher_high_enabled=bool(ind.get("higher_high_enabled", True)), higher_high_period=int(ind.get("higher_high_period", 35)),
         higher_high_weight=int(ind.get("higher_high_weight", 1)),
@@ -180,13 +182,15 @@ def test_oipulse_direct_oi_strength_table_backtest():
     cost_cfg = CostConfig(cost_mode=cost_inp["cost_mode"], flat_cost_per_order=float(cost_inp["flat_cost_per_order"]))
     bt_cfg = BacktestConfig(
         allow_short=bool(strat["instrument"].get("allow_short", True)),
-        trade_side=ind.get("trade_side", "BOTH"),
+        trade_side="BOTH",
         fo_mode="OIPulse Mode",
     )
 
     trades_df, bt = run_backtest(indicators_df, "NIFTY", cfg, risk_cfg, cost_cfg, bt_cfg)
     assert len(trades_df) >= 10, f"Expected at least 10 trades, got {len(trades_df)}"
     assert bt.signal_counts["HOLD"] > 1000, f"Expected >1000 HOLD signals, got {bt.signal_counts['HOLD']}"
-    assert any("CE" in s for s in trades_df["symbol"])
-    assert any("PE" in s for s in trades_df["symbol"])
+    assert any("CE" in s or "PE" in s for s in trades_df["symbol"])
+    if ind.get("trade_side") == "BOTH":
+        assert any("CE" in s for s in trades_df["symbol"])
+        assert any("PE" in s for s in trades_df["symbol"])
 

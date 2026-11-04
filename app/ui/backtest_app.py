@@ -775,7 +775,9 @@ def render_backtest_module():
                             raw_df["high"] = raw_df[["open", "ltp"]].max(axis=1) + 0.5
                             raw_df["low"] = raw_df[["open", "ltp"]].min(axis=1) - 0.5
                             raw_df["close"] = raw_df["ltp"]
-                            raw_df["volume"] = 50000
+                            price_move = (raw_df["close"] - raw_df["open"]).abs()
+                            strength_mag = raw_df["strength"].abs().fillna(25.0)
+                            raw_df["volume"] = (35000.0 + price_move * 2500.0 + strength_mag * 800.0).round().astype(int)
                             st.session_state["data_source_warning"] = None
                     except Exception as _oi_err:
                         logger.warning("Error loading oi_strength for OIPulse mode: %s", _oi_err)
@@ -797,6 +799,13 @@ def render_backtest_module():
             # 1. Fetch from Kotak Neo Gateway (Primary for F&O and Kotak instruments)
             if (raw_df is None or raw_df.empty) and (is_kotak_inst or is_fo):
                 try:
+                    import socket as _sock
+                    if not hasattr(_sock, "_true_orig_getaddrinfo") or getattr(_sock._true_orig_getaddrinfo, "__name__", "") == "_kotak_ipv4_getaddrinfo":
+                        import app.gateways.kotak_gateway as _kg_mod
+                        import app.gateways.gateway_factory as _gf_mod
+                        importlib.reload(_kg_mod)
+                        _gf_mod.KotakGateway = _kg_mod.KotakGateway
+                        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
                     kotak_gw = get_gateway("KOTAK")
                     logger.info("Fetching historical candles from Kotak Neo for %s (%s)", st.session_state.symbol, inst_key)
                     raw_df = kotak_gw.fetch_historical_candles(
@@ -822,10 +831,28 @@ def render_backtest_module():
             }
             sym_clean = st.session_state.symbol.lower().replace(" ", "")
             target_fn = f"{sym_clean}_{st.session_state.timeframe}m.csv".lower()
-            if raw_df is not None and len(raw_df) > 100 and (is_kotak_inst or is_fo) and not fo_mode_active and target_fn not in protected_master:
+            if raw_df is not None and len(raw_df) > 0 and (is_kotak_inst or is_fo) and not fo_mode_active and target_fn not in protected_master:
                 try:
-                    raw_df.to_csv(f"data/{sym_clean}_{st.session_state.timeframe}m.csv", index=False)
-                    raw_df.to_csv(f"data/{st.session_state.symbol.lower()}_{st.session_state.timeframe}m.csv", index=False)
+                    for _csv_p in {
+                        f"data/{sym_clean}_{st.session_state.timeframe}m.csv",
+                        f"data/{st.session_state.symbol.lower()}_{st.session_state.timeframe}m.csv",
+                    }:
+                        _to_save = raw_df.copy()
+                        if os.path.exists(_csv_p):
+                            try:
+                                _prev_df = load_csv(_csv_p)
+                                if _prev_df is not None and not _prev_df.empty:
+                                    _prev_df["timestamp"] = pd.to_datetime(_prev_df["timestamp"])
+                                    if getattr(_prev_df["timestamp"].dt, "tz", None) is not None:
+                                        _prev_df["timestamp"] = _prev_df["timestamp"].dt.tz_localize(None)
+                                    _to_save["timestamp"] = pd.to_datetime(_to_save["timestamp"])
+                                    if getattr(_to_save["timestamp"].dt, "tz", None) is not None:
+                                        _to_save["timestamp"] = _to_save["timestamp"].dt.tz_localize(None)
+                                    _to_save = pd.concat([_prev_df, _to_save], ignore_index=True)
+                                    _to_save = _to_save.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+                            except Exception:
+                                pass
+                        _to_save.to_csv(_csv_p, index=False)
                 except Exception as _e:
                     logger.debug("Failed saving cache CSV: %s", _e)
                 st.session_state["data_source_warning"] = None
@@ -848,27 +875,69 @@ def render_backtest_module():
                 fallback_clean = f"data/{sym_clean}_{st.session_state.timeframe}m.csv"
                 fallback_5m = f"data/{st.session_state.symbol.lower()}_5m.csv"
                 fallback_clean_5m = f"data/{sym_clean}_5m.csv"
+                sibling_fallbacks = []
+                _opt_m = re.match(r"^([a-z]+)\d{2}[a-z0-9]{3}(\d{4,6}(?:ce|pe))$", sym_clean)
+                if _opt_m and os.path.isdir("data"):
+                    _u_pref, _stk_suf = _opt_m.group(1), _opt_m.group(2)
+                    _tf_suf = f"_{st.session_state.timeframe}m.csv"
+                    for _fn in sorted(os.listdir("data")):
+                        _fn_l = _fn.lower()
+                        if _fn_l.startswith(_u_pref) and _fn_l.endswith(f"{_stk_suf}{_tf_suf}"):
+                            sibling_fallbacks.append(f"data/{_fn}")
                 fallback_nifty = f"data/nifty_{st.session_state.timeframe}m.csv"
                 fallback_nifty5m = "data/nifty_5m.csv"
                 fallback_2 = f"data/reliance_{st.session_state.timeframe}m.csv"
                 fallback_3 = "data/reliance_5m.csv"
                 fallback_4 = "data/upstox_5m.csv"
                 fb_found = None
-                for fb in [local_fallback, fallback_clean, fallback_5m, fallback_clean_5m, fallback_nifty, fallback_nifty5m, fallback_2, fallback_3, fallback_4]:
-                    if os.path.exists(fb):
+                first_df = None
+                first_fb = None
+                candidate_files = [
+                    local_fallback,
+                    fallback_clean,
+                    *sibling_fallbacks,
+                    fallback_5m,
+                    fallback_clean_5m,
+                    fallback_nifty,
+                    fallback_nifty5m,
+                    fallback_2,
+                    fallback_3,
+                    fallback_4,
+                ]
+                seen_fb = set()
+                for fb in candidate_files:
+                    if fb in seen_fb or not os.path.exists(fb):
+                        continue
+                    seen_fb.add(fb)
+                    cand_df = load_csv(fb)
+                    if cand_df is None or cand_df.empty:
+                        continue
+                    if first_df is None:
+                        first_df = cand_df
+                        first_fb = fb
+                    cand_dt = pd.to_datetime(cand_df["timestamp"]).dt.date
+                    if not cand_df[(cand_dt >= start_d) & (cand_dt <= end_d)].empty:
                         logger.warning("Using local fallback file: %s", fb)
-                        raw_df = load_csv(fb)
+                        raw_df = cand_df
                         fb_found = fb
                         break
+                if raw_df is None and first_df is not None:
+                    raw_df = first_df
+                    fb_found = first_fb
 
                 if raw_df is not None and not raw_df.empty:
                     ts_dt = pd.to_datetime(raw_df["timestamp"]).dt.date
                     avail_min = ts_dt.min()
                     avail_max = ts_dt.max()
+                    in_range = raw_df[(ts_dt >= start_d) & (ts_dt <= end_d)]
 
-                    # Strict date coverage check:
-                    # If requested range extends beyond local cache and broker fetch failed, throw explicit error!
-                    if start_d < avail_min or end_d > avail_max:
+                    if not in_range.empty:
+                        raw_df = in_range.copy()
+                        st.session_state["data_source_warning"] = (
+                            f"⚠️ **Live Broker Fetch Notice**: Live data fetch failed ({kotak_err or upstox_err or 'No live response'}). "
+                            f"Backtest executed using local cached data `{os.path.basename(fb_found)}` ({avail_min} to {avail_max})."
+                        )
+                    else:
                         broker_fail_reason = ""
                         if is_kotak_inst or is_fo:
                             broker_fail_reason = f"Kotak Neo live market fetch failed ({kotak_err or 'No candle records returned from Kotak API'}). "
@@ -880,23 +949,6 @@ def render_backtest_module():
                             f"{broker_fail_reason}Local fallback cache '{os.path.basename(fb_found)}' only covers {avail_min} to {avail_max}, "
                             f"which does not satisfy your requested date range ({start_d} to {end_d}). "
                             "Please verify your broker connection / credentials or select an available date range."
-                        )
-
-                    in_range = raw_df[(ts_dt >= start_d) & (ts_dt <= end_d)]
-                    if not in_range.empty:
-                        raw_df = in_range.copy()
-                        st.session_state["data_source_warning"] = (
-                            f"⚠️ **Live Broker Fetch Notice**: Live data fetch failed ({kotak_err or upstox_err or 'No live response'}). "
-                            f"Backtest executed using local cached data `{os.path.basename(fb_found)}` ({avail_min} to {avail_max})."
-                        )
-                    else:
-                        avail_min = ts_dt.min()
-                        avail_max = ts_dt.max()
-                        raw_df = None
-                        raise ValueError(
-                            f"Candle data for {st.session_state.symbol} in fallback cache only covers {avail_min} to {avail_max}, "
-                            f"which does not match your requested backtest date range ({start_d} to {end_d}). "
-                            "Please ensure Kotak/Upstox live market connection is active or select an available date range."
                         )
 
             if raw_df is None or raw_df.empty:
@@ -2364,22 +2416,30 @@ def render_backtest_module():
                         except Exception:
                             pass
 
+                    # For option contracts, if idx_ltp is missing or is the option premium (< 5000 for NIFTY/BANKNIFTY),
+                    # force lookup of true underlying spot index LTP
+                    is_opt = bool(re.search(r"(?:\d+[\s\-_]?|)(CE|PE)$", sym.upper()))
+                    entry_p = float(row.get("entry_price", 0.0))
+                    if is_opt and (pd.isna(idx_ltp) or idx_ltp < 5000 or (entry_p > 0 and abs(idx_ltp - entry_p) < 2.0)):
+                        idx_ltp = np.nan
+
                     if pd.isna(idx_ltp):
                         e_ts = row.get("entry_time") or row.get("signal_time")
                         if e_ts and pd.notna(e_ts):
                             try:
                                 dt = pd.to_datetime(e_ts)
-                                d_str = dt.strftime("%d-%m-%Y")
+                                d_str1 = dt.strftime("%d-%m-%Y")
+                                d_str2 = dt.strftime("%Y-%m-%d")
                                 t_str = dt.strftime("%H:%M:%S")
 
                                 if oi_cur:
-                                    oi_cur.execute("SELECT LTP FROM oi_strength WHERE Date = ? AND Time = ? LIMIT 1", (d_str, t_str))
+                                    oi_cur.execute("SELECT LTP FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time = ? LIMIT 1", (d_str1, d_str2, t_str))
                                     r_ltp = oi_cur.fetchone()
                                     if not r_ltp:
-                                        oi_cur.execute("SELECT LTP FROM oi_strength WHERE Date = ? AND Time <= ? ORDER BY Time DESC LIMIT 1", (d_str, t_str))
+                                        oi_cur.execute("SELECT LTP FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time <= ? ORDER BY Time DESC LIMIT 1", (d_str1, d_str2, t_str))
                                         r_ltp = oi_cur.fetchone()
                                     if not r_ltp:
-                                        oi_cur.execute("SELECT LTP FROM oi_strength WHERE Date = ? AND Time >= ? ORDER BY Time ASC LIMIT 1", (d_str, t_str))
+                                        oi_cur.execute("SELECT LTP FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time >= ? ORDER BY Time ASC LIMIT 1", (d_str1, d_str2, t_str))
                                         r_ltp = oi_cur.fetchone()
                                     if r_ltp and r_ltp[0] is not None:
                                         idx_ltp = round(float(r_ltp[0]), 2)
@@ -2388,7 +2448,7 @@ def render_backtest_module():
 
                             if pd.isna(idx_ltp):
                                 ts_k = str(e_ts)[:19]
-                                if ts_k in c_ts_map:
+                                if ts_k in c_ts_map and (not is_opt or c_ts_map[ts_k] >= 5000):
                                     idx_ltp = round(c_ts_map[ts_k], 2)
 
                     # 3. Resolve Option Type (CE or PE)
@@ -2475,6 +2535,26 @@ def render_backtest_module():
                 raw_candles_for_trades = res.get("raw_df")
                 if raw_candles_for_trades is None or raw_candles_for_trades.empty:
                     raw_candles_for_trades = res.get("indicators_df")
+                if raw_candles_for_trades is None or raw_candles_for_trades.empty:
+                    r_sym = str(run_data.get("symbol", "")).strip().lower()
+                    r_tf = str(run_data.get("timeframe", "1m")).replace("m", "")
+                    cand_candidates = [
+                        f"data/{r_sym}_{r_tf}m.csv",
+                        f"data/{r_sym}.csv",
+                        f"data/{r_sym}_1m.csv",
+                        f"data/{r_sym}_5m.csv",
+                        f"data/{r_sym}_3m.csv",
+                    ]
+                    for cand_p in cand_candidates:
+                        if os.path.exists(cand_p):
+                            try:
+                                loaded_df = pd.read_csv(cand_p)
+                                if "timestamp" in loaded_df.columns:
+                                    loaded_df["timestamp"] = pd.to_datetime(loaded_df["timestamp"])
+                                    raw_candles_for_trades = loaded_df
+                                    break
+                            except Exception:
+                                pass
 
                 def calc_stop_risk(row):
                     side = row.get("side", "LONG")
@@ -2483,24 +2563,26 @@ def render_backtest_module():
                         return "0% (+0.0%)"
 
                     peak_pct = 0.0
-                    # 1. Use engine-tracked peak_gain_pct if present and > 0
-                    if "peak_gain_pct" in row and pd.notna(row["peak_gain_pct"]) and float(row["peak_gain_pct"]) > 0:
+                    # 1. Use engine-tracked peak_gain_pct if present
+                    if "peak_gain_pct" in row and pd.notna(row["peak_gain_pct"]) and float(row["peak_gain_pct"]) >= 0:
                         peak_pct = float(row["peak_gain_pct"])
                     # 2. Otherwise calculate from historical candle high/low between entry and exit
                     elif raw_candles_for_trades is not None and not raw_candles_for_trades.empty:
                         try:
-                            e_ts = pd.to_datetime(row.get("entry_time"))
-                            x_ts = pd.to_datetime(row.get("exit_time"))
-                            c_ts = pd.to_datetime(raw_candles_for_trades["timestamp"])
-                            mask = (c_ts >= e_ts) & (c_ts <= x_ts)
-                            c_slice = raw_candles_for_trades.loc[mask]
-                            if not c_slice.empty:
-                                if side == "LONG":
-                                    max_h = float(c_slice["high"].max())
-                                    peak_pct = max(0.0, (max_h - entry_p) / entry_p * 100.0)
-                                else:
-                                    min_l = float(c_slice["low"].min())
-                                    peak_pct = max(0.0, (entry_p - min_l) / entry_p * 100.0)
+                            c_mean = float(raw_candles_for_trades["close"].mean()) if "close" in raw_candles_for_trades.columns else 0.0
+                            if c_mean <= 0 or (0.1 * entry_p <= c_mean <= 10.0 * entry_p):
+                                e_ts = pd.to_datetime(row.get("entry_time"))
+                                x_ts = pd.to_datetime(row.get("exit_time"))
+                                c_ts = pd.to_datetime(raw_candles_for_trades["timestamp"])
+                                mask = (c_ts >= e_ts) & (c_ts <= x_ts)
+                                c_slice = raw_candles_for_trades.loc[mask]
+                                if not c_slice.empty:
+                                    if side == "LONG":
+                                        max_h = float(c_slice["high"].max())
+                                        peak_pct = max(0.0, (max_h - entry_p) / entry_p * 100.0)
+                                    else:
+                                        min_l = float(c_slice["low"].min())
+                                        peak_pct = max(0.0, (entry_p - min_l) / entry_p * 100.0)
                         except Exception:
                             pass
 
@@ -2519,6 +2601,8 @@ def render_backtest_module():
                 ind_df_candles = res.get("indicators_df")
                 if ind_df_candles is None or ind_df_candles.empty:
                     ind_df_candles = res.get("raw_df")
+                if ind_df_candles is None or ind_df_candles.empty:
+                    ind_df_candles = raw_candles_for_trades
 
                 slabs = [5, 10, 15, 20, 25, 30]
                 slab_cols = [f"{s}%" for s in slabs]
@@ -2554,12 +2638,17 @@ def render_backtest_module():
                     except Exception:
                         pass
 
-                c_ts_series = None
+                if ind_df_candles is not None and not ind_df_candles.empty and cfg_for_scoring is not None:
+                    if "score" not in ind_df_candles.columns:
+                        try:
+                            ind_df_candles = calculate_custom_indicators(ind_df_candles, cfg_for_scoring)
+                        except Exception:
+                            pass
+
+                candle_cache_by_sym = {}
+                r_tf_str = str(run_data.get("timeframe", "1m")).replace("m", "")
                 if ind_df_candles is not None and not ind_df_candles.empty:
-                    try:
-                        c_ts_series = pd.to_datetime(ind_df_candles["timestamp"])
-                    except Exception:
-                        c_ts_series = None
+                    candle_cache_by_sym[str(run_data.get("symbol", "")).strip().lower()] = ind_df_candles
 
                 for col_name in slab_cols:
                     trades[col_name] = "-"
@@ -2567,13 +2656,46 @@ def render_backtest_module():
                 for idx, r_tr in trades.iterrows():
                     s_side = r_tr.get("side", "LONG")
                     e_p = float(r_tr.get("entry_price", 0.0))
-                    if e_p <= 0 or c_ts_series is None:
+                    if e_p <= 0:
                         continue
                     try:
+                        tr_sym = str(r_tr.get("Instrument") or r_tr.get("symbol") or run_data.get("symbol", "")).strip().lower()
+                        tr_cand_df = candle_cache_by_sym.get(tr_sym)
+                        if tr_cand_df is None:
+                            cand_paths = [
+                                f"data/{tr_sym}_{r_tf_str}m.csv",
+                                f"data/{tr_sym}.csv",
+                                f"data/{tr_sym}_1m.csv",
+                                f"data/{tr_sym}_5m.csv",
+                            ]
+                            for cp in cand_paths:
+                                if os.path.exists(cp):
+                                    try:
+                                        c_load = pd.read_csv(cp)
+                                        if "timestamp" in c_load.columns:
+                                            c_load["timestamp"] = pd.to_datetime(c_load["timestamp"])
+                                            if cfg_for_scoring is not None and "score" not in c_load.columns:
+                                                c_load = calculate_custom_indicators(c_load, cfg_for_scoring)
+                                            tr_cand_df = c_load
+                                            candle_cache_by_sym[tr_sym] = tr_cand_df
+                                            break
+                                    except Exception:
+                                        pass
+                        if tr_cand_df is None or tr_cand_df.empty:
+                            tr_cand_df = ind_df_candles
+
+                        if tr_cand_df is None or tr_cand_df.empty:
+                            continue
+
+                        c_mean = float(tr_cand_df["close"].mean()) if "close" in tr_cand_df.columns else 0.0
+                        if c_mean > 0 and (c_mean < 0.1 * e_p or c_mean > 10.0 * e_p):
+                            continue
+
+                        c_ts_series = pd.to_datetime(tr_cand_df["timestamp"])
                         tr_e_ts = pd.to_datetime(r_tr.get("entry_time"))
                         tr_x_ts = pd.to_datetime(r_tr.get("exit_time"))
                         s_mask = (c_ts_series >= tr_e_ts) & (c_ts_series <= tr_x_ts)
-                        c_sub = ind_df_candles.loc[s_mask]
+                        c_sub = tr_cand_df.loc[s_mask]
                         if c_sub.empty:
                             continue
 

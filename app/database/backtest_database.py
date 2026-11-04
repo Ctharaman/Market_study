@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS backtest_trades (
     net_pnl REAL,
     opt_type TEXT,
     index_ltp REAL,
+    peak_gain_pct REAL,
     FOREIGN KEY(run_id) REFERENCES backtest_runs(id) ON DELETE CASCADE
 );
 
@@ -76,6 +77,10 @@ class BacktestDatabase:
                 pass
             try:
                 self.conn.execute("ALTER TABLE backtest_trades ADD COLUMN index_ltp REAL")
+            except Exception:
+                pass
+            try:
+                self.conn.execute("ALTER TABLE backtest_trades ADD COLUMN peak_gain_pct REAL")
             except Exception:
                 pass
 
@@ -152,6 +157,7 @@ class BacktestDatabase:
                         float(r.get("net_pnl", 0.0)),
                         opt_val,
                         float(r["Index-LTP"]) if "Index-LTP" in r and pd.notna(r["Index-LTP"]) else (float(r["index_ltp"]) if "index_ltp" in r and pd.notna(r["index_ltp"]) else None),
+                        float(r.get("peak_gain_pct", 0.0)) if pd.notna(r.get("peak_gain_pct")) else 0.0,
                     ))
                 self.conn.executemany(
                     """
@@ -159,8 +165,8 @@ class BacktestDatabase:
                         run_id, symbol, side, strategy_version, regime, score,
                         signal_time, entry_time, exit_time, quantity, entry_price,
                         exit_price, stop_loss, target, exit_reason, gross_pnl,
-                        costs, slippage_cost, net_pnl, opt_type, index_ltp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        costs, slippage_cost, net_pnl, opt_type, index_ltp, peak_gain_pct
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     records,
                 )

@@ -251,29 +251,54 @@ def calculate_custom_indicators(df: pd.DataFrame, cfg: CustomStrategyConfig) -> 
         # Intraday price direction: 9:15 candle has no previous candle check within the day
         if day_series is not None:
             prev_close = out.groupby(day_series, sort=False)["close"].shift(1)
+            prev_vol = out.groupby(day_series, sort=False)["volume"].shift(1)
         else:
             prev_close = out["close"].shift(1)
+            prev_vol = out["volume"].shift(1)
 
         close_up = (out["close"] > prev_close).astype(int)
         close_down = (out["close"] < prev_close).astype(int)
         vol_ok = (out["volume_ratio"] >= cfg.volume_ratio_min).astype(int)
+        vol_floor_ratio = max(0.85, cfg.volume_ratio_min * 0.7)
+        vol_floor_ok = (out["volume_ratio"] >= vol_floor_ratio).astype(int)
+        vol_rising = (out["volume"] >= prev_vol).fillna(False).values
 
-        # Each candle must satisfy BOTH price close direction AND volume ratio >= min
+        # Each candle must satisfy price close direction AND volume confirmation
         up_and_vol = ((close_up == 1) & (vol_ok == 1)).astype(int)
         down_and_vol = ((close_down == 1) & (vol_ok == 1)).astype(int)
 
         if day_series is not None:
             rolled_up = up_and_vol.groupby(day_series, sort=False).rolling(window=consec_k, min_periods=consec_k).sum()
             rolled_down = down_and_vol.groupby(day_series, sort=False).rolling(window=consec_k, min_periods=consec_k).sum()
+            rolled_close_up = close_up.groupby(day_series, sort=False).rolling(window=consec_k, min_periods=consec_k).sum()
+            rolled_close_down = close_down.groupby(day_series, sort=False).rolling(window=consec_k, min_periods=consec_k).sum()
+            rolled_floor = vol_floor_ok.groupby(day_series, sort=False).rolling(window=consec_k, min_periods=consec_k).sum()
+            rolled_vol_mean = out["volume_ratio"].groupby(day_series, sort=False).rolling(window=consec_k, min_periods=consec_k).mean()
             if isinstance(rolled_up.index, pd.MultiIndex):
-                is_bullish = (rolled_up.droplevel(0).values == consec_k)
-                is_bearish = (rolled_down.droplevel(0).values == consec_k)
+                strict_bull = (rolled_up.droplevel(0).values == consec_k)
+                strict_bear = (rolled_down.droplevel(0).values == consec_k)
+                all_close_up = (rolled_close_up.droplevel(0).values == consec_k)
+                all_close_down = (rolled_close_down.droplevel(0).values == consec_k)
+                all_floor = (rolled_floor.droplevel(0).values == consec_k)
+                mean_vol_ok = (rolled_vol_mean.droplevel(0).values >= cfg.volume_ratio_min)
             else:
-                is_bullish = (rolled_up.values == consec_k)
-                is_bearish = (rolled_down.values == consec_k)
+                strict_bull = (rolled_up.values == consec_k)
+                strict_bear = (rolled_down.values == consec_k)
+                all_close_up = (rolled_close_up.values == consec_k)
+                all_close_down = (rolled_close_down.values == consec_k)
+                all_floor = (rolled_floor.values == consec_k)
+                mean_vol_ok = (rolled_vol_mean.values >= cfg.volume_ratio_min)
         else:
-            is_bullish = (up_and_vol.rolling(window=consec_k, min_periods=consec_k).sum().values == consec_k)
-            is_bearish = (down_and_vol.rolling(window=consec_k, min_periods=consec_k).sum().values == consec_k)
+            strict_bull = (up_and_vol.rolling(window=consec_k, min_periods=consec_k).sum().values == consec_k)
+            strict_bear = (down_and_vol.rolling(window=consec_k, min_periods=consec_k).sum().values == consec_k)
+            all_close_up = (close_up.rolling(window=consec_k, min_periods=consec_k).sum().values == consec_k)
+            all_close_down = (close_down.rolling(window=consec_k, min_periods=consec_k).sum().values == consec_k)
+            all_floor = (vol_floor_ok.rolling(window=consec_k, min_periods=consec_k).sum().values == consec_k)
+            mean_vol_ok = (out["volume_ratio"].rolling(window=consec_k, min_periods=consec_k).mean().values >= cfg.volume_ratio_min)
+
+        curr_vol_ok = (vol_ok.values == 1)
+        is_bullish = strict_bull | (all_close_up & curr_vol_ok & vol_rising & all_floor & mean_vol_ok)
+        is_bearish = strict_bear | (all_close_down & curr_vol_ok & vol_rising & all_floor & mean_vol_ok)
 
         out["volume_trend_bullish"] = is_bullish
         out["volume_trend_bearish"] = is_bearish

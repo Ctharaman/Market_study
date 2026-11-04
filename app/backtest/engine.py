@@ -239,25 +239,22 @@ class Backtester:
             # Calculate realistic option premium price
             opt_price = calculate_option_price(ltp, strike, opt_type, dt_val, exp_date)
 
-            # 2. Watchlist of strategy: apply technical indicators & scoring
-            from app.strategy.custom_strategy import score_custom_row
-            score = row.get("score")
-            if score is None:
-                score = sum(score_custom_row(row, self.strategy_cfg).values())
-
-            long_th = getattr(self.strategy_cfg, "long_threshold", 1)
-            short_th = getattr(self.strategy_cfg, "short_threshold", -1)
+            # 2. Watchlist of strategy: apply technical indicators & validation gates
+            sig_obj = generate_signal(row, self.symbol, self.strategy_cfg)
+            score = sig_obj.score
 
             if opt_type == "CE":
-                if score < long_th:
+                if sig_obj.signal != "LONG":
                     self.signal_counts["HOLD"] += 1
-                    self.rejections[f"Indicator score ({score}) < LONG threshold ({long_th})"] += 1
+                    rej_msg = "; ".join(sig_obj.reasons) if sig_obj.reasons else f"signal {sig_obj.signal} != LONG"
+                    self.rejections[f"CE: {rej_msg}"] += 1
                     return
                 signal_side = "LONG"
             else:  # "PE"
-                if score > short_th:
+                if sig_obj.signal != "SHORT":
                     self.signal_counts["HOLD"] += 1
-                    self.rejections[f"Indicator score ({score}) > SHORT threshold ({short_th})"] += 1
+                    rej_msg = "; ".join(sig_obj.reasons) if sig_obj.reasons else f"signal {sig_obj.signal} != SHORT"
+                    self.rejections[f"PE: {rej_msg}"] += 1
                     return
                 # Option Buying: buying a PE contract is entered as a LONG position in that option
                 signal_side = "LONG"
@@ -283,6 +280,8 @@ class Backtester:
                 confidence=round(abs(score) / max(getattr(self.strategy_cfg, "max_score", 1), 1), 2),
                 strategy_version=getattr(self.strategy_cfg, "name", getattr(self.strategy_cfg, "version", "custom")),
                 indicators=ind_dict,
+                components=getattr(sig_obj, "components", {}),
+                reasons=getattr(sig_obj, "reasons", []),
             )
             opt_meta = (strike, opt_type, exp_date, opt_price)
         else:
@@ -324,6 +323,37 @@ class Backtester:
         else:
             self.rejections[decision.rejection_reason.split(" (")[0]] += 1
 
+    def _resolve_index_ltp(self, row: pd.Series, symbol: str) -> Optional[float]:
+        import re
+        calc_idx_ltp = None
+        for k in ["index_ltp", "spot_ltp", "underlying_ltp", "spot_close"]:
+            if k in row and pd.notna(row[k]):
+                try:
+                    calc_idx_ltp = float(row[k])
+                    break
+                except Exception:
+                    pass
+
+        is_option_sym = bool(re.search(r"(?:\d+[\s\-_]?|)(CE|PE)$", (symbol or "").upper()))
+        if is_option_sym:
+            if calc_idx_ltp is None or calc_idx_ltp < 1000:
+                try:
+                    from app.strategy.oipulse_resolver import get_oipulse_record_from_db
+                    ts_val = row["timestamp"]
+                    if hasattr(ts_val, "to_pydatetime"):
+                        ts_val = ts_val.to_pydatetime()
+                    elif isinstance(ts_val, str):
+                        from datetime import datetime as _dt
+                        ts_val = _dt.fromisoformat(ts_val.replace("Z", "+00:00"))
+                    db_spot, _ = get_oipulse_record_from_db(ts_val)
+                    if db_spot is not None:
+                        calc_idx_ltp = float(db_spot)
+                except Exception:
+                    pass
+        elif calc_idx_ltp is None:
+            calc_idx_ltp = float(row.get("ltp", row.get("close"))) if pd.notna(row.get("ltp", row.get("close"))) else None
+        return calc_idx_ltp
+
     def _enter_immediate(
         self, row: pd.Series, decision, signal, regime: str, contract_symbol: str = "",
         opt_strike: Optional[float] = None, opt_type: Optional[str] = None,
@@ -344,6 +374,9 @@ class Backtester:
                 float(self.risk.cfg.tick_size)
             )
 
+        active_sym = contract_symbol or self.symbol
+        resolved_ltp = self._resolve_index_ltp(row, active_sym)
+
         self.position = OpenTrade(
             side=decision.side, quantity=decision.quantity, entry_price=fill,
             stop_loss=stop_loss, target=target,
@@ -353,11 +386,11 @@ class Backtester:
             peak_price=fill,
             trough_price=fill,
             trailing_active=False,
-            contract_symbol=contract_symbol or self.symbol,
+            contract_symbol=active_sym,
             opt_exp_dt=opt_exp_dt,
             opt_strike=opt_strike,
             opt_type=opt_type,
-            index_ltp=float(row.get("ltp", row.get("close"))) if pd.notna(row.get("ltp", row.get("close"))) else None,
+            index_ltp=resolved_ltp,
         )
 
     def _fill_pending(self, row: pd.Series) -> None:
@@ -389,6 +422,9 @@ class Backtester:
                 float(self.risk.cfg.tick_size)
             )
 
+        active_sym = contract_sym or self.symbol
+        resolved_ltp = self._resolve_index_ltp(row, active_sym)
+
         self.position = OpenTrade(
             side=decision.side, quantity=decision.quantity, entry_price=fill,
             stop_loss=stop_loss, target=target,
@@ -398,10 +434,11 @@ class Backtester:
             peak_price=fill,
             trough_price=fill,
             trailing_active=False,
-            contract_symbol=contract_sym or self.symbol,
+            contract_symbol=active_sym,
             opt_exp_dt=opt_exp_dt,
             opt_strike=opt_strike,
             opt_type=opt_type,
+            index_ltp=resolved_ltp,
         )
 
     # ---------- exits ----------
