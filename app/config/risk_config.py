@@ -69,7 +69,8 @@ class RiskConfig:
 
     # ---- Daily and streak limits ----
     max_daily_loss: float = 2_000.0
-    # Rupees. Trading stops for the day once daily P&L <= -this.
+    # Rupees. Trading stops for the day once total daily loss from losing trades >= this.
+    # Note: Cumulative daily profits do NOT offset or reduce this loss limit.
     # Enforced: > 0.
     # Suggested: 1% to 3% of capital (1_000 to 3_000 on 100k).
 

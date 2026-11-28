@@ -49,6 +49,7 @@ from app.strategy.oipulse_resolver import (
     calculate_option_price,
     get_live_oipulse_status,
     get_or_fetch_active_option_candles,
+    is_nifty_expiry_day,
     parse_oipulse_contract_symbol,
     resolve_nearest_expiry_date,
     resolve_oipulse_option,
@@ -190,28 +191,160 @@ def build_indicator_detail_texts(scored_candles: Optional[pd.DataFrame], ind_cfg
         return out
     cfg = ind_cfg or {}
     row = scored_candles.iloc[-1]
+
+    # 1. EMA
     try:
-        rsi_col = "rsi14" if "rsi14" in scored_candles.columns else None
+        if "ema20" in scored_candles.columns and "ema50" in scored_candles.columns:
+            fast_p = int(cfg.get("ema_fast", 20))
+            slow_p = int(cfg.get("ema_slow", 50))
+            e_fast = row.get(f"ema{fast_p}") if f"ema{fast_p}" in row else row.get("ema20")
+            e_slow = row.get(f"ema{slow_p}") if f"ema{slow_p}" in row else row.get("ema50")
+            c_val = float(row.get("close", 0.0))
+            if pd.notna(e_fast) and pd.notna(e_slow):
+                out["ema"] = f"Close {c_val:.2f} | EMA({fast_p}) = {float(e_fast):.2f}, EMA({slow_p}) = {float(e_slow):.2f}"
+            elif pd.notna(e_fast):
+                out["ema"] = f"Close {c_val:.2f} | EMA({fast_p}) = {float(e_fast):.2f}"
+    except Exception:
+        pass
+
+    # 2. RSI
+    try:
+        rsi_col = "rsi14" if "rsi14" in scored_candles.columns else ("rsi" if "rsi" in scored_candles.columns else None)
         if rsi_col is not None and pd.notna(row.get(rsi_col)):
             out["rsi"] = (
                 f"RSI({int(cfg.get('rsi_period', 14))}) = {float(row[rsi_col]):.2f} | "
-                f"Bull {float(cfg.get('rsi_bull_low', 55)):g}-{float(cfg.get('rsi_bull_high', 70)):g}, "
+                f"Bull {float(cfg.get('rsi_bull_low', 55)):g}-{float(cfg.get('rsi_bull_high', 85)):g}, "
                 f"Bear {float(cfg.get('rsi_bear_low', 30)):g}-{float(cfg.get('rsi_bear_high', 45)):g}"
             )
     except Exception:
         pass
+
+    # 3. MACD
+    try:
+        if "macd" in scored_candles.columns and "macd_signal" in scored_candles.columns:
+            m_val = row.get("macd")
+            s_val = row.get("macd_signal")
+            h_val = row.get("macd_hist")
+            if pd.notna(m_val) and pd.notna(s_val):
+                h_f = float(h_val) if pd.notna(h_val) else (float(m_val) - float(s_val))
+                out["macd"] = f"MACD = {float(m_val):.2f}, Signal = {float(s_val):.2f}, Hist = {h_f:+.2f}"
+    except Exception:
+        pass
+
+    # 4. VWAP
+    try:
+        if "vwap" in scored_candles.columns and pd.notna(row.get("vwap")):
+            v_val = float(row.get("vwap", 0.0))
+            c_val = float(row.get("close", 0.0))
+            out["vwap"] = f"VWAP = {v_val:.2f} | Close = {c_val:.2f} ({'Above' if c_val > v_val else 'Below'})"
+    except Exception:
+        pass
+
+    # 5. ADX
+    try:
+        if "adx" in scored_candles.columns and pd.notna(row.get("adx")):
+            adx_val = float(row.get("adx", 0.0))
+            p_di = float(row.get("plus_di", 0.0))
+            m_di = float(row.get("minus_di", 0.0))
+            min_adx = float(cfg.get("adx_min", 20.0))
+            out["adx"] = f"ADX({int(cfg.get('adx_period', 14))}) = {adx_val:.2f} (min {min_adx:g}) | +DI = {p_di:.2f}, -DI = {m_di:.2f}"
+    except Exception:
+        pass
+
+    # 6. Volume
     try:
         if "volume_ratio" in scored_candles.columns and pd.notna(row.get("volume_ratio")):
-            k = max(1, int(cfg.get("volume_consecutive", 3)))
+            k = max(1, int(cfg.get("volume_consecutive", 2)))
             closes = pd.to_numeric(scored_candles["close"], errors="coerce").tail(k + 1).tolist()
-            arrows = "".join("?" if b > a else ("?" if b < a else "=") for a, b in zip(closes[:-1], closes[1:]))
+            arrows = "".join("+" if b > a else ("-" if b < a else "=") for a, b in zip(closes[:-1], closes[1:]))
             out["volume"] = (
                 f"Vol {float(row.get('volume', 0)):,.0f} / MA{int(cfg.get('volume_period', 20))} "
                 f"{float(row.get('volume_ma', 0) or 0):,.0f} = {float(row['volume_ratio']):.2f}x "
-                f"(min {float(cfg.get('volume_ratio_min', 1.2)):g}x) | {k}-bar close trend: {arrows}"
+                f"(min {float(cfg.get('volume_ratio_min', 1.2)):g}x) | {k}-bar trend: {arrows}"
             )
     except Exception:
         pass
+
+    # 7. Higher High
+    try:
+        if bool(cfg.get("higher_high_enabled", False)):
+            period_hh = int(cfg.get("higher_high_period", 35))
+            c_val = float(row.get("close", 0.0))
+            if len(scored_candles) >= period_hh + 1:
+                hh_val = float(scored_candles["high"].iloc[-(period_hh + 1):-1].max())
+            else:
+                hh_val = float(scored_candles["high"].iloc[:-1].max()) if len(scored_candles) > 1 else c_val
+            out["higher_high"] = f"Close {c_val:.2f} vs {period_hh}-bar High {hh_val:.2f} ({'Breakout' if c_val > hh_val else 'Below High'})"
+    except Exception:
+        pass
+
+    # 8. Lower Low
+    try:
+        if bool(cfg.get("lower_low_enabled", False)):
+            period_ll = int(cfg.get("lower_low_period", 35))
+            c_val = float(row.get("close", 0.0))
+            if len(scored_candles) >= period_ll + 1:
+                ll_val = float(scored_candles["low"].iloc[-(period_ll + 1):-1].min())
+            else:
+                ll_val = float(scored_candles["low"].iloc[:-1].min()) if len(scored_candles) > 1 else c_val
+            out["lower_low"] = f"Close {c_val:.2f} vs {period_ll}-bar Low {ll_val:.2f} ({'Breakdown' if c_val < ll_val else 'Above Low'})"
+    except Exception:
+        pass
+
+    # 9. HMA
+    try:
+        if "hma" in scored_candles.columns and pd.notna(row.get("hma")):
+            h_val = float(row.get("hma", 0.0))
+            c_val = float(row.get("close", 0.0))
+            h_period = int(cfg.get("hma_period", 100))
+            out["hma"] = f"HMA({h_period}) = {h_val:.2f} | Close = {c_val:.2f} ({'Above' if c_val > h_val else 'Below'})"
+    except Exception:
+        pass
+
+    # 10. Supertrend
+    try:
+        if "supertrend_simple" in scored_candles.columns and pd.notna(row.get("supertrend_simple")):
+            st_s = float(row.get("supertrend_simple", 0.0))
+            st_c = float(row.get("supertrend_complex", st_s))
+            c_val = float(row.get("close", 0.0))
+            st_p = int(cfg.get("supertrend_period", 10))
+            st_m_s = float(cfg.get("supertrend_mult_simple", 2.0))
+            st_m_c = float(cfg.get("supertrend_mult_complex", 4.0))
+            is_bull = c_val > st_s and c_val > st_c
+            is_bear = c_val < st_s and c_val < st_c
+            st_status = "Bullish" if is_bull else ("Bearish" if is_bear else "Neutral")
+            out["supertrend"] = f"ST({st_p},{st_m_s:g}) = {st_s:.2f}, ST({st_p},{st_m_c:g}) = {st_c:.2f} | {st_status}"
+    except Exception:
+        pass
+
+    # 11. Bollinger
+    try:
+        if "bb_mid" in scored_candles.columns and pd.notna(row.get("bb_mid")):
+            b_mid = float(row.get("bb_mid", 0.0))
+            b_up = float(row.get("bb_upper", 0.0))
+            b_low = float(row.get("bb_lower", 0.0))
+            out["bollinger"] = f"BB Mid = {b_mid:.2f}, Upper = {b_up:.2f}, Lower = {b_low:.2f}"
+    except Exception:
+        pass
+
+    # 12. Stochastic
+    try:
+        if "stoch_k" in scored_candles.columns and pd.notna(row.get("stoch_k")):
+            s_k = float(row.get("stoch_k", 0.0))
+            s_d = float(row.get("stoch_d", 0.0))
+            out["stochastic"] = f"%K = {s_k:.2f}, %D = {s_d:.2f}"
+    except Exception:
+        pass
+
+    # 13. OBV
+    try:
+        if "obv" in scored_candles.columns and pd.notna(row.get("obv")):
+            o_val = float(row.get("obv", 0.0))
+            o_ma = float(row.get("obv_ma", 0.0))
+            out["obv"] = f"OBV = {o_val:,.0f}, OBV MA = {o_ma:,.0f}"
+    except Exception:
+        pass
+
     return out
 
 
@@ -705,8 +838,8 @@ def render_paper_trade_module():
     if not all_strats:
         all_strats = ["PAPERTRADE_TEST_OI_V2", "ADX", "EMA_RSI_MACD_Balanced"]
 
-    # Use PAPERTRADE_TEST_OI_V2 as default strategy for paper trade execution
-    default_paper_strat = "PAPERTRADE_TEST_OI_V2" if "PAPERTRADE_TEST_OI_V2" in all_strats else ("ADX" if "ADX" in all_strats else all_strats[0])
+    # Use Rolling+50 as default strategy for paper trade execution if available, otherwise PAPERTRADE_TEST_OI_V2
+    default_paper_strat = "Rolling+50" if "Rolling+50" in all_strats else ("PAPERTRADE_TEST_OI_V2" if "PAPERTRADE_TEST_OI_V2" in all_strats else ("ADX" if "ADX" in all_strats else all_strats[0]))
     if "paper_selected_strategy" not in st.session_state or st.session_state.paper_selected_strategy not in all_strats:
         st.session_state.paper_selected_strategy = default_paper_strat
 
@@ -727,6 +860,50 @@ def render_paper_trade_module():
         st.session_state.paper_selected_strategy = selected_strat
         st.session_state.paper_active_strategy_tracker = None
         st.rerun()
+
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 🏦 Broker Gateway")
+    broker_options = ["🔵 Kotak Neo Live Priority", "🔴 Angel One SmartAPI", "🟢 Upstox Pro v2"]
+    def_b_idx = 1 if (os.getenv("ANGEL_API_KEY") and os.getenv("ANGEL_CLIENT_CODE")) else 0
+    selected_broker = st.sidebar.selectbox(
+        "Simulation & Data Broker",
+        broker_options,
+        index=st.session_state.get("paper_broker_idx", def_b_idx),
+        key="paper_broker_select",
+        help="Select live broker gateway for feed data, quotes, and execution simulation.",
+    )
+    st.session_state["paper_broker_idx"] = broker_options.index(selected_broker)
+    broker_key = "ANGELONE" if "Angel" in selected_broker else ("UPSTOX" if "Upstox" in selected_broker else "KOTAK")
+
+    if broker_key == "ANGELONE":
+        prod_options = [
+            "BO (ROBO Single Bracket Order - Entry, SL & Target in 1 Order)",
+            "CF (Carry Forward - Regular Order)",
+            "INTRADAY (MIS)",
+        ]
+        prod_sel = st.sidebar.selectbox(
+            "🏷️ Angel One Order Mode / Product",
+            prod_options,
+            index=0,
+            key="paper_angel_prod_select",
+            help="Select 'BO (ROBO Single Bracket Order)' to submit Entry, SL, and Target as 1 single order to Angel One SmartAPI, or 'CF (Carry Forward)' for standard Regular F&O orders.",
+        )
+        if "BO" in prod_sel or "ROBO" in prod_sel:
+            product_choice = "BO"
+        elif "INTRADAY" in prod_sel:
+            product_choice = "INTRADAY"
+        else:
+            product_choice = "CARRYFORWARD"
+    else:
+        prod_options = ["NRML", "MIS"]
+        prod_sel = st.sidebar.selectbox(
+            "🏷️ Product Type",
+            prod_options,
+            index=0,
+            key="paper_prod_select",
+            help="Order product type ('NRML' for F&O contracts to avoid intraday square-off, 'MIS' for Intraday).",
+        )
+        product_choice = prod_sel
 
 
 
@@ -764,8 +941,8 @@ def render_paper_trade_module():
     # Resolve active instrument
     fo_mode = inst_cfg.get("fo_mode", "Normal Mode")
     underlying_name = str(inst_cfg.get("underlying") or "NIFTY").strip()
-    ce_strength = float(inst_cfg.get("ce_strength", 50.0))
-    pe_strength = float(inst_cfg.get("pe_strength", -50.0))
+    ce_strength = float(inst_cfg.get("ce_strength", 20.0))
+    pe_strength = float(inst_cfg.get("pe_strength", -20.0))
     oi_status = get_live_oipulse_status(underlying=underlying_name, ce_strength=ce_strength, pe_strength=pe_strength)
 
     # 10-Step Lifecycle:
@@ -882,6 +1059,59 @@ def render_paper_trade_module():
     else:
         sh_str = "N/A"
 
+    starting_capital = float(risk_cfg.get("capital", 100_000.0) or 100_000.0)
+    current_capital = starting_capital + net_pnl
+
+    # Calculate Daily Net P&L for today / current trading session
+    today_iso = str(date.today())
+    trade_dates = real_trades["session_date"].astype(str) if not real_trades.empty and "session_date" in real_trades.columns else (
+        real_trades["entry_time"].astype(str).str[:10] if not real_trades.empty and "entry_time" in real_trades.columns else pd.Series(dtype=str)
+    )
+    if not trade_dates.empty and (trade_dates == today_iso).any():
+        active_day_str = today_iso
+        daily_label = f"Daily Net P&L ({active_day_str})"
+    elif not trade_dates.empty and trade_dates.dropna().nunique() > 0:
+        active_day_str = str(trade_dates.dropna().max())
+        daily_label = f"Daily Net P&L ({active_day_str})"
+    else:
+        active_day_str = today_iso
+        daily_label = "Daily Net P&L (Today)"
+
+    daily_trades = real_trades[trade_dates == active_day_str] if not real_trades.empty and not trade_dates.empty else pd.DataFrame()
+    daily_net_pnl = float(daily_trades["net_pnl"].sum()) if not daily_trades.empty and "net_pnl" in daily_trades.columns else 0.0
+    daily_trades_count = len(daily_trades)
+    effective_cap_for_daily = current_capital if current_capital > 0 else starting_capital
+    daily_return_pct = (daily_net_pnl / effective_cap_for_daily * 100.0) if effective_cap_for_daily > 0 else 0.0
+
+    # Top Capital & Daily Performance Overview (Starting Capital: ₹100,000 baseline)
+    st.markdown("##### 💼 Account Capital & Daily Performance")
+    cap_c1, cap_c2, cap_c3, cap_c4 = st.columns(4)
+    cap_c1.metric(
+        "Starting Capital",
+        f"₹{starting_capital:,.2f}",
+        help="Starting capital as of Day-1 (January 1, 2026 baseline: ₹1,00,000)",
+    )
+    cap_mult = max(1, int(current_capital // (starting_capital if starting_capital > 0 else 100_000.0)))
+    cap_c2.metric(
+        "Current Capital",
+        f"₹{current_capital:,.2f}",
+        delta=f"{net_pnl:+,.2f} ({return_pct:+.2f}%) • {cap_mult}x Sizing",
+        help=f"Current Capital = Starting Capital (₹{starting_capital:,.0f}) + Cumulative Net P&L. Active Sizing Multiplier: {cap_mult}x (Risk/Trade: ₹{1000*cap_mult:,.0f}, Daily Loss Limit: ₹{2000*cap_mult:,.0f})",
+    )
+    cap_c3.metric(
+        daily_label,
+        f"₹{daily_net_pnl:+,.2f}",
+        delta=f"{daily_return_pct:+.2f}% on capital ({daily_trades_count} trades)" if daily_trades_count > 0 else "0 trades today",
+        help=f"Realized daily net profit and loss for {active_day_str} ({daily_return_pct:+.2f}% on Current Capital ₹{effective_cap_for_daily:,.2f})",
+    )
+    cap_c4.metric(
+        "Cumulative Net P&L",
+        f"₹{net_pnl:+,.2f}",
+        delta=f"{num_trades} total trades",
+        help="Total net profit and loss accumulated across all strategy executions till date",
+    )
+    st.markdown("---")
+
     # KPI Metrics Row 1
     k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric("Trades", num_trades)
@@ -957,11 +1187,17 @@ def render_paper_trade_module():
     pt_col1, pt_col2, pt_col3 = st.columns([3, 2, 2])
     with pt_col1:
         if fo_mode == "OIPulse Mode":
+            is_exp_active = bool(oi_status.get("is_expiry_day"))
+            exp_badge = (
+                f" &nbsp;|&nbsp; <span style='background-color:#7f1d1d; color:#fca5a5; padding:2px 8px; border-radius:4px; font-weight:700;'>"
+                f"{oi_status.get('expiry_tag', '🔥 Expiry Day')} (Adjustment: -100)</span>"
+                if is_exp_active else ""
+            )
             if oi_status.get("has_active_instrument") and oi_status.get("active_instrument"):
-                inst_badge = f"`{oi_status['active_instrument']}` ({oi_status.get('option_type')} Strike {oi_status.get('strike')})"
+                inst_badge = f"`{oi_status['active_instrument']}` ({oi_status.get('option_type')} Strike {oi_status.get('strike')}){exp_badge}"
             else:
-                inst_badge = f"*Standby* (Neutral OI Strength: `{oi_status.get('strength_str', '0%')}` &bull; Waiting for >{ce_strength:.0f}% or <{pe_strength:.0f}%)"
-            st.markdown(f"**Underlying:** `{underlying_name}` &nbsp;|&nbsp; **Constructed Active Instrument:** {inst_badge} &nbsp;|&nbsp; **Mode:** `OIPulse Mode`")
+                inst_badge = f"*Standby* (Neutral OI Strength: `{oi_status.get('strength_str', '0%')}` &bull; Waiting for >{ce_strength:.0f}% or <{pe_strength:.0f}%){exp_badge}"
+            st.markdown(f"**Underlying:** `{underlying_name}` &nbsp;|&nbsp; **Constructed Active Instrument:** {inst_badge} &nbsp;|&nbsp; **Mode:** `OIPulse Mode`", unsafe_allow_html=True)
         else:
             st.markdown(f"**Active Instrument:** `{active_instrument}` &nbsp;|&nbsp; **Segment:** `{inst_cfg.get('market_segment', 'NSE F&O')}`")
         st.caption(f"Strategy Dates: **{strat_from}** to **{strat_to}** | Today's Date: **{today_str}**")
@@ -999,9 +1235,10 @@ def render_paper_trade_module():
     # Auto-trigger "Execute Paper Trade" at 09:16 AM during market window without manual button
     if auto_trigger_eligible and not user_paused and not is_live_running:
         if now_curr_time < strategy_sq_time:
-            # Default to PAPERTRADE_TEST_OI_V2 for auto-trigger paper scheduler unless manually overridden
-            if "PAPERTRADE_TEST_OI_V2" in all_strats and not st.session_state.get("paper_strategy_user_manually_selected", False):
-                st.session_state.paper_selected_strategy = "PAPERTRADE_TEST_OI_V2"
+            # Default to Rolling+50 or PAPERTRADE_TEST_OI_V2 for auto-trigger paper scheduler unless manually overridden
+            default_strat_target = "Rolling+50" if "Rolling+50" in all_strats else "PAPERTRADE_TEST_OI_V2"
+            if default_strat_target in all_strats and not st.session_state.get("paper_strategy_user_manually_selected", False):
+                st.session_state.paper_selected_strategy = default_strat_target
             st.session_state.paper_executing_live = True
             st.session_state.paper_live_start_time = datetime.now().strftime("%H:%M:%S")
             st.session_state.paper_auto_triggered = True
@@ -1019,8 +1256,9 @@ def render_paper_trade_module():
                 st.rerun()
         elif user_paused:
             if st.button("▶️ Resume Watching OI Strength", type="primary", use_container_width=True, key="btn_resume_paper_live"):
-                if "PAPERTRADE_TEST_OI_V2" in all_strats and not st.session_state.get("paper_strategy_user_manually_selected", False):
-                    st.session_state.paper_selected_strategy = "PAPERTRADE_TEST_OI_V2"
+                default_strat_target = "Rolling+50" if "Rolling+50" in all_strats else "PAPERTRADE_TEST_OI_V2"
+                if default_strat_target in all_strats and not st.session_state.get("paper_strategy_user_manually_selected", False):
+                    st.session_state.paper_selected_strategy = default_strat_target
                 st.session_state.paper_user_paused = False
                 st.session_state.paper_executing_live = True
                 st.session_state.paper_live_start_time = datetime.now().strftime("%H:%M:%S")
@@ -1079,11 +1317,11 @@ def render_paper_trade_module():
     import app.strategy.oipulse_resolver as _oir_mod
     import app.gateways.kotak_gateway as _kg_mod
     import app.gateways.gateway_factory as _gf_mod
-    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261102_v10":
+    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261123_v2":
         importlib.reload(_vol_mod)
         importlib.reload(_hma_mod)
         importlib.reload(_cs_mod)
-        _cs_mod._VOL_FIX_VERSION = "20261102_v10"
+        _cs_mod._VOL_FIX_VERSION = "20261123_v2"
         importlib.reload(_oir_mod)
         importlib.reload(_kg_mod)
         _gf_mod.KotakGateway = _kg_mod.KotakGateway
@@ -1094,7 +1332,8 @@ def render_paper_trade_module():
         _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
     elif "KOTAK" in _gf_mod._GATEWAY_INSTANCES and not hasattr(_gf_mod._GATEWAY_INSTANCES["KOTAK"], "_resolve_symbol_token"):
         _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
-    gateway = get_gateway("KOTAK")
+    gateway = get_gateway(broker_key)
+    gateway.default_product = product_choice
     timeframe_m = int(inst_cfg.get("timeframe", 1))
     active_inst_key = (
         str(inst_cfg.get("instrument_key") or inst_cfg.get("isin") or active_instrument)
@@ -1103,15 +1342,13 @@ def render_paper_trade_module():
     )
 
     # Fetch underlying intraday candles from Kotak gateway or local fallbacks
-    underlying_candles = pd.DataFrame()
-    if underlying_name not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTY 50"):
-        underlying_candles = gateway.fetch_historical_candles(
-            symbol=underlying_name,
-            instrument_key=inst_cfg.get("instrument_key", ""),
-            timeframe_minutes=timeframe_m,
-            start_date=today,
-            end_date=today,
-        )
+    underlying_candles = gateway.fetch_historical_candles(
+        symbol=underlying_name,
+        instrument_key=inst_cfg.get("instrument_key", ""),
+        timeframe_minutes=timeframe_m,
+        start_date=today,
+        end_date=today,
+    )
     if underlying_candles is None or underlying_candles.empty:
         for fb in [
             f"data/{underlying_name.lower()}_spot_{timeframe_m}m.csv",
@@ -1248,7 +1485,8 @@ def render_paper_trade_module():
     latest_signal = "HOLD"
     latest_components: Dict[str, int] = {}
     scored_candles = pd.DataFrame()
-    completed_candles_df = get_completed_signal_candles(candles_df, timeframe_m=timeframe_m)
+    signal_source_df = candles_df if (candles_df is not None and not candles_df.empty) else underlying_candles
+    completed_candles_df = get_completed_signal_candles(signal_source_df, timeframe_m=timeframe_m)
     if completed_candles_df is not None and not completed_candles_df.empty:
         scored_candles = _cs_mod.calculate_custom_indicators(completed_candles_df, custom_cfg)
         if not scored_candles.empty:
@@ -1416,6 +1654,36 @@ def render_paper_trade_module():
                 rem_s = int((snooze_min * 60 - elapsed_sec) % 60)
                 st.info(f"⏳ **Cooldown Active:** Waiting **{rem_m}m {rem_s}s** after previous trade exit ({snooze_min}m snooze). New entries are blocked.")
 
+        # Risk Parameter Limits Check (Max Daily Loss & Max Consecutive Losses)
+        # Note: Max Daily Loss must not be offset by cumulative daily profits.
+        # Dynamic capital multiplier & scaled daily loss limit based on current capital
+        base_capital = starting_capital if starting_capital > 0 else 100_000.0
+        capital_mult = max(1, int(current_capital // base_capital))
+        base_max_daily_loss = float(risk_cfg.get("max_daily_loss", 2000.0))
+        eff_max_daily_loss = base_max_daily_loss * capital_mult
+        max_consec_losses = int(risk_cfg.get("max_consecutive_losses", 3))
+
+        today_trades = pd.DataFrame()
+        if not real_trades.empty:
+            if "session_date" in real_trades.columns:
+                today_trades = real_trades[real_trades["session_date"].astype(str) == today_str]
+            elif "exit_time" in real_trades.columns:
+                today_trades = real_trades[real_trades["exit_time"].astype(str).str.startswith(today_str)]
+
+        today_losses = today_trades[today_trades["net_pnl"] < 0] if not today_trades.empty and "net_pnl" in today_trades.columns else pd.DataFrame()
+        today_daily_loss = abs(float(today_losses["net_pnl"].sum())) if not today_losses.empty else 0.0
+
+        cur_consec_losses = 0
+        if not today_trades.empty and "net_pnl" in today_trades.columns:
+            for p in reversed(today_trades.sort_values("id")["net_pnl"].tolist()):
+                if p < 0:
+                    cur_consec_losses += 1
+                else:
+                    break
+
+        daily_loss_hit = (today_daily_loss >= eff_max_daily_loss)
+        consec_losses_hit = (cur_consec_losses >= max_consec_losses)
+
         if active_open_trade is None:
             cand_bar_str = (
                 pd.to_datetime(completed_candles_df.iloc[-1]["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
@@ -1431,6 +1699,10 @@ def render_paper_trade_module():
             now_time = datetime.now().time()
             if now_time >= strategy_sq_time or now_time > strategy_entry_end:
                 st.info(f"⏳ Current time ({now_time.strftime('%H:%M:%S')}) is past Strategy Entry End ({strategy_entry_end.strftime('%H:%M')}) / Square-off ({strategy_sq_time.strftime('%H:%M')}) from Risk Parameters. New entries are blocked.")
+            elif daily_loss_hit:
+                st.error(f"🛑 **Risk Parameter Limit:** Max Daily Loss Limit (₹{eff_max_daily_loss:,.2f}, {capital_mult}x) hit for today (Total Daily Losses: ₹{today_daily_loss:,.2f}). Trading halted for the day.")
+            elif consec_losses_hit:
+                st.error(f"🛑 **Risk Parameter Limit:** Max Consecutive Losses ({max_consec_losses}) reached for today. New entries blocked.")
             elif not snooze_active:
                 # Check for new entry signal strictly within market hours & strategy entry window
                 if fo_mode == "OIPulse Mode":
@@ -1452,18 +1724,23 @@ def render_paper_trade_module():
                         trade_symbol = active_instrument
 
                         # Step 5 & Step 7: Check strategy conditions on live candle close
-                        # Strategy Trade Side: PAPERTRADE_TEST_OI_V2 is strictly LONG (Locked to LONG via Indicator 11 Higher High)
+                        # In OIPulse Mode: trade_side="BOTH" permits both CE Long (when CE option signal is LONG) and PE Long (when PE option signal is LONG or underlying is SHORT)
                         signal_matched = False
-                        if opt_type == "CE" and latest_signal == "LONG" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
-                            signal_matched = True
-                        elif opt_type == "PE" and latest_signal == "SHORT" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
-                            signal_matched = True
+                        if opt_type == "CE":
+                            if latest_signal == "LONG" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                                signal_matched = True
+                        elif opt_type == "PE":
+                            # When evaluating active option contract candles, rising PE premium generates a LONG signal on the PE option chart.
+                            # Fallback if evaluating underlying index: falling index generates SHORT signal.
+                            if ((latest_signal == "LONG" and latest_score >= long_th) or (latest_signal == "SHORT" and latest_score <= short_th)) and side_val in ("BOTH", "SHORT"):
+                                signal_matched = True
 
                         if signal_matched:
                             entry_p = live_ltp
                             tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
                             sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
-                            next_tid = 5000 + len(real_trades) + 1
+                            max_tid = max([5000] + [int(r.get("trade_id", 0) or 0) for _, r in real_trades.iterrows()]) if not real_trades.empty else 5000
+                            next_tid = max_tid + 1
 
                             # Dynamic Position Sizing (Fix 2)
                             from app.risk.position_sizing import calculate_quantity
@@ -1480,7 +1757,25 @@ def render_paper_trade_module():
                                 max_exposure_value=room,
                                 max_quantity=max_quantity,
                             )
-                            trade_qty = calc_qty if calc_qty > 0 else lot_size
+                            trade_qty = min(max_quantity, (calc_qty if calc_qty > 0 else lot_size) * capital_mult)
+
+                            # Automated regular trade placement workflow via gateway:
+                            # Submits entry order normally with CF (Carry Forward) and immediately activates SL & Target
+                            trade_res = gateway.place_regular_order_with_sl_target(
+                                symbol=trade_symbol,
+                                side="BUY",
+                                quantity=trade_qty,
+                                stoploss_price=sl_p,
+                                target_price=tgt_p,
+                                reference_price=entry_p,
+                                product=product_choice,
+                            )
+                            sl_order = trade_res.get("sl_order")
+                            tgt_order = trade_res.get("target_order")
+                            if sl_order and getattr(sl_order, "order_id", None):
+                                st.session_state[f"paper_sl_oid_{next_tid}"] = sl_order.order_id
+                            if tgt_order and getattr(tgt_order, "order_id", None):
+                                st.session_state[f"paper_tgt_oid_{next_tid}"] = tgt_order.order_id
 
                             # Step 7 & 8: Save active trade with Valid Active Instrument and Index-LTP
                             # Once saved, active_open_trade is active, so Step 2 (Strike Rotation) STOPS!
@@ -1499,7 +1794,7 @@ def render_paper_trade_module():
                                 regime="TRENDING",
                                 index_ltp=underlying_ltp,
                             )
-                            st.toast(f"🟢 Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🟢")
+                            st.toast(f"🟢 [{gateway.gateway_name}] Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}! [SL: ₹{sl_p:.2f} | TGT: ₹{tgt_p:.2f} Active]", icon="🟢")
                             st.rerun()
 
                 elif is_signal_bar_close:
@@ -1509,7 +1804,8 @@ def render_paper_trade_module():
                         entry_p = live_ltp
                         tgt_p = round(entry_p * (1.0 + tgt_val / 100.0), 2)
                         sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
-                        next_tid = 5000 + len(real_trades) + 1
+                        max_tid = max([5000] + [int(r.get("trade_id", 0) or 0) for _, r in real_trades.iterrows()]) if not real_trades.empty else 5000
+                        next_tid = max_tid + 1
 
                         from app.risk.position_sizing import calculate_quantity
                         risk_pct = float(risk_cfg.get("risk_per_trade_pct", 0.01))
@@ -1525,7 +1821,23 @@ def render_paper_trade_module():
                             max_exposure_value=room,
                             max_quantity=max_quantity,
                         )
-                        trade_qty = calc_qty if calc_qty > 0 else lot_size
+                        trade_qty = min(max_quantity, (calc_qty if calc_qty > 0 else lot_size) * capital_mult)
+
+                        trade_res = gateway.place_regular_order_with_sl_target(
+                            symbol=trade_symbol,
+                            side="BUY",
+                            quantity=trade_qty,
+                            stoploss_price=sl_p,
+                            target_price=tgt_p,
+                            reference_price=entry_p,
+                            product=product_choice,
+                        )
+                        sl_order = trade_res.get("sl_order")
+                        tgt_order = trade_res.get("target_order")
+                        if sl_order and getattr(sl_order, "order_id", None):
+                            st.session_state[f"paper_sl_oid_{next_tid}"] = sl_order.order_id
+                        if tgt_order and getattr(tgt_order, "order_id", None):
+                            st.session_state[f"paper_tgt_oid_{next_tid}"] = tgt_order.order_id
 
                         paper_db.save_active_trade(
                             strategy_name=selected_strat,
@@ -1542,14 +1854,15 @@ def render_paper_trade_module():
                             regime="TRENDING",
                             index_ltp=underlying_ltp,
                         )
-                        st.toast(f"🟢 Executed LONG Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🟢")
+                        st.toast(f"🟢 [{gateway.gateway_name}] Executed LONG Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}! [SL: ₹{sl_p:.2f} | TGT: ₹{tgt_p:.2f} Active]", icon="🟢")
                         st.rerun()
 
                     elif latest_signal == "SHORT" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
                         entry_p = live_ltp
                         tgt_p = round(entry_p * (1.0 - tgt_val / 100.0), 2)
                         sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
-                        next_tid = 5000 + len(real_trades) + 1
+                        max_tid = max([5000] + [int(r.get("trade_id", 0) or 0) for _, r in real_trades.iterrows()]) if not real_trades.empty else 5000
+                        next_tid = max_tid + 1
 
                         from app.risk.position_sizing import calculate_quantity
                         risk_pct = float(risk_cfg.get("risk_per_trade_pct", 0.01))
@@ -1565,7 +1878,23 @@ def render_paper_trade_module():
                             max_exposure_value=room,
                             max_quantity=max_quantity,
                         )
-                        trade_qty = calc_qty if calc_qty > 0 else lot_size
+                        trade_qty = min(max_quantity, (calc_qty if calc_qty > 0 else lot_size) * capital_mult)
+
+                        trade_res = gateway.place_regular_order_with_sl_target(
+                            symbol=trade_symbol,
+                            side="SELL",
+                            quantity=trade_qty,
+                            stoploss_price=sl_p,
+                            target_price=tgt_p,
+                            reference_price=entry_p,
+                            product=product_choice,
+                        )
+                        sl_order = trade_res.get("sl_order")
+                        tgt_order = trade_res.get("target_order")
+                        if sl_order and getattr(sl_order, "order_id", None):
+                            st.session_state[f"paper_sl_oid_{next_tid}"] = sl_order.order_id
+                        if tgt_order and getattr(tgt_order, "order_id", None):
+                            st.session_state[f"paper_tgt_oid_{next_tid}"] = tgt_order.order_id
 
                         paper_db.save_active_trade(
                             strategy_name=selected_strat,
@@ -1582,7 +1911,7 @@ def render_paper_trade_module():
                             regime="TRENDING",
                             index_ltp=underlying_ltp,
                         )
-                        st.toast(f"🔴 Executed SHORT Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}!", icon="🔴")
+                        st.toast(f"🔴 [{gateway.gateway_name}] Executed SHORT Trade #{next_tid} on {trade_symbol} (Qty: {trade_qty}) @ ₹{entry_p:.2f}! [SL: ₹{sl_p:.2f} | TGT: ₹{tgt_p:.2f} Active]", icon="🔴")
                         st.rerun()
 
         elif active_open_trade is not None:
@@ -1593,6 +1922,147 @@ def render_paper_trade_module():
             tgt = float(active_open_trade.get("target") or 0.0)
             sl = float(active_open_trade.get("stop_loss") or 0.0)
             row_db_id = active_open_trade.get("id")
+
+            # Continuously track true peak price and peak gain percentage across candles and live ticks
+            cur_peak_p = e_p
+            if candles_df is not None and not candles_df.empty:
+                e_ts = pd.to_datetime(active_open_trade.get("entry_time"))
+                if hasattr(e_ts, "tzinfo") and e_ts.tzinfo is not None:
+                    e_ts = e_ts.replace(tzinfo=None)
+                c_ts = pd.to_datetime(candles_df["timestamp"])
+                if c_ts.dt.tz is not None:
+                    c_ts = c_ts.dt.tz_localize(None)
+                t_mask = c_ts >= (e_ts - timedelta(minutes=1))
+                c_sub = candles_df.loc[t_mask]
+                if not c_sub.empty:
+                    if e_side == "LONG":
+                        cur_peak_p = max(float(c_sub["high"].max()), hud_trade_ltp, e_p)
+                    else:
+                        cur_peak_p = min(float(c_sub["low"].min()), hud_trade_ltp, e_p)
+                else:
+                    cur_peak_p = max(hud_trade_ltp, e_p) if e_side == "LONG" else min(hud_trade_ltp, e_p)
+            else:
+                cur_peak_p = max(hud_trade_ltp, e_p) if e_side == "LONG" else min(hud_trade_ltp, e_p)
+
+            if e_side == "LONG":
+                cur_peak_pct = round(max(0.0, (cur_peak_p - e_p) / e_p * 100.0), 2) if e_p > 0 else 0.0
+            else:
+                cur_peak_pct = round(max(0.0, (e_p - cur_peak_p) / e_p * 100.0), 2) if e_p > 0 else 0.0
+
+            stored_pk = float(active_open_trade.get("peak_gain_pct", 0.0) or 0.0)
+            if cur_peak_pct > stored_pk:
+                active_open_trade["peak_gain_pct"] = cur_peak_pct
+                if hasattr(paper_db, "update_trade_peak_gain"):
+                    paper_db.update_trade_peak_gain(row_db_id, cur_peak_pct)
+
+            # Milestone protection & dynamic target trailing:
+            # 1. Modify target from 30% to 45% once trade reaches 25% profit; trail SL to 15%
+            # 2. Modify target to 60% when trade reaches 40% profit; trail SL to 30% from 15%
+            # 3. Keep moving target 15% higher while trades move further to profit side; trail SL to next 15% level
+            # 4. At 15% profit, trail stop loss to lock in 5% profit
+            # 5. At 10% profit, trail stop loss to 0% (breakeven from -5%)
+            tick_size = float(risk_cfg.get("tick_size", 0.05))
+            c_gain_pct = 0.0
+            if candles_df is not None and not candles_df.empty:
+                last_c = float(candles_df.iloc[-1]["close"])
+                c_gain_pct = round(max(0.0, (last_c - e_p) / e_p * 100.0) if e_side == "LONG" else max(0.0, (e_p - last_c) / e_p * 100.0), 2) if e_p > 0 else 0.0
+
+            gain_val = max(cur_peak_pct, c_gain_pct)
+            if gain_val >= 25.0:
+                n = int((gain_val - 25.0) // 15.0)
+                new_tgt_pct = 45.0 + n * 15.0
+                new_sl_pct = 15.0 + n * 15.0
+                if e_side == "LONG":
+                    trailed_tgt = round(round((e_p * (1.0 + new_tgt_pct / 100.0)) / tick_size) * tick_size, 2)
+                    trailed_sl = round(round((e_p * (1.0 + new_sl_pct / 100.0)) / tick_size) * tick_size, 2)
+                    if trailed_tgt > tgt:
+                        tgt = trailed_tgt
+                        active_open_trade["target"] = tgt
+                    if trailed_sl > sl:
+                        sl = trailed_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                    if hasattr(paper_db, "update_trade_peak_gain"):
+                        paper_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl, target=tgt)
+                else:
+                    trailed_tgt = round(round((e_p * (1.0 - new_tgt_pct / 100.0)) / tick_size) * tick_size, 2)
+                    trailed_sl = round(round((e_p * (1.0 - new_sl_pct / 100.0)) / tick_size) * tick_size, 2)
+                    if trailed_tgt < tgt:
+                        tgt = trailed_tgt
+                        active_open_trade["target"] = tgt
+                    if trailed_sl < sl:
+                        sl = trailed_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                    if hasattr(paper_db, "update_trade_peak_gain"):
+                        paper_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl, target=tgt)
+            elif gain_val >= 15.0:
+                if e_side == "LONG":
+                    trail_5pct_sl = round(round((e_p * 1.05) / tick_size) * tick_size, 2)
+                    if trail_5pct_sl > sl:
+                        sl = trail_5pct_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                        if hasattr(paper_db, "update_trade_peak_gain"):
+                            paper_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl)
+                else:
+                    trail_5pct_sl = round(round((e_p * 0.95) / tick_size) * tick_size, 2)
+                    if trail_5pct_sl < sl:
+                        sl = trail_5pct_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                        if hasattr(paper_db, "update_trade_peak_gain"):
+                            paper_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl)
+            elif gain_val >= 10.0:
+                trail_0pct_sl = round(round((e_p * 1.0) / tick_size) * tick_size, 2)
+                if e_side == "LONG":
+                    if trail_0pct_sl > sl:
+                        sl = trail_0pct_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                        if hasattr(paper_db, "update_trade_peak_gain"):
+                            paper_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl)
+                else:
+                    if trail_0pct_sl < sl:
+                        sl = trail_0pct_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                        if hasattr(paper_db, "update_trade_peak_gain"):
+                            paper_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl)
+
+            # Broker simulation dynamic order modification (real-time trailing SL and target update)
+            old_stored_sl = float(active_open_trade.get("_last_broker_sl", 0.0) or 0.0)
+            old_stored_tgt = float(active_open_trade.get("_last_broker_tgt", 0.0) or 0.0)
+            sl_oid = st.session_state.get(f"paper_sl_oid_{active_open_trade.get('trade_id')}") or st.session_state.get(f"paper_sl_oid_{row_db_id}")
+            tgt_oid = st.session_state.get(f"paper_tgt_oid_{active_open_trade.get('trade_id')}") or st.session_state.get(f"paper_tgt_oid_{row_db_id}")
+
+            if sl > 0 and sl != old_stored_sl and sl_oid and hasattr(gateway, "modify_order"):
+                sl_lmt = round(sl * 0.98 if e_side == "LONG" else sl * 1.02, 2)
+                try:
+                    gateway.modify_order(
+                        order_id=sl_oid,
+                        price=sl_lmt,
+                        trigger_price=sl,
+                        symbol=active_instrument,
+                        quantity=trade_qty,
+                        product=product_choice,
+                    )
+                    active_open_trade["_last_broker_sl"] = sl
+                except Exception as me:
+                    logger.warning("Paper broker SL modification notice: %s", me)
+
+            if tgt > 0 and tgt != old_stored_tgt and tgt_oid and hasattr(gateway, "modify_order"):
+                try:
+                    gateway.modify_order(
+                        order_id=tgt_oid,
+                        price=tgt,
+                        symbol=active_instrument,
+                        quantity=trade_qty,
+                        product=product_choice,
+                    )
+                    active_open_trade["_last_broker_tgt"] = tgt
+                except Exception as me:
+                    logger.warning("Paper broker Target modification notice: %s", me)
 
             now_time = datetime.now().time()
             exit_triggered = None
@@ -1610,8 +2080,16 @@ def render_paper_trade_module():
                     exit_triggered = "STOP_LOSS"
 
             if exit_triggered:
+                # Cancel pending broker-side Target or Stop Loss orders
+                for ord_k in (f"paper_tgt_oid_{row_db_id}", f"paper_sl_oid_{row_db_id}", f"paper_tgt_oid_{active_open_trade.get('trade_id')}", f"paper_sl_oid_{active_open_trade.get('trade_id')}"):
+                    pending_oid = st.session_state.get(ord_k)
+                    if pending_oid:
+                        try:
+                            gateway.cancel_order(pending_oid)
+                        except Exception:
+                            pass
+
                 # Realistic Stop Loss & Target execution bounds (Fix 3)
-                tick_size = float(risk_cfg.get("tick_size", 0.05))
                 if exit_triggered == "STOP_LOSS":
                     fill_price = round(max(sl - tick_size, hud_trade_ltp), 2) if e_side == "LONG" else round(min(sl + tick_size, hud_trade_ltp), 2)
                 elif exit_triggered == "TARGET":
@@ -1623,15 +2101,28 @@ def render_paper_trade_module():
                 round_trip_charges = float(cost_cfg.get("flat_cost_per_order", 20.0)) * 2
 
                 gross = (fill_price - e_p) * trade_qty if e_side == "LONG" else (e_p - fill_price) * trade_qty
-                peak_pct = max(0.0, (fill_price - e_p) / e_p * 100.0) if e_side == "LONG" else max(0.0, (e_p - fill_price) / e_p * 100.0)
+                if e_side == "LONG":
+                    exit_pk = max(0.0, (fill_price - e_p) / e_p * 100.0) if e_p > 0 else 0.0
+                else:
+                    exit_pk = max(0.0, (e_p - fill_price) / e_p * 100.0) if e_p > 0 else 0.0
+                highest_pk = max(float(active_open_trade.get("peak_gain_pct", 0.0) or 0.0), cur_peak_pct, exit_pk)
+                final_peak_pct = round(highest_pk, 2)
+
+                is_trail_exit = (exit_triggered == "STOP_LOSS") and (
+                    bool(active_open_trade.get("trailing_active"))
+                    or (e_side == "LONG" and sl >= e_p)
+                    or (e_side == "SHORT" and sl <= e_p)
+                )
+                save_exit_reason = "TRAILING_STOP" if is_trail_exit else exit_triggered
+
                 paper_db.close_active_trade(
                     trade_id_or_row_id=row_db_id,
                     exit_time=now_time_str,
                     exit_price=fill_price,
-                    exit_reason=exit_triggered,
+                    exit_reason=save_exit_reason,
                     gross_pnl=round(gross, 2),
                     charges=round_trip_charges,
-                    peak_gain_pct=round(peak_pct, 2),
+                    peak_gain_pct=final_peak_pct,
                 )
                 st.session_state.paper_last_exit_time = datetime.now()
 
@@ -1639,7 +2130,7 @@ def render_paper_trade_module():
                     st.session_state.paper_executing_live = False
                     st.toast(f"🔔 Strategy Square-off ({strategy_sq_time.strftime('%H:%M')}) triggered from Risk Parameters! Position closed.", icon="⏹️")
                 else:
-                    st.toast(f"⏹️ Trade exited via {exit_triggered} at ₹{fill_price:.2f}! Net P&L: ₹{gross - round_trip_charges:,.2f}", icon="⏹️")
+                    st.toast(f"⏹️ Trade exited via {save_exit_reason} at ₹{fill_price:.2f}! Net P&L: ₹{gross - round_trip_charges:,.2f}", icon="⏹️")
                 st.rerun()
 
     # Display Interactive Plotly Candlestick Chart (Current Date - strictly up to 15:30)
@@ -1750,6 +2241,7 @@ def render_paper_trade_module():
         with btn_c1:
             if st.button("⏹️ Force Square Off Active Trade Now", key="force_sq_off_btn", use_container_width=True):
                 now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                man_pk = max(float(active_open_trade.get("peak_gain_pct", 0.0) or 0.0), max(0.0, gain_pct))
                 paper_db.close_active_trade(
                     trade_id_or_row_id=active_open_trade.get("id"),
                     exit_time=now_ts,
@@ -1757,7 +2249,7 @@ def render_paper_trade_module():
                     exit_reason="MANUAL_SQUARE_OFF",
                     gross_pnl=round(unrealized_pnl, 2),
                     charges=20.0,
-                    peak_gain_pct=round(max(0.0, gain_pct), 2),
+                    peak_gain_pct=round(man_pk, 2),
                 )
                 st.toast(f"⏹️ Squared off Trade #{active_open_trade.get('trade_id')}!", icon="⏹️")
                 st.rerun()
@@ -1767,6 +2259,7 @@ def render_paper_trade_module():
                 sq_btn_label = f"⏹️ Auto Square-off Position (Past {strategy_sq_time.strftime('%H:%M')} Square-off Time)" if datetime.now().time() >= strategy_sq_time else "⏹️ Close Position (Market Closed at 15:30)"
                 if st.button(sq_btn_label, key="mkt_closed_sq_off_btn", type="primary", use_container_width=True):
                     exit_reason = "SQUARE_OFF" if datetime.now().time() >= strategy_sq_time else "MARKET_CLOSE_SQUARE_OFF"
+                    auto_pk = max(float(active_open_trade.get("peak_gain_pct", 0.0) or 0.0), max(0.0, gain_pct))
                     paper_db.close_active_trade(
                         trade_id_or_row_id=active_open_trade.get("id"),
                         exit_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1774,7 +2267,7 @@ def render_paper_trade_module():
                         exit_reason=exit_reason,
                         gross_pnl=round(unrealized_pnl, 2),
                         charges=20.0,
-                        peak_gain_pct=round(max(0.0, gain_pct), 2),
+                        peak_gain_pct=round(auto_pk, 2),
                     )
                     st.success(f"Position #{active_open_trade.get('trade_id')} squared off successfully!")
                     st.rerun()
@@ -1786,8 +2279,34 @@ def render_paper_trade_module():
         ch1, ch2, ch3 = st.columns(3)
         with ch1:
             st.subheader("Equity Curve")
-            eq = pd.concat([pd.Series([capital]), capital + real_trades.sort_values("id")["net_pnl"].cumsum()], ignore_index=True)
-            st.line_chart(eq.rename("Equity (₹)"))
+            time_col = "exit_time" if "exit_time" in real_trades.columns else ("entry_time" if "entry_time" in real_trades.columns else None)
+            if time_col is not None and not real_trades.empty:
+                sort_cols = [c for c in [time_col, "entry_time", "id"] if c in real_trades.columns]
+                trades_chrono = real_trades.sort_values(sort_cols, ascending=True).copy()
+                dt_series = pd.to_datetime(trades_chrono[time_col], errors="coerce")
+                cum_eq = capital + trades_chrono["net_pnl"].fillna(0.0).cumsum()
+
+                first_dt = pd.to_datetime(
+                    trades_chrono["entry_time"].iloc[0] if "entry_time" in trades_chrono.columns else dt_series.iloc[0],
+                    errors="coerce"
+                )
+                if pd.isna(first_dt):
+                    first_dt = dt_series.dropna().iloc[0] if not dt_series.dropna().empty else None
+
+                if first_dt is not None:
+                    start_dt = first_dt - pd.Timedelta(minutes=1)
+                    idx_times = [start_dt] + list(dt_series)
+                    eq_vals = [capital] + list(cum_eq.values)
+                else:
+                    idx_times = list(dt_series)
+                    eq_vals = list(cum_eq.values)
+
+                eq_df = pd.DataFrame({"Equity (₹)": eq_vals}, index=pd.to_datetime(idx_times))
+                eq_df = eq_df[~eq_df.index.duplicated(keep="last")]
+                st.line_chart(eq_df["Equity (₹)"])
+            else:
+                eq = pd.concat([pd.Series([capital]), capital + real_trades.sort_values("id")["net_pnl"].cumsum()], ignore_index=True)
+                st.line_chart(eq.rename("Equity (₹)"))
 
         with ch2:
             st.subheader("Daily Net P&L")
@@ -1981,15 +2500,52 @@ def render_paper_trade_module():
             df_trail["Margin used"] = (df_trail["quantity"] * df_trail["entry_price"]).round(2)
 
         # Peak gain calculation
-        if "peak_gain_pct" in df_trail.columns:
-            df_trail["peak_gain"] = df_trail.apply(
-                lambda r: f"{int(float(r['peak_gain_pct']) // 5) * 5}% (+{float(r['peak_gain_pct']):.1f}%)"
-                if float(r.get("peak_gain_pct", 0.0) or 0.0) >= 5.0
-                else f"0% (+{float(r.get('peak_gain_pct', 0.0) or 0.0):.1f}%)",
-                axis=1,
-            )
-        else:
-            df_trail["peak_gain"] = "0% (+0.0%)"
+        def resolve_trade_peak_gain_pct(r):
+            pk = float(r.get("peak_gain_pct", 0.0) or 0.0)
+            if pk > 0.0:
+                return pk
+            e_p = float(r.get("entry_price", 0.0) or 0.0)
+            x_p = float(r.get("exit_price", 0.0) or 0.0)
+            side = str(r.get("side", "LONG")).upper()
+            if e_p <= 0.0:
+                return 0.0
+
+            # 1. Check candles_df if available for this trade's duration
+            try:
+                e_ts = pd.to_datetime(r.get("entry_time"))
+                x_ts = pd.to_datetime(r.get("exit_time")) if (r.get("exit_time") and str(r.get("exit_time")).strip()) else pd.to_datetime(datetime.now())
+                if hasattr(e_ts, "tzinfo") and e_ts.tzinfo is not None:
+                    e_ts = e_ts.replace(tzinfo=None)
+                if hasattr(x_ts, "tzinfo") and x_ts.tzinfo is not None:
+                    x_ts = x_ts.replace(tzinfo=None)
+
+                if candles_df is not None and not candles_df.empty:
+                    c_ts = pd.to_datetime(candles_df["timestamp"])
+                    if c_ts.dt.tz is not None:
+                        c_ts = c_ts.dt.tz_localize(None)
+                    c_mask = (c_ts >= (e_ts - timedelta(minutes=1))) & (c_ts <= (x_ts + timedelta(minutes=1)))
+                    c_sub = candles_df.loc[c_mask]
+                    if not c_sub.empty:
+                        if side == "LONG":
+                            max_h = max(float(c_sub["high"].max()), x_p, e_p)
+                            return round(max(0.0, (max_h - e_p) / e_p * 100.0), 2)
+                        else:
+                            min_l = min(float(c_sub["low"].min()), x_p if x_p > 0 else e_p, e_p)
+                            return round(max(0.0, (e_p - min_l) / e_p * 100.0), 2)
+            except Exception:
+                pass
+
+            # 2. Check exit price if profitable
+            if side == "LONG":
+                return round(max(0.0, (x_p - e_p) / e_p * 100.0), 2) if x_p > 0 else 0.0
+            else:
+                return round(max(0.0, (e_p - x_p) / e_p * 100.0), 2) if x_p > 0 else 0.0
+
+        resolved_peaks = df_trail.apply(resolve_trade_peak_gain_pct, axis=1)
+        df_trail["peak_gain_pct"] = resolved_peaks
+        df_trail["peak_gain"] = df_trail["peak_gain_pct"].apply(
+            lambda pk: f"{int(float(pk) // 5) * 5}% (+{float(pk):.1f}%)" if float(pk) >= 5.0 else f"0% (+{float(pk):.1f}%)"
+        )
 
         # Slabs 5%, 10%, 15%, 20%, 25%, 30%
         slabs = [5, 10, 15, 20, 25, 30]
@@ -2018,12 +2574,41 @@ def render_paper_trade_module():
 
         df_trail["Display_ID"] = df_trail.apply(format_trade_id_display, axis=1)
 
+        # Calculate progressive Current Capital (Starting Capital + Cumulative Net P&L till date)
+        if not df_trail.empty and "net_pnl" in df_trail.columns:
+            sort_cols = [c for c in ["session_date", "entry_time", "id"] if c in df_trail.columns]
+            if sort_cols:
+                df_chrono = df_trail.sort_values(sort_cols, ascending=True)
+            else:
+                df_chrono = df_trail.sort_index(ascending=True)
+            running_cum_pnl = df_chrono["net_pnl"].fillna(0.0).cumsum()
+            df_trail.loc[df_chrono.index, "Current Capital"] = (capital + running_cum_pnl).round(2)
+        else:
+            df_trail["Current Capital"] = capital
+
+        # Compute 'day' and 'Nifty_Expiry'
+        from app.reporting.audit_trail_reporter import (
+            compute_trade_day_and_nifty_expiry,
+            get_oi_pulse_daily_summary,
+            get_studio_connection_timeline,
+        )
+        days_list = []
+        nifty_exp_list = []
+        for _, r_row in df_trail.iterrows():
+            d_val, exp_val = compute_trade_day_and_nifty_expiry(
+                r_row.get("entry_time"), session_date_val=r_row.get("session_date")
+            )
+            days_list.append(d_val)
+            nifty_exp_list.append(exp_val)
+        df_trail["day"] = days_list
+        df_trail["Nifty_Expiry"] = nifty_exp_list
+
         cols_wanted = [
-            "Display_ID", "Instrument", "Index-LTP", "Option Type", "side", "regime", "Calculated_Score", "session_date", "entry_time", "exit_time",
-            "quantity", "entry_price", "Margin used", "peak_gain",
+            "Display_ID", "Instrument", "Index-LTP", "day", "Nifty_Expiry", "session_date", "entry_time", "exit_time",
+            "quantity", "entry_price", "exit_price", "stop_loss", "target", "exit_reason",
+            "Margin used", "peak_gain", "gross_pnl", "charges", "net_pnl", "Current Capital", "status",
+            "Option Type", "side", "regime", "Calculated_Score",
             "5%", "10%", "15%", "20%", "25%", "30%",
-            "exit_price", "stop_loss", "target",
-            "exit_reason", "gross_pnl", "charges", "net_pnl", "status",
         ]
         display_cols = [c for c in cols_wanted if c in df_trail.columns]
 
@@ -2046,6 +2631,7 @@ def render_paper_trade_module():
             "gross_pnl": "₹{:+,.2f}",
             "charges": "₹{:.2f}",
             "net_pnl": "₹{:+,.2f}",
+            "Current Capital": "₹{:,.2f}",
             "Margin used": "₹{:,.2f}",
             "stop_loss": "₹{:.2f}",
             "target": "₹{:.2f}",
@@ -2059,13 +2645,25 @@ def render_paper_trade_module():
             hide_index=True,
             column_config={
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily paper trade run identifier mapped to Strategy Name"),
+                "day": st.column_config.TextColumn("day", help="Weekday name of trade entry (e.g. Monday, Tuesday...)"),
+                "Nifty_Expiry": st.column_config.TextColumn("Nifty_Expiry", help="NIFTY Expiry day indicator (yes/no). Weekly Tuesday expiry; if Tuesday is an exchange holiday, preponed to Monday."),
                 "Instrument": st.column_config.TextColumn("Instrument", help="Active constructed instrument / contract symbol (option chain name)"),
                 "Index-LTP": st.column_config.NumberColumn("Index-LTP", help="Underlying Index LTP from oi_strength table at trade entry (used to validate constructed option strike)", format="%.2f"),
                 "Option Type": st.column_config.TextColumn("Option Type", help="Option contract type: CE (Call) or PE (Put)"),
+                "Current Capital": st.column_config.NumberColumn(
+                    "Current Capital",
+                    help=f"Current Capital till date = Starting Capital (₹{capital:,.2f}) + Cumulative Net P&L",
+                    format="₹%.2f",
+                ),
                 "session_date": st.column_config.TextColumn("Session Date"),
                 "status": st.column_config.TextColumn("Status", help="ACTIVE (Open), CLOSED, or NO_TRADE"),
                 "Margin used": st.column_config.TextColumn("Margin used", help="Margin used per trade = Quantity × Entry Price"),
                 "peak_gain": st.column_config.TextColumn("peak_gain", help="Crossed profit slab reached before reversing to exit / Stop."),
+                "Current Capital": st.column_config.NumberColumn(
+                    "Current Capital",
+                    help=f"Current Capital till date = Starting Capital (₹{capital:,.2f}) + Cumulative Net P&L",
+                    format="₹%.2f",
+                ),
             },
         )
 
@@ -2161,11 +2759,112 @@ def render_paper_trade_module():
             hide_index=True,
             column_config={
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily paper trade run identifier mapped to Strategy Name"),
+                "day": st.column_config.TextColumn("day", help="Weekday name of trade entry (e.g. Monday, Tuesday...)"),
+                "Nifty_Expiry": st.column_config.TextColumn("Nifty_Expiry", help="NIFTY Expiry day indicator (yes/no). Weekly Tuesday expiry; if Tuesday is an exchange holiday, preponed to Monday."),
                 "Instrument": st.column_config.TextColumn("Instrument", help="Active constructed instrument / contract symbol (option chain name)"),
                 "Index-LTP": st.column_config.NumberColumn("Index-LTP", help="Underlying Index LTP from oi_strength table at trade entry (used to validate constructed option strike)", format="%.2f"),
                 "Option Type": st.column_config.TextColumn("Option Type", help="Option contract type: CE (Call) or PE (Put)"),
+                "Current Capital": st.column_config.NumberColumn(
+                    "Current Capital",
+                    help=f"Current Capital till date = Starting Capital (₹{capital:,.2f}) + Cumulative Net P&L",
+                    format="₹%.2f",
+                ),
             },
         )
+
+        # ==============================================================================
+        # 1. OI Pulse Daily Data Capture Report
+        # ==============================================================================
+        st.markdown("---")
+        st.subheader("📊 OI Pulse Daily Data Capture Report")
+        st.caption("Daily record counts captured in SQLite `oi_strength` database with weekday and NIFTY expiry day indicators.")
+
+        df_oi_summary_paper = get_oi_pulse_daily_summary(
+            db_path="data/backtest.db",
+            date_from=strat_from if strat_from else None,
+            date_to=strat_to if strat_to else None,
+        )
+
+        if not df_oi_summary_paper.empty:
+            col_oi1, col_oi2 = st.columns([3, 1])
+            with col_oi1:
+                st.caption(f"Showing **{len(df_oi_summary_paper)} trading day(s)** captured within strategy evaluation range.")
+            with col_oi2:
+                st.download_button(
+                    label="📥 Export OI Pulse Summary CSV",
+                    data=df_oi_summary_paper.to_csv(index=False).encode("utf-8"),
+                    file_name=f"oi_pulse_daily_summary_paper_{selected_strat}.csv",
+                    mime="text/csv",
+                    key="dl_oi_pulse_summary_paper",
+                    use_container_width=True,
+                )
+            st.dataframe(
+                df_oi_summary_paper,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Date": st.column_config.TextColumn("Date", help="Trading date (DD-MM-YYYY)"),
+                    "Day": st.column_config.TextColumn("Day", help="Weekday name"),
+                    "Nifty_Expiry": st.column_config.TextColumn(
+                        "Nifty_Expiry",
+                        help="NIFTY Expiry day indicator (yes/no). Tuesday normal weekly expiry; if Tuesday is NSE holiday, Monday is expiry.",
+                    ),
+                    "rows_captured": st.column_config.NumberColumn(
+                        "Rows Captured",
+                        help="Total discrete 1-minute OI pulse readings recorded for the date",
+                        format="%d",
+                    ),
+                    "start_time": st.column_config.TextColumn("First Time", help="Earliest timestamp recorded"),
+                    "end_time": st.column_config.TextColumn("Last Time", help="Latest timestamp recorded"),
+                },
+            )
+        else:
+            st.info("No OI Pulse data found for the selected date range.")
+
+        # ==============================================================================
+        # 2. Paper Studio Connection & Operational Status Timeline Report
+        # ==============================================================================
+        st.markdown("---")
+        st.subheader("📡 Paper Studio Connection & Operational Status Timeline")
+        st.caption("Historical & real-time log of when Paper Studio was in Standby, Connected, or Disconnected for this strategy.")
+
+        df_conn_timeline_paper = get_studio_connection_timeline(
+            strategy_name=selected_strat,
+            date_from=strat_from if strat_from else None,
+            date_to=strat_to if strat_to else None,
+            studio_type="Paper Studio",
+        )
+
+        if not df_conn_timeline_paper.empty:
+            col_c1, col_c2 = st.columns([3, 1])
+            with col_c1:
+                st.caption(f"Timeline intervals for strategy **`{selected_strat}`** ({len(df_conn_timeline_paper)} entries).")
+            with col_c2:
+                st.download_button(
+                    label="📥 Export Connection Status CSV",
+                    data=df_conn_timeline_paper.to_csv(index=False).encode("utf-8"),
+                    file_name=f"paper_studio_connection_timeline_{selected_strat}.csv",
+                    mime="text/csv",
+                    key="dl_paper_studio_connection_timeline",
+                    use_container_width=True,
+                )
+            st.dataframe(
+                df_conn_timeline_paper,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Date": st.column_config.TextColumn("Date"),
+                    "Studio": st.column_config.TextColumn("Studio"),
+                    "Strategy": st.column_config.TextColumn("Strategy"),
+                    "From": st.column_config.TextColumn("From", help="Start time of status"),
+                    "To": st.column_config.TextColumn("To", help="End time of status"),
+                    "Status": st.column_config.TextColumn("Status", help="STANDBY / CONNECTED / DISCONNECTED"),
+                    "Duration": st.column_config.TextColumn("Duration"),
+                    "Details": st.column_config.TextColumn("Activity Details"),
+                },
+            )
+        else:
+            st.info(f"No connection log entries found for strategy `{selected_strat}`.")
 
     else:
         st.info(f"No paper trades recorded yet for strategy `{selected_strat}` within the previous one month.")

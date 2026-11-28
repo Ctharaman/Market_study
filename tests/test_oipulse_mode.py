@@ -13,7 +13,9 @@ from app.strategy.custom_strategy import CustomStrategyConfig, calculate_custom_
 from app.strategy.oipulse_resolver import (
     calculate_oipulse_strike_and_type,
     calculate_option_price,
+    get_live_oipulse_status,
     get_oipulse_record_from_db,
+    is_nifty_expiry_day,
     resolve_nearest_expiry,
     resolve_nearest_expiry_date,
     resolve_oipulse_option,
@@ -223,3 +225,86 @@ def test_backtest_with_oipulse_mode():
     if not trades_oipulse.empty:
         for sym in trades_oipulse["symbol"]:
             assert "NIFTY" in sym
+
+
+def test_is_nifty_expiry_day_and_holiday_preponement():
+    """
+    Validates daily verification of whether today is NIFTY expiry day:
+    - 2026-11-23 is Monday, but tomorrow (2026-11-24 Guru Nanak Jayanti) is holiday.
+      Therefore, 2026-11-23 is recognized as the NIFTY Expiry Day.
+    - 2026-11-17 is regular Tuesday expiry -> True.
+    - 2026-11-18 is regular Wednesday -> False.
+    - 2026-11-16 is regular Monday (before Tue 17) -> False.
+    """
+    # Preponed expiry: Monday 2026-11-23
+    assert is_nifty_expiry_day(date(2026, 11, 23), "NIFTY") is True
+    # Regular Tuesday expiry
+    assert is_nifty_expiry_day(date(2026, 11, 17), "NIFTY") is True
+    # Regular Wednesday
+    assert is_nifty_expiry_day(date(2026, 11, 18), "NIFTY") is False
+    # Regular Monday (non-expiry)
+    assert is_nifty_expiry_day(date(2026, 11, 16), "NIFTY") is False
+
+
+def test_oipulse_strike_alignment_on_holiday_expiry():
+    """
+    Validates that on Expiry Day (including preponed Monday 2026-11-23),
+    OI Pulse uses Expiry Day adjustment (-100) instead of regular Monday adjustment (0).
+    LTP = 25410:
+    previous_bound = ((25410 - 1) // 50) * 50 + 1 = 25401
+    - On preponed expiry Monday (2026-11-23):
+      CE: 25401 + (-100) - 1 = 25300
+      PE: 25401 - (-100) - 1 = 25500
+    - On non-expiry Monday (2026-11-16):
+      CE: 25401 + 0 - 1 = 25400
+      PE: 25401 - 0 - 1 = 25400
+    """
+    # 1. On Expiry Day (Monday 2026-11-23)
+    strike_exp_ce, opt_exp_ce = calculate_oipulse_strike_and_type(
+        25410, "Monday", 65, underlying="NIFTY", candle_date=date(2026, 11, 23)
+    )
+    assert opt_exp_ce == "CE"
+    assert strike_exp_ce == 25300, f"Expected 25300 on expiry day, got {strike_exp_ce}"
+
+    strike_exp_pe, opt_exp_pe = calculate_oipulse_strike_and_type(
+        25410, "Monday", -65, underlying="NIFTY", candle_date=date(2026, 11, 23)
+    )
+    assert opt_exp_pe == "PE"
+    assert strike_exp_pe == 25500, f"Expected 25500 on expiry day, got {strike_exp_pe}"
+
+    # 2. On regular non-expiry Monday (2026-11-16)
+    strike_reg_ce, opt_reg_ce = calculate_oipulse_strike_and_type(
+        25410, "Monday", 65, underlying="NIFTY", candle_date=date(2026, 11, 16)
+    )
+    assert opt_reg_ce == "CE"
+    assert strike_reg_ce == 25400
+
+    strike_reg_pe, opt_reg_pe = calculate_oipulse_strike_and_type(
+        25410, "Monday", -65, underlying="NIFTY", candle_date=date(2026, 11, 16)
+    )
+    assert opt_reg_pe == "PE"
+    assert strike_reg_pe == 25400
+
+
+def test_resolve_oipulse_option_holiday_expiry_symbol():
+    """
+    Validates resolve_oipulse_option properly picks the trade contract for 2026-11-23.
+    """
+    res_ce = resolve_oipulse_option(
+        "NIFTY", datetime(2026, 11, 23, 10, 0, 0), live_ltp=25410.0, live_strength=65.0
+    )
+    assert res_ce["is_expiry_day"] is True
+    assert res_ce["option_type"] == "CE"
+    assert res_ce["strike"] == 25300
+    assert res_ce["expiry_code"] == "26NOV"
+    assert res_ce["resolved_symbol"] == "NIFTY26NOV25300CE"
+
+    res_pe = resolve_oipulse_option(
+        "NIFTY", datetime(2026, 11, 23, 10, 0, 0), live_ltp=25410.0, live_strength=-65.0
+    )
+    assert res_pe["is_expiry_day"] is True
+    assert res_pe["option_type"] == "PE"
+    assert res_pe["strike"] == 25500
+    assert res_pe["expiry_code"] == "26NOV"
+    assert res_pe["resolved_symbol"] == "NIFTY26NOV25500PE"
+

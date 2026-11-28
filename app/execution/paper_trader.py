@@ -119,9 +119,11 @@ class PaperTrader:
         order = self.broker.get_order_status(p["order_id"])
         if order.status == FILLED:
             decision, signal = p["decision"], p["signal"]
+            e_price = getattr(order, "avg_fill_price", None) or getattr(order, "price", None) or getattr(decision, "entry_price", None) or float(row["open"])
             self.open_trade = {
                 "entry_order_id": order.order_id, "exit_order_id": None, "exit_reason": None,
                 "exit_attempts": 0, "side": decision.side, "quantity": order.filled_quantity,
+                "entry_price": float(e_price),
                 "stop_loss": decision.stop_loss, "target": decision.target,
                 "signal": signal, "decision": decision, "signal_id": p["signal_id"],
                 "entry_time": row["timestamp"],
@@ -149,16 +151,57 @@ class PaperTrader:
         if t is None or t["exit_order_id"] is not None:
             return
         ts, reason = row["timestamp"], None
+        e_p = float(t.get("entry_price") or row["open"])
+        t["entry_price"] = e_p
+        if t["side"] == "LONG":
+            t["peak_price"] = max(t.get("peak_price", e_p), row["high"])
+            pk_pct = (t["peak_price"] - e_p) / e_p * 100.0 if e_p > 0 else 0.0
+            c_pct = (row["close"] - e_p) / e_p * 100.0 if e_p > 0 else 0.0
+            if pk_pct >= 25.0 or c_pct >= 25.0:
+                trail_15pct = round(e_p * 1.15, 2)
+                if trail_15pct > t["stop_loss"]:
+                    t["stop_loss"] = trail_15pct
+                    t["trailing_active"] = True
+            elif pk_pct >= 15.0 or c_pct >= 15.0:
+                trail_5pct = round(e_p * 1.05, 2)
+                if trail_5pct > t["stop_loss"]:
+                    t["stop_loss"] = trail_5pct
+                    t["trailing_active"] = True
+            elif pk_pct >= 10.0 or c_pct >= 10.0:
+                trail_0pct = round(e_p * 1.0, 2)
+                if trail_0pct > t["stop_loss"]:
+                    t["stop_loss"] = trail_0pct
+                    t["trailing_active"] = True
+        else:
+            t["trough_price"] = min(t.get("trough_price", e_p), row["low"])
+            pk_pct = (e_p - t["trough_price"]) / e_p * 100.0 if e_p > 0 else 0.0
+            c_pct = (e_p - row["close"]) / e_p * 100.0 if e_p > 0 else 0.0
+            if pk_pct >= 25.0 or c_pct >= 25.0:
+                trail_15pct = round(e_p * 0.85, 2)
+                if trail_15pct < t["stop_loss"]:
+                    t["stop_loss"] = trail_15pct
+                    t["trailing_active"] = True
+            elif pk_pct >= 15.0 or c_pct >= 15.0:
+                trail_5pct = round(e_p * 0.95, 2)
+                if trail_5pct < t["stop_loss"]:
+                    t["stop_loss"] = trail_5pct
+                    t["trailing_active"] = True
+            elif pk_pct >= 10.0 or c_pct >= 10.0:
+                trail_0pct = round(e_p * 1.0, 2)
+                if trail_0pct < t["stop_loss"]:
+                    t["stop_loss"] = trail_0pct
+                    t["trailing_active"] = True
+
         if self.risk.should_square_off(ts):
             reason = "SQUARE_OFF"
         elif t["side"] == "LONG":
             if row["low"] <= t["stop_loss"]:
-                reason = "STOP"
+                reason = "TRAILING_STOP" if (t.get("trailing_active") or t["stop_loss"] >= t["entry_price"]) else "STOP"
             elif row["high"] >= t["target"]:
                 reason = "TARGET"
         else:
             if row["high"] >= t["stop_loss"]:
-                reason = "STOP"
+                reason = "TRAILING_STOP" if (t.get("trailing_active") or t["stop_loss"] <= t["entry_price"]) else "STOP"
             elif row["low"] <= t["target"]:
                 reason = "TARGET"
         if reason is None:

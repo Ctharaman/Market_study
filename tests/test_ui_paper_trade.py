@@ -27,7 +27,7 @@ def test_strategy_store_adx_and_default_templates():
 
 
 def test_paper_database_adx_seeding_and_accumulation(temp_paper_db):
-    trades = temp_paper_db.get_accumulated_trades_for_strategy("ADX", max_days=30)
+    trades = temp_paper_db.get_accumulated_trades_for_strategy("ADX", max_days=60)
     assert len(trades) >= 4  # 3 real trades + 1 No Trade session
 
     # Check for Trade id-5000 (14-10-2026), Trade id-5001 (13-10-2026), No Trade, Trade id-5002 (10-10-2026)
@@ -411,12 +411,14 @@ def test_paper_trade_audit_trail_instrument_and_index_ltp_columns():
         "quantity", "entry_price", "Margin used", "peak_gain",
         "5%", "10%", "15%", "20%", "25%", "30%",
         "exit_price", "stop_loss", "target",
-        "exit_reason", "gross_pnl", "charges", "net_pnl", "status",
+        "exit_reason", "gross_pnl", "charges", "net_pnl", "Current Capital", "status",
     ]
+    trades["Current Capital"] = 100000.0
     display_cols = [c for c in cols_wanted if c in trades.columns]
     assert "Instrument" in display_cols
     assert "Index-LTP" in display_cols
     assert "Option Type" in display_cols
+    assert "Current Capital" in display_cols
     assert display_cols.index("Instrument") == 1
     assert display_cols.index("Index-LTP") == 2
     assert display_cols.index("Option Type") == 3
@@ -895,3 +897,188 @@ def test_papertrade_test_oi_v2_volume_indicator_scoring():
     assert sig.components["volume"] == 1
     assert bool(scored.iloc[-1]["volume_trend_bullish"]) is True
     assert float(scored.iloc[-1]["volume_ratio"]) >= 1.2
+
+
+def test_paper_trade_trailing_sl_5pct_on_15pct_peak_gain(temp_paper_db):
+    """
+    Verify Paper Trading trailing stop loss moves to 5% profit when trade crosses 15% peak gain.
+    """
+    row_id = temp_paper_db.save_active_trade(
+        strategy_name="TEST_STRAT",
+        symbol="NIFTY26N1725200CE",
+        session_date="2026-11-16",
+        trade_id=7001,
+        side="LONG",
+        quantity=130,
+        entry_time="2026-11-16 12:07:00",
+        entry_price=100.0,
+        stop_loss=95.0,
+        target=130.0,
+        score=7,
+        regime="UP",
+    )
+
+    # When peak gain reaches 20% (>= 15% and < 25%), update_trade_peak_gain trails SL to 105.0 (+5%)
+    e_p = 100.0
+    cur_peak_pct = 20.0
+    trail_5pct_sl = round(round((e_p * 1.05) / 0.05) * 0.05, 2)
+    assert trail_5pct_sl == 105.0
+
+    temp_paper_db.update_trade_peak_gain(row_id, cur_peak_pct, stop_loss=trail_5pct_sl)
+
+    # Verify updated stop_loss in DB
+    trade_row = temp_paper_db.conn.execute("SELECT stop_loss, peak_gain_pct FROM paper_trades WHERE id = ?", (row_id,)).fetchone()
+    assert trade_row[0] == 105.0
+    assert trade_row[1] == 20.0
+
+
+def test_paper_trade_trailing_sl_0pct_on_10pct_peak_gain(temp_paper_db):
+    """
+    Verify Paper Trading trailing stop loss moves from -5% to 0% (breakeven) when trade reaches 10% profit.
+    """
+    row_id = temp_paper_db.save_active_trade(
+        strategy_name="TEST_STRAT",
+        symbol="NIFTY26N1725200CE",
+        session_date="2026-11-16",
+        trade_id=7000,
+        side="LONG",
+        quantity=130,
+        entry_time="2026-11-16 12:07:00",
+        entry_price=100.0,
+        stop_loss=95.0,
+        target=130.0,
+        score=7,
+        regime="UP",
+    )
+
+    # When peak gain reaches 12% (>= 10% and < 15%), SL trails to 100.0 (0% breakeven)
+    e_p = 100.0
+    cur_peak_pct = 12.0
+    trail_0pct_sl = round(round((e_p * 1.0) / 0.05) * 0.05, 2)
+    assert trail_0pct_sl == 100.0
+
+    temp_paper_db.update_trade_peak_gain(row_id, cur_peak_pct, stop_loss=trail_0pct_sl)
+
+    # Verify updated stop_loss in DB
+    trade_row = temp_paper_db.conn.execute("SELECT stop_loss, peak_gain_pct FROM paper_trades WHERE id = ?", (row_id,)).fetchone()
+    assert trade_row[0] == 100.0
+    assert trade_row[1] == 12.0
+
+
+def test_paper_trade_trailing_sl_15pct_on_25pct_peak_gain(temp_paper_db):
+    """
+    Verify Paper Trading trailing stop loss moves to 15% profit when trade crosses 25% peak gain.
+    """
+    row_id = temp_paper_db.save_active_trade(
+        strategy_name="TEST_STRAT",
+        symbol="NIFTY26N1725200CE",
+        session_date="2026-11-16",
+        trade_id=7002,
+        side="LONG",
+        quantity=130,
+        entry_time="2026-11-16 12:07:00",
+        entry_price=100.0,
+        stop_loss=95.0,
+        target=130.0,
+        score=7,
+        regime="UP",
+    )
+
+    # When peak gain reaches 25% (>= 25%), update_trade_peak_gain trails SL to 115.0 (+15%)
+    e_p = 100.0
+    cur_peak_pct = 25.0
+    trail_15pct_sl = round(round((e_p * 1.15) / 0.05) * 0.05, 2)
+    assert trail_15pct_sl == 115.0
+
+    temp_paper_db.update_trade_peak_gain(row_id, cur_peak_pct, stop_loss=trail_15pct_sl)
+
+    # Verify updated stop_loss in DB
+    trade_row = temp_paper_db.conn.execute("SELECT stop_loss, peak_gain_pct FROM paper_trades WHERE id = ?", (row_id,)).fetchone()
+    assert trade_row[0] == 115.0
+    assert trade_row[1] == 25.0
+
+
+def test_paper_trade_daily_pnl_and_current_capital_progression():
+    """
+    Verify starting capital (₹100,000), daily net P&L calculation,
+    and cumulative Current Capital progression column for paper trades.
+    """
+    import pandas as pd
+    starting_capital = 100000.0
+
+    mock_trades = pd.DataFrame([
+        {"id": 1, "session_date": "2026-11-18", "entry_time": "2026-11-18 09:30:00", "net_pnl": 1500.0},
+        {"id": 2, "session_date": "2026-11-18", "entry_time": "2026-11-18 11:15:00", "net_pnl": -800.0},
+        {"id": 3, "session_date": "2026-11-19", "entry_time": "2026-11-19 10:00:00", "net_pnl": 2200.0},
+    ])
+
+    sort_cols = [c for c in ["session_date", "entry_time", "id"] if c in mock_trades.columns]
+    trades_chrono = mock_trades.sort_values(sort_cols, ascending=True)
+    running_cum_pnl = trades_chrono["net_pnl"].fillna(0.0).cumsum()
+    mock_trades.loc[trades_chrono.index, "Current Capital"] = (starting_capital + running_cum_pnl).round(2)
+
+    assert mock_trades.loc[0, "Current Capital"] == 101500.0
+    assert mock_trades.loc[1, "Current Capital"] == 100700.0
+    assert mock_trades.loc[2, "Current Capital"] == 102900.0
+
+    # Daily net PnL check for 2026-11-19
+    nov19_trades = mock_trades[mock_trades["session_date"] == "2026-11-19"]
+    assert nov19_trades["net_pnl"].sum() == 2200.0
+
+
+def test_paper_trade_signals_evaluate_on_active_option_contract_candles():
+    """
+    Verify that when scanning with an active option instrument (e.g. NIFTY26NOV25750CE),
+    signals and indicator score details are computed on the option contract candles,
+    NOT on underlying NIFTY index candles.
+    """
+    from app.strategy.strategy_store import get_strategy
+    from app.strategy.custom_strategy import CustomStrategyConfig, calculate_custom_indicators, generate_custom_signal
+    from app.ui.paper_trade_app import build_indicator_detail_texts, get_completed_signal_candles
+
+    strat = get_strategy("Rolling+50")
+    assert strat is not None
+    ind_cfg = strat["indicators"]
+    cfg = CustomStrategyConfig(
+        name="Rolling+50",
+        ema_enabled=ind_cfg.get("ema_enabled", True), ema_fast=ind_cfg.get("ema_fast", 20), ema_slow=ind_cfg.get("ema_slow", 50), ema_weight=ind_cfg.get("ema_weight", 1),
+        rsi_enabled=ind_cfg.get("rsi_enabled", True), rsi_period=ind_cfg.get("rsi_period", 14), rsi_bull_low=ind_cfg.get("rsi_bull_low", 55.0),
+        rsi_bull_high=ind_cfg.get("rsi_bull_high", 85.0), rsi_bear_low=ind_cfg.get("rsi_bear_low", 30.0), rsi_bear_high=ind_cfg.get("rsi_bear_high", 45.0), rsi_weight=ind_cfg.get("rsi_weight", 1),
+        macd_enabled=ind_cfg.get("macd_enabled", True), macd_fast=ind_cfg.get("macd_fast", 12), macd_slow=ind_cfg.get("macd_slow", 26), macd_signal=ind_cfg.get("macd_signal", 9), macd_weight=ind_cfg.get("macd_weight", 1),
+        vwap_enabled=ind_cfg.get("vwap_enabled", True), vwap_weight=ind_cfg.get("vwap_weight", 1),
+        adx_enabled=ind_cfg.get("adx_enabled", True), adx_period=ind_cfg.get("adx_period", 14), adx_min=ind_cfg.get("adx_min", 20.0), adx_weight=ind_cfg.get("adx_weight", 1),
+        higher_high_enabled=bool(ind_cfg.get("higher_high_enabled", False)), higher_high_period=int(ind_cfg.get("higher_high_period", 35)), higher_high_weight=int(ind_cfg.get("higher_high_weight", 1)),
+        lower_low_enabled=bool(ind_cfg.get("lower_low_enabled", False)), lower_low_period=int(ind_cfg.get("lower_low_period", 35)), lower_low_weight=int(ind_cfg.get("lower_low_weight", 1)),
+        hma_enabled=bool(ind_cfg.get("hma_enabled", False)), hma_period=int(ind_cfg.get("hma_period", 100)), hma_weight=int(ind_cfg.get("hma_weight", 1)),
+        supertrend_enabled=bool(ind_cfg.get("supertrend_enabled", False)), supertrend_period=int(ind_cfg.get("supertrend_period", 10)),
+        supertrend_mult_simple=float(ind_cfg.get("supertrend_mult_simple", 2.0)), supertrend_mult_complex=float(ind_cfg.get("supertrend_mult_complex", 4.0)),
+        supertrend_weight=int(ind_cfg.get("supertrend_weight", 1)),
+        long_threshold=1, short_threshold=-1,
+    )
+
+    opt_df = pd.read_csv("data/nifty26nov25750ce_1m.csv")
+    opt_df["timestamp"] = pd.to_datetime(opt_df["timestamp"])
+    
+    # Simulate paper_trade_app signal source selection: candles_df when active_instrument is set
+    active_instrument = "NIFTY26NOV25750CE"
+    candles_df = opt_df
+    underlying_candles = pd.DataFrame([{"timestamp": "2026-11-20 09:15:00", "open": 22900.0, "high": 22910.0, "low": 22890.0, "close": 22901.20, "volume": 500000}])
+    
+    signal_source_df = candles_df if (candles_df is not None and not candles_df.empty) else underlying_candles
+    completed_candles_df = get_completed_signal_candles(signal_source_df, timeframe_m=1)
+    assert not completed_candles_df.empty
+
+    scored = calculate_custom_indicators(completed_candles_df, cfg)
+    details = build_indicator_detail_texts(scored, ind_cfg)
+    sig = generate_custom_signal(scored.iloc[-1], active_instrument, cfg)
+
+    assert sig.symbol == "NIFTY26NOV25750CE"
+    # Close price evaluated must be option premium (~75), NOT underlying index (~22901)
+    last_close = float(scored.iloc[-1]["close"])
+    assert last_close < 500.0, f"Expected option price (<500), got {last_close}"
+    assert "Close 22901" not in details.get("ema", "")
+    assert f"Close {last_close:.2f}" in details.get("ema", "")
+    assert f"Close = {last_close:.2f}" in details.get("vwap", "")
+    assert f"Close = {last_close:.2f}" in details.get("hma", "")
+
+

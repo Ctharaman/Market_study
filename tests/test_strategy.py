@@ -110,3 +110,30 @@ def test_regime_sample_is_valid_and_row_count():
     raw = generate_regime_sample()
     assert len(raw) == 20 * 75
     validate_ohlcv(normalize_ohlcv(raw.drop(columns="regime")))
+
+
+def test_custom_indicators_warmup_no_nans_on_few_candles():
+    from app.strategy.custom_strategy import CustomStrategyConfig, calculate_custom_indicators
+    cfg = CustomStrategyConfig(
+        ema_enabled=True, ema_fast=20, ema_slow=50,
+        rsi_enabled=True, rsi_period=14,
+        macd_enabled=True, macd_fast=12, macd_slow=26, macd_signal=9,
+        vwap_enabled=True, adx_enabled=True, adx_period=14,
+    )
+    df = pd.DataFrame({
+        "timestamp": pd.date_range("2026-11-23 09:15", periods=12, freq="1min"),
+        "open": [100.0 + i for i in range(12)],
+        "high": [102.0 + i for i in range(12)],
+        "low": [99.0 + i for i in range(12)],
+        "close": [101.0 + i for i in range(12)],
+        "volume": [1000 + i * 10 for i in range(12)],
+    })
+    scored = calculate_custom_indicators(df, cfg)
+    last_row = scored.iloc[-1]
+    assert pd.notna(last_row["ema20"])
+    assert pd.notna(last_row["ema50"])
+    assert pd.notna(last_row["rsi14"])
+    assert pd.notna(last_row["macd"])
+    assert pd.notna(last_row["macd_signal"])
+    assert pd.notna(last_row["macd_hist"])
+    assert pd.notna(last_row["adx"])

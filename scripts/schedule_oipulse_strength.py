@@ -419,6 +419,18 @@ class OIPulseDriver:
                 continue
 
             try:
+                # Click 'Go' button to query the latest trending OI table row from OI Pulse
+                try:
+                    driver.execute_script("""
+                    var goBtn = Array.from(document.querySelectorAll('button')).find(function(b) {
+                        return b.innerText.trim() === 'Go';
+                    });
+                    if (goBtn) { goBtn.click(); }
+                    """)
+                    time.sleep(0.6)
+                except Exception:
+                    pass
+
                 res = driver.execute_script(js_extract)
                 if res and res.get("Date") and res.get("LTP") and res.get("Strength"):
                     return res

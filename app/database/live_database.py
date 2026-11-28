@@ -330,6 +330,8 @@ class LiveTradeDatabase:
         gateway: str = "KOTAK",
         session_id: Optional[int] = None,
         index_ltp: Optional[float] = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> int:
         """Persists a newly opened active live trade."""
         with self._get_connection() as conn:
@@ -364,6 +366,58 @@ class LiveTradeDatabase:
             )
             return cur.lastrowid
 
+    def update_trade_peak_gain(
+        self,
+        trade_id_or_row_id: Any,
+        peak_gain_pct: float,
+        stop_loss: Optional[float] = None,
+        target: Optional[float] = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        """Updates the running peak_gain_pct (and optional trailed stop loss and target) for a live trade."""
+        with self._get_connection() as conn:
+            if stop_loss is not None and target is not None:
+                conn.execute(
+                    """
+                    UPDATE live_trades
+                    SET peak_gain_pct = MAX(COALESCE(peak_gain_pct, 0.0), ?),
+                        stop_loss = ?,
+                        target = ?
+                    WHERE id = ? OR trade_id = ?
+                    """,
+                    (float(peak_gain_pct), float(stop_loss), float(target), trade_id_or_row_id, trade_id_or_row_id),
+                )
+            elif stop_loss is not None:
+                conn.execute(
+                    """
+                    UPDATE live_trades
+                    SET peak_gain_pct = MAX(COALESCE(peak_gain_pct, 0.0), ?),
+                        stop_loss = ?
+                    WHERE id = ? OR trade_id = ?
+                    """,
+                    (float(peak_gain_pct), float(stop_loss), trade_id_or_row_id, trade_id_or_row_id),
+                )
+            elif target is not None:
+                conn.execute(
+                    """
+                    UPDATE live_trades
+                    SET peak_gain_pct = MAX(COALESCE(peak_gain_pct, 0.0), ?),
+                        target = ?
+                    WHERE id = ? OR trade_id = ?
+                    """,
+                    (float(peak_gain_pct), float(target), trade_id_or_row_id, trade_id_or_row_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE live_trades
+                    SET peak_gain_pct = MAX(COALESCE(peak_gain_pct, 0.0), ?)
+                    WHERE id = ? OR trade_id = ?
+                    """,
+                    (float(peak_gain_pct), trade_id_or_row_id, trade_id_or_row_id),
+                )
+
     def close_active_trade(
         self,
         trade_id_or_row_id: Any,
@@ -373,6 +427,8 @@ class LiveTradeDatabase:
         gross_pnl: float,
         charges: float = 20.0,
         peak_gain_pct: float = 0.0,
+        *args: Any,
+        **kwargs: Any,
     ) -> None:
         """Closes an active live trade with realized prices, exit reason, and P&L."""
         net_pnl = gross_pnl - charges
@@ -433,6 +489,8 @@ class LiveTradeDatabase:
         max_days: int = 30,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> List[Dict[str, Any]]:
         """
         Retrieves all live trades for the strategy within the date range or previous one month (max_days).
@@ -508,6 +566,27 @@ class LiveTradeDatabase:
                 reverse=True,
             )
             return trade_rows
+
+    def get_recent_trades(
+        self,
+        strategy_name: Optional[str] = None,
+        symbol: Optional[str] = None,
+        max_days: int = 30,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> List[Dict[str, Any]]:
+        """Unified alias for get_accumulated_trades_for_strategy."""
+        return self.get_accumulated_trades_for_strategy(
+            strategy_name=strategy_name or "",
+            symbol=symbol,
+            max_days=max_days,
+            start_date=start_date,
+            end_date=end_date,
+            *args,
+            **kwargs,
+        )
 
     def get_executed_dates_for_strategy(
         self,

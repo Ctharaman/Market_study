@@ -48,15 +48,32 @@ from app.strategy.oipulse_resolver import (
     calculate_option_price,
     get_live_oipulse_status,
     get_or_fetch_active_option_candles,
+    is_nifty_expiry_day,
     parse_oipulse_contract_symbol,
     resolve_nearest_expiry_date,
     resolve_oipulse_option,
     validate_oipulse_contract_symbol,
 )
+from app.notification.whatsapp_notifier import (
+    get_whatsapp_config,
+    send_emergency_square_off_alert,
+    send_test_whatsapp_alert,
+    send_trade_entry_alert,
+    send_trade_exit_alert,
+    send_trade_modification_alert,
+    send_active_trade_periodic_update,
+    send_live_trade_connected_alert,
+    send_live_trade_disconnected_alert,
+    send_standby_summary_alert,
+    get_terminal_state,
+    update_terminal_state,
+    format_duration,
+)
 from app.ui.paper_trade_app import (
     build_indicator_detail_texts,
     build_score_details_html,
     get_completed_signal_candles,
+    render_html_block,
     should_evaluate_signal_bar_close,
 )
 
@@ -107,23 +124,36 @@ def render_live_trade_module():
     import app.strategy.custom_strategy as _cs_mod
     import app.strategy.oipulse_resolver as _oir_mod
     import app.gateways.kotak_gateway as _kg_mod
+    import app.gateways.angel_gateway as _ag_mod
     import app.gateways.gateway_factory as _gf_mod
-    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261102_v10":
+    import app.ui.paper_trade_app as _pt_mod
+    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261125_v7":
         importlib.reload(_vol_mod)
         importlib.reload(_hma_mod)
         importlib.reload(_cs_mod)
-        _cs_mod._VOL_FIX_VERSION = "20261102_v10"
+        _cs_mod._VOL_FIX_VERSION = "20261125_v7"
         importlib.reload(_oir_mod)
         importlib.reload(_kg_mod)
+        importlib.reload(_ag_mod)
+        importlib.reload(_gf_mod)
+        importlib.reload(_pt_mod)
         _gf_mod.KotakGateway = _kg_mod.KotakGateway
-        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
-    elif not hasattr(_kg_mod.KotakGateway, "_resolve_symbol_token"):
-        importlib.reload(_kg_mod)
-        _gf_mod.KotakGateway = _kg_mod.KotakGateway
-        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
-    elif "KOTAK" in _gf_mod._GATEWAY_INSTANCES and not hasattr(_gf_mod._GATEWAY_INSTANCES["KOTAK"], "_resolve_symbol_token"):
-        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
-    gw = get_gateway("KOTAK")
+        _gf_mod.AngelOneGateway = _ag_mod.AngelOneGateway
+        _gf_mod._GATEWAY_INSTANCES.clear()
+
+    env_default = os.getenv("DEFAULT_BROKER", "").upper()
+    if "ANGEL" in env_default:
+        default_broker_label = "🔴 Angel One SmartAPI"
+    elif "UPSTOX" in env_default:
+        default_broker_label = "🟢 Upstox Pro v2"
+    else:
+        default_broker_label = "🔵 Kotak Neo Live API"
+    selected_broker_label = st.session_state.get("live_selected_broker", default_broker_label)
+    broker_key = "KOTAK" if "KOTAK" in selected_broker_label.upper() else ("ANGELONE" if "ANGEL" in selected_broker_label.upper() else "UPSTOX")
+    gw = get_gateway(broker_key)
+    is_live_running = st.session_state.get("live_kotak_executing", False)
+    # Synchronize live order routing: When live execution is active, route all orders to live Broker API
+    gw.live_order_routing = bool(is_live_running)
 
     # ---------------- Custom CSS ----------------
     st.markdown("""
@@ -166,7 +196,7 @@ def render_live_trade_module():
 
     # ---------------- 1. Sidebar Navigation Panel ----------------
     st.sidebar.title("⚡ Live Trading Terminal")
-    st.sidebar.caption("Kotak Neo Live Algorithmic Execution Terminal")
+    st.sidebar.caption(f"{gw.get_connection_info().get('gateway', 'Broker API')} Algorithmic Execution Terminal")
 
     st.sidebar.markdown("### 🎯 Strategy Filter")
     saved_strats = list_strategy_names()
@@ -176,7 +206,7 @@ def render_live_trade_module():
         all_strats = ["ADX", "EMA_RSI_MACD_Balanced"]
 
     if "live_selected_strategy" not in st.session_state or st.session_state.live_selected_strategy not in all_strats:
-        st.session_state.live_selected_strategy = "ADX" if "ADX" in all_strats else all_strats[0]
+        st.session_state.live_selected_strategy = "Rolling+50" if "Rolling+50" in all_strats else ("ADX" if "ADX" in all_strats else all_strats[0])
 
     selected_strat = st.sidebar.selectbox(
         "Strategy Name",
@@ -191,20 +221,262 @@ def render_live_trade_module():
         st.rerun()
 
     st.sidebar.markdown("---")
-    st.sidebar.markdown("### 🔵 Kotak Neo Live Broker")
-    gw_info = gw.get_connection_info()
-    if gw_info.get("connected"):
-        st.sidebar.success(f"**Kotak Neo API**: Connected & Ready ({gw_info.get('latency_ms', 38)}ms)")
-    else:
-        st.sidebar.warning("**Kotak Neo API**: Session Ready / Sandbox Mode")
+    st.sidebar.markdown("### 🏦 Broker Gateway")
+    supported_brokers = ["🔵 Kotak Neo Live API", "🔴 Angel One SmartAPI", "🟢 Upstox Pro v2"]
+    current_idx = 0
+    for idx, b_name in enumerate(supported_brokers):
+        if (broker_key == "KOTAK" and "KOTAK" in b_name) or (broker_key == "ANGELONE" and "ANGEL" in b_name) or (broker_key == "UPSTOX" and "UPSTOX" in b_name):
+            current_idx = idx
+            break
 
-    if st.sidebar.button("🔐 Re-authenticate Kotak 2FA", use_container_width=True, help="Refreshes 2FA TOTP session token with Kotak Neo"):
+    chosen_broker = st.sidebar.selectbox(
+        "Select Broker Gateway",
+        supported_brokers,
+        index=current_idx,
+        key="live_broker_choice_select",
+        help="Choose the live execution broker. Strategy indicators, OI Pulse strike resolver, risk checks, and trade logs run identically on all brokers.",
+    )
+    if chosen_broker != selected_broker_label:
+        st.session_state.live_selected_broker = chosen_broker
+        st.rerun()
+
+    gw_info = gw.get_connection_info()
+    gw_display_name = gw_info.get("gateway", "Broker API")
+    broker_bal = None
+    if gw.is_connected():
+        try:
+            broker_bal = gw.get_balance()
+        except Exception as ex:
+            logger.debug("Failed to query %s live balance: %s", gw_display_name, ex)
+
+    if gw_info.get("connected"):
+        margin_preview = f" (Margin: ₹{broker_bal.available_margin:,.0f})" if broker_bal and broker_bal.available_margin > 0 else ""
+        st.sidebar.success(f"**{gw_display_name}**: Connected & Ready ({gw_info.get('latency_ms', 32)}ms{margin_preview})")
+        if broker_bal and broker_bal.available_margin > 0:
+            st.sidebar.caption(f"💰 **Broker Margin**: ₹{broker_bal.available_margin:,.2f} | **Total**: ₹{broker_bal.total_capital:,.2f}")
+    else:
+        st.sidebar.warning(f"**{gw_display_name}**: Session Ready / Sandbox Mode")
+
+    is_broker_active = bool(gw.is_connected() or gw_info.get("connected"))
+    if is_live_running:
+        prev_broker_stat = st.session_state.get("live_prev_broker_stat")
+        last_disc_alert = float(st.session_state.get("last_wa_broker_disconnect_ts", 0.0) or 0.0)
+        curr_now_sec = _time.time()
+        if prev_broker_stat is True and not is_broker_active and (curr_now_sec - last_disc_alert >= 300.0):
+            send_live_trade_disconnected_alert(
+                gateway=gw_display_name,
+                strategy=selected_strat,
+                disconnected_time=datetime.now().strftime("%H:%M:%S"),
+                reason="Broker API connection dropped or session token invalidated",
+                phone=st.session_state.get("wa_phone"),
+                api_key=st.session_state.get("wa_apikey"),
+                provider=st.session_state.get("wa_prov"),
+            )
+            st.session_state["last_wa_broker_disconnect_ts"] = curr_now_sec
+        st.session_state.live_prev_broker_stat = is_broker_active
+
+    if is_live_running and getattr(gw, "live_order_routing", False):
+        st.sidebar.success(f"🟢 **Live Order Routing**: ACTIVE (Real {gw_display_name} Orders)")
+    else:
+        st.sidebar.info(f"⚪ **Live Order Routing**: STANDBY (Routes to {gw_display_name} upon Execution)")
+
+    if st.sidebar.button(f"🔐 Re-authenticate {gw.gateway_name} 2FA", use_container_width=True, help=f"Refreshes 2FA TOTP session token with {gw_display_name}"):
         with st.sidebar:
-            with st.spinner("Connecting to Kotak Neo 2FA..."):
+            with st.spinner(f"Connecting to {gw_display_name} 2FA..."):
                 if gw.login():
-                    st.success("✅ Kotak Neo Authenticated & Session Token Active!")
+                    st.success(f"✅ {gw_display_name} Authenticated & Session Token Active!")
                 else:
-                    st.error("❌ 2FA Login failed. Verify credentials in .env")
+                    st.error(f"❌ 2FA Login failed. Verify {gw.gateway_name} credentials in .env")
+
+    # Dynamic product choices based on broker
+    if broker_key == "ANGELONE":
+        prod_options = [
+            "BO (ROBO Single Bracket Order - All 3 in 1: Entry, SL, Target)",
+            "CF (Carry Forward - Regular Order)",
+            "INTRADAY (MIS)",
+        ]
+        curr_gw_prod = getattr(gw, "default_product", "BO")
+        def_idx = 0 if curr_gw_prod == "BO" else (1 if curr_gw_prod == "CARRYFORWARD" else 2)
+        prod_sel = st.sidebar.selectbox(
+            "🏷️ Angel One Order Mode / Product",
+            prod_options,
+            index=def_idx,
+            help="Select 'BO (ROBO Single Bracket Order)' to submit Entry, Stop Loss, and Target together in 1 single order, with dynamic trailing SL and milestone target modification.",
+        )
+        if "BO" in prod_sel or "ROBO" in prod_sel:
+            product_choice = "BO"
+        elif "INTRADAY" in prod_sel:
+            product_choice = "INTRADAY"
+        else:
+            product_choice = "CARRYFORWARD"
+    else:
+        prod_options = ["NRML", "MIS"]
+        prod_sel = st.sidebar.selectbox(
+            f"🏷️ {gw.gateway_name} Product Type",
+            prod_options,
+            index=0,
+            help=f"{gw.gateway_name} product type. 'NRML' is recommended for F&O contracts to avoid intraday margin/square-off constraints and RMS rejections. 'MIS' is Intraday.",
+        )
+        product_choice = prod_sel
+    gw.default_product = product_choice
+
+    # Load strategy configuration
+    strat_def = get_strategy(selected_strat) or {}
+    ind_cfg = strat_def.get("indicators", {})
+    risk_cfg = strat_def.get("risk", {})
+    cost_cfg = strat_def.get("cost", {})
+    inst_cfg = strat_def.get("instrument", {})
+
+    with st.sidebar.expander("💼 Account Capital Settings", expanded=False):
+        cap_val = float(risk_cfg.get("capital", 100_000.0) or 100_000.0)
+        custom_cap = st.number_input(
+            "Starting Capital (₹)",
+            min_value=1000.0,
+            max_value=10_000_000.0,
+            value=cap_val,
+            step=10000.0,
+            key="live_strat_capital_input",
+            help="Starting capital for Day-1 baseline calculations.",
+        )
+        if custom_cap != cap_val:
+            risk_cfg["capital"] = custom_cap
+            save_strategy(selected_strat, ind_cfg, risk_cfg, cost_cfg, instrument=inst_cfg)
+            st.rerun()
+        if broker_bal and broker_bal.available_margin > 0:
+            if st.button(f"🔄 Sync with {gw_display_name} Margin", use_container_width=True, help=f"Set Starting Capital to {gw_display_name} available margin: ₹{broker_bal.available_margin:,.2f}"):
+                risk_cfg["capital"] = float(broker_bal.available_margin)
+                save_strategy(selected_strat, ind_cfg, risk_cfg, cost_cfg, instrument=inst_cfg)
+                st.rerun()
+
+    # WhatsApp Alerts Section in Sidebar
+    wa_cfg = get_whatsapp_config()
+    with st.sidebar.expander("📱 WhatsApp Trade Alerts", expanded=False):
+        wa_enabled = st.checkbox(
+            "Enable WhatsApp Alerts",
+            value=st.session_state.get("wa_enabled", wa_cfg.get("enabled", True)),
+            key="wa_enabled_chk",
+            help="Sends instant WhatsApp alerts on trade entry, targets, stop-loss, and emergency exits.",
+        )
+        st.session_state.wa_enabled = wa_enabled
+        wa_phone = st.text_input(
+            "WhatsApp Recipient Phone",
+            value=st.session_state.get("wa_phone", wa_cfg.get("phone", "+919884123987")),
+            key="wa_phone_inp",
+            help="Mobile number in international format, e.g. +919884123987",
+        )
+        st.session_state.wa_phone = wa_phone
+
+        wa_method_opts = [
+            "💻 WhatsApp Desktop App (Local PC - No API Key)",
+            "🌐 CallMeBot (Background Cloud API)",
+            "⚡ Twilio / Webhook",
+        ]
+        curr_prov = wa_cfg.get("provider", "local_desktop")
+        def_idx = 0 if "local" in curr_prov or "desktop" in curr_prov else (1 if "callmebot" in curr_prov else 2)
+        wa_method = st.selectbox(
+            "Alert Delivery Method",
+            wa_method_opts,
+            index=def_idx,
+            key="wa_delivery_method_sel",
+            help="Select 'WhatsApp Desktop App' to send directly through the WhatsApp application running on this laptop without any API key.",
+        )
+        if "Desktop" in wa_method:
+            wa_prov = "local_desktop"
+            st.caption("🟢 **Direct Desktop Mode:** Uses your running WhatsApp app on this laptop. No API key needed!")
+            wa_apikey = ""
+        elif "CallMeBot" in wa_method:
+            wa_prov = "callmebot"
+            wa_apikey = st.text_input(
+                "CallMeBot API Key",
+                value=st.session_state.get("wa_apikey", wa_cfg.get("api_key", "")),
+                type="password",
+                key="wa_apikey_inp",
+                help="Free CallMeBot API Key. Send 'I allow callmebot to send me messages' to +34 941 12 11 20 on WhatsApp.",
+            )
+            if not wa_apikey:
+                st.caption("ℹ️ Send `I allow callmebot to send me messages` to **+34 941 12 11 20** on WhatsApp to get your key.")
+        else:
+            wa_prov = "twilio"
+            wa_apikey = ""
+
+        st.session_state.wa_prov = wa_prov
+        st.session_state.wa_apikey = wa_apikey
+
+        if st.button("🧪 Send Test WhatsApp Alert", use_container_width=True, key="btn_test_whatsapp"):
+            with st.spinner(f"Dispatching test alert via {wa_method.split('(')[0]}..."):
+                t_res = send_test_whatsapp_alert(phone=wa_phone, api_key=wa_apikey, provider=wa_prov)
+                if t_res.get("success"):
+                    st.success(f"✅ Test alert sent to {wa_phone} via {wa_prov}!")
+                elif t_res.get("reason") == "missing_api_key":
+                    st.warning("⚠️ Enter your CallMeBot API Key or select 'WhatsApp Desktop App'.")
+                else:
+                    st.error(f"❌ Test failed: {t_res.get('error', t_res)}")
+
+        if st.button("📊 Send Standby / Session Report", use_container_width=True, key="btn_wa_standby_report"):
+            term_state = get_terminal_state()
+            now_dt = datetime.now()
+            c_state = term_state.get("connection_state", "STANDBY" if not is_live_running else "CONNECTED")
+            if c_state == "STANDBY" or not is_live_running:
+                s_iso = term_state.get("standby_start_time")
+                if s_iso:
+                    try:
+                        s_dt = datetime.fromisoformat(s_iso)
+                        s_from = s_dt.strftime("%H:%M:%S")
+                        s_to = now_dt.strftime("%H:%M:%S")
+                        dur = format_duration((now_dt - s_dt).total_seconds())
+                    except Exception:
+                        s_from = "Session Stop"
+                        s_to = now_dt.strftime("%H:%M:%S")
+                        dur = "Ongoing"
+                else:
+                    s_from = "Terminal Start"
+                    s_to = now_dt.strftime("%H:%M:%S")
+                    dur = "Ongoing"
+                with st.spinner("Dispatching Standby Report to WhatsApp..."):
+                    sb_res = send_standby_summary_alert(
+                        gateway=gw_display_name,
+                        strategy=selected_strat,
+                        standby_from=s_from,
+                        standby_to=s_to,
+                        duration_str=dur,
+                        status="Standby Mode (Awaiting Live Trade execution)",
+                        phone=wa_phone,
+                        api_key=wa_apikey,
+                        provider=wa_prov,
+                    )
+                    if sb_res.get("success"):
+                        st.success(f"✅ Standby Report sent to {wa_phone}!")
+                    else:
+                        st.error(f"❌ Failed: {sb_res.get('error', sb_res)}")
+            else:
+                c_iso = term_state.get("connected_start_time")
+                if c_iso:
+                    try:
+                        c_dt = datetime.fromisoformat(c_iso)
+                        c_from = c_dt.strftime("%H:%M:%S")
+                        dur = format_duration((now_dt - c_dt).total_seconds())
+                    except Exception:
+                        c_from = st.session_state.get("live_kotak_start_time", "Unknown")
+                        dur = "Active"
+                else:
+                    c_from = st.session_state.get("live_kotak_start_time", "Unknown")
+                    dur = "Active"
+                with st.spinner("Dispatching Live Status to WhatsApp..."):
+                    sb_res = send_standby_summary_alert(
+                        gateway=gw_display_name,
+                        strategy=selected_strat,
+                        standby_from=c_from,
+                        standby_to=now_dt.strftime("%H:%M:%S"),
+                        duration_str=dur,
+                        status="🟢 CONNECTED (Live Order Routing ACTIVE)",
+                        phone=wa_phone,
+                        api_key=wa_apikey,
+                        provider=wa_prov,
+                    )
+                    if sb_res.get("success"):
+                        st.success(f"✅ Live Status Report sent to {wa_phone}!")
+                    else:
+                        st.error(f"❌ Failed: {sb_res.get('error', sb_res)}")
 
     st.sidebar.markdown("---")
     with st.sidebar.expander("⚠️ Danger Zone", expanded=False):
@@ -215,20 +487,13 @@ def render_live_trade_module():
             st.rerun()
 
     # ---------------- 2. Main Page: Cloned PaperTrade Results View ----------------
-    # Load strategy configuration
-    strat_def = get_strategy(selected_strat) or {}
-    ind_cfg = strat_def.get("indicators", {})
-    risk_cfg = strat_def.get("risk", {})
-    cost_cfg = strat_def.get("cost", {})
-    inst_cfg = strat_def.get("instrument", {})
-
-    capital = float(risk_cfg.get("capital", 100_000.0))
+    capital = float(risk_cfg.get("capital", 100_000.0) or 100_000.0)
     strategy_sq_time = parse_time_param(risk_cfg.get("square_off_time"), time(15, 15))
     strategy_entry_start = parse_time_param(risk_cfg.get("entry_start"), time(9, 20))
     strategy_entry_end = parse_time_param(risk_cfg.get("entry_end"), time(15, 0))
 
-    # Fetch accumulated live trades for this strategy within previous 1 month
-    accumulated_trades_list = live_db.get_accumulated_trades_for_strategy(selected_strat, max_days=30)
+    # Fetch accumulated live trades for this strategy (start_date="2026-01-01" captures all strategy executions till date)
+    accumulated_trades_list = live_db.get_accumulated_trades_for_strategy(selected_strat, start_date="2026-01-01")
     trades = pd.DataFrame(accumulated_trades_list) if accumulated_trades_list else pd.DataFrame()
 
     active_open_trade = None
@@ -236,12 +501,41 @@ def render_live_trade_module():
         open_rows = trades[trades["status"] == "ACTIVE"]
         if not open_rows.empty:
             active_open_trade = open_rows.iloc[0].to_dict()
+            # If in Kotak Live mode, reconcile open position with broker
+            if getattr(gw, "live_order_routing", False):
+                try:
+                    open_broker_positions = gw.get_positions()
+                    active_sym = str(active_open_trade.get("symbol", ""))
+                    angel_target = gw.to_angel_symbol(active_sym) if hasattr(gw, "to_angel_symbol") else active_sym
+                    broker_has_pos = any((p.symbol == active_sym or p.symbol == angel_target) and p.quantity != 0 for p in open_broker_positions)
+                    if not broker_has_pos:
+                        # Position was closed outside the terminal (Kotak Web / mobile app)
+                        cur_exit_p = gw.get_ltp(active_sym) or float(active_open_trade.get("entry_price", 0.0))
+                        e_p = float(active_open_trade.get("entry_price", cur_exit_p))
+                        q = int(active_open_trade.get("quantity", 65))
+                        sd = active_open_trade.get("side", "LONG")
+                        grs = (cur_exit_p - e_p) * q if sd == "LONG" else (e_p - cur_exit_p) * q
+                        live_db.close_active_trade(
+                            trade_id_or_row_id=active_open_trade["id"],
+                            exit_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            exit_price=cur_exit_p,
+                            exit_reason="MANUAL_SQUARE_OFF",
+                            gross_pnl=round(grs, 2),
+                            charges=20.0,
+                            peak_gain_pct=0.0,
+                        )
+                        st.session_state.live_last_exit_time = datetime.now()
+                        active_open_trade = None
+                        accumulated_trades_list = live_db.get_accumulated_trades_for_strategy(selected_strat, start_date=strat_from)
+                        trades = pd.DataFrame(accumulated_trades_list) if accumulated_trades_list else pd.DataFrame()
+                except Exception as _sync_err:
+                    logger.debug("Live broker position sync note: %s", _sync_err)
 
     # Resolve active instrument
     fo_mode = inst_cfg.get("fo_mode", "Normal Mode")
     underlying_name = str(inst_cfg.get("underlying") or "NIFTY").strip()
-    ce_strength = float(inst_cfg.get("ce_strength", 50.0))
-    pe_strength = float(inst_cfg.get("pe_strength", -50.0))
+    ce_strength = float(inst_cfg.get("ce_strength", 20.0))
+    pe_strength = float(inst_cfg.get("pe_strength", -20.0))
     oi_status = get_live_oipulse_status(underlying=underlying_name, ce_strength=ce_strength, pe_strength=pe_strength)
 
     # 10-Step Lifecycle:
@@ -296,7 +590,7 @@ def render_live_trade_module():
             st.header(f"Results: {selected_strat} ({underlying_name} Option Chain — Standby)")
     else:
         st.header(f"Results: {selected_strat} ({active_instrument})")
-    st.caption(f"Strategy: `{selected_strat}` | Period: {one_month_ago_str} to {today_str} | Live Kotak Trade Engine{tsl_info} | Square-off Time: **{strategy_sq_time.strftime('%H:%M')} IST**")
+    st.caption(f"Strategy: `{selected_strat}` | Period: {one_month_ago_str} to {today_str} | Live {gw_display_name} Engine{tsl_info} | Square-off Time: **{strategy_sq_time.strftime('%H:%M')} IST**")
 
     # Notice
     st.warning("⚠️ **Notice:** Past results do not predict future results. Changing parameters after seeing results turns this data into in-sample data.")
@@ -359,6 +653,78 @@ def render_live_trade_module():
     else:
         sh_str = "N/A"
 
+    starting_capital = float(risk_cfg.get("capital", 100_000.0) or 100_000.0)
+
+    # Calculate live open position unrealized P&L if an active trade is open
+    open_pnl = 0.0
+    if active_open_trade is not None:
+        act_entry_p = float(active_open_trade.get("entry_price", 0.0) or 0.0)
+        act_qty = int(active_open_trade.get("quantity", 0) or 0)
+        act_side = str(active_open_trade.get("side", "LONG")).upper()
+        act_sym = str(active_open_trade.get("symbol", ""))
+        act_ltp = float(gw.get_ltp(act_sym) or act_entry_p) if (gw.is_connected() and act_sym) else act_entry_p
+        if act_entry_p > 0 and act_qty > 0:
+            if "LONG" in act_side or "BUY" in act_side:
+                open_pnl = (act_ltp - act_entry_p) * act_qty
+            else:
+                open_pnl = (act_entry_p - act_ltp) * act_qty
+
+    total_net_pnl = net_pnl + open_pnl
+    current_capital = starting_capital + total_net_pnl
+    return_pct = (total_net_pnl / starting_capital * 100.0) if starting_capital > 0 else 0.0
+
+    # Calculate Daily Net P&L for today / current trading session
+    today_iso = str(date.today())
+    trade_dates = real_trades["session_date"].astype(str) if not real_trades.empty and "session_date" in real_trades.columns else (
+        real_trades["entry_time"].astype(str).str[:10] if not real_trades.empty and "entry_time" in real_trades.columns else pd.Series(dtype=str)
+    )
+    if not trade_dates.empty and (trade_dates == today_iso).any():
+        active_day_str = today_iso
+        daily_label = f"Daily Net P&L ({active_day_str})"
+    elif not trade_dates.empty and trade_dates.dropna().nunique() > 0:
+        active_day_str = str(trade_dates.dropna().max())
+        daily_label = f"Daily Net P&L ({active_day_str})"
+    else:
+        active_day_str = today_iso
+        daily_label = "Daily Net P&L (Today)"
+
+    daily_trades = real_trades[trade_dates == active_day_str] if not real_trades.empty and not trade_dates.empty else pd.DataFrame()
+    daily_net_pnl = (float(daily_trades["net_pnl"].sum()) if not daily_trades.empty and "net_pnl" in daily_trades.columns else 0.0) + (open_pnl if active_day_str == today_iso else 0.0)
+    daily_trades_count = len(daily_trades) + (1 if active_open_trade is not None and active_day_str == today_iso else 0)
+    effective_cap_for_daily = current_capital if current_capital > 0 else starting_capital
+    daily_return_pct = (daily_net_pnl / effective_cap_for_daily * 100.0) if effective_cap_for_daily > 0 else 0.0
+
+    # Top Capital & Daily Performance Overview (Starting Capital: ₹100,000 baseline)
+    st.markdown("##### 💼 Account Capital & Daily Performance")
+    cap_c1, cap_c2, cap_c3, cap_c4 = st.columns(4)
+    cap_c1.metric(
+        "Starting Capital",
+        f"₹{starting_capital:,.2f}",
+        help="Starting capital as of Day-1 (January 1, 2026 baseline: ₹1,00,000)",
+    )
+    cap_mult = max(1, int(current_capital // (starting_capital if starting_capital > 0 else 100_000.0)))
+    broker_note = f" • {gw_display_name} Margin: ₹{broker_bal.available_margin:,.0f}" if broker_bal and broker_bal.available_margin > 0 else ""
+    cap_c2.metric(
+        "Current Capital",
+        f"₹{current_capital:,.2f}",
+        delta=f"{total_net_pnl:+,.2f} ({return_pct:+.2f}%) • {cap_mult}x Sizing{broker_note}",
+        help=f"Current Capital = Starting Capital (₹{starting_capital:,.0f}) + Cumulative Net P&L (₹{total_net_pnl:+,.2f}). Active Sizing Multiplier: {cap_mult}x (Risk/Trade: ₹{1000*cap_mult:,.0f}, Daily Loss Limit: ₹{2000*cap_mult:,.0f})",
+    )
+    cap_c3.metric(
+        daily_label,
+        f"₹{daily_net_pnl:+,.2f}",
+        delta=f"{daily_return_pct:+.2f}% on capital ({daily_trades_count} trades)" if daily_trades_count > 0 else "0 trades today",
+        help=f"Realized daily net profit and loss for {active_day_str} ({daily_return_pct:+.2f}% on Current Capital ₹{effective_cap_for_daily:,.2f})",
+    )
+    open_pnl_str = f" (Open MTM: ₹{open_pnl:+,.2f})" if active_open_trade is not None and abs(open_pnl) > 0 else ""
+    cap_c4.metric(
+        "Cumulative Net P&L",
+        f"₹{total_net_pnl:+,.2f}",
+        delta=f"{num_trades} total trades{open_pnl_str}",
+        help="Total net profit and loss accumulated across all strategy executions till date (including live open position MTM)",
+    )
+    st.markdown("---")
+
     # KPI Metrics Row 1
     k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric("Trades", num_trades)
@@ -416,10 +782,10 @@ def render_live_trade_module():
     st.caption(f"🎯 **Trade Levels:** Fixed Target = **{tgt_val}%** | Fixed Stoploss = **{sl_val}%**{tsl_disp} | Side = **{side_val}**{short_lot_disp}{snooze_disp}")
 
     # ==============================================================================
-    # SECTION: Current Date Live Trade (Kotak Neo Live Engine)
+    # SECTION: Current Date Live Trade (Live Broker Engine)
     # ==============================================================================
     st.markdown("---")
-    st.subheader("🔴 Current Date Live Trade (Kotak Neo Live Engine)")
+    st.subheader(f"🔴 Current Date Live Trade ({gw_display_name} Engine)")
 
     # Check date settings against current date
     date_is_current = (strat_from == today_str and strat_to == today_str)
@@ -428,7 +794,30 @@ def render_live_trade_module():
 
     pt_col1, pt_col2, pt_col3 = st.columns([3, 2, 2])
     with pt_col1:
-        st.markdown(f"**Active Instrument:** `{active_instrument}` &nbsp;|&nbsp; **Gateway:** `🔵 Kotak Neo Live API`")
+        if fo_mode == "OIPulse Mode":
+            is_exp_active = bool(oi_status.get("is_expiry_day"))
+            exp_badge = (
+                f" &nbsp;|&nbsp; <span style='background-color:#7f1d1d; color:#fca5a5; padding:2px 8px; border-radius:4px; font-weight:700;'>"
+                f"{oi_status.get('expiry_tag', '🔥 Expiry Day')} (Adjustment: -100)</span>"
+                if is_exp_active else ""
+            )
+            if oi_status.get("has_active_instrument") and active_instrument:
+                opt_typ = oi_status.get("option_type", "")
+                stk = oi_status.get("strike", "")
+                exp_d = oi_status.get("expiry_display", "")
+                str_str = oi_status.get("strength_str", "0%")
+                st.markdown(
+                    f"**Underlying:** `{underlying_name}` &nbsp;|&nbsp; "
+                    f"**Active Contract:** <span style='background-color:#1e3a5f; color:#38bdf8; padding:2px 8px; border-radius:4px; font-weight:600;'>{active_instrument}</span> &nbsp;|&nbsp; "
+                    f"**Strike:** `{stk}` &nbsp;|&nbsp; **Option:** `{opt_typ}` &nbsp;|&nbsp; **Expiry:** `{exp_d}`{exp_badge} &nbsp;|&nbsp; "
+                    f"**OI Strength:** <span style='color:{'#00e676' if 'CE' in opt_typ else '#ff5252'}; font-weight:700;'>{str_str}</span>",
+                    unsafe_allow_html=True
+                )
+            else:
+                inst_badge = f"*Standby* (Neutral OI Strength: `{oi_status.get('strength_str', '0%')}` &bull; Waiting for >{ce_strength:.0f}% or <{pe_strength:.0f}%){exp_badge}"
+                st.markdown(f"**Underlying:** `{underlying_name}` &nbsp;|&nbsp; **Constructed Active Instrument:** {inst_badge} &nbsp;|&nbsp; **Mode:** `OIPulse Mode`", unsafe_allow_html=True)
+        else:
+            st.markdown(f"**Active Instrument:** `{active_instrument}` &nbsp;|&nbsp; **Gateway:** `{selected_broker_label}`")
         st.caption(f"Strategy Dates: **{strat_from}** to **{strat_to}** | Today's Date: **{today_str}**")
     with pt_col2:
         date_badge = "🟢 Strategy Dates Validated (Current Date)" if date_is_current else "🔴 Date Mismatch (Update to Current Date)"
@@ -447,6 +836,17 @@ def render_live_trade_module():
 
     exec_col1, exec_col2, exec_col3 = st.columns([2, 3, 2])
     is_live_running = st.session_state.get("live_kotak_executing", False)
+    gw.live_order_routing = bool(is_live_running)
+
+    # Initialize terminal standby state on startup if absent
+    term_state = get_terminal_state()
+    if not term_state.get("standby_start_time") and not is_live_running:
+        update_terminal_state({
+            "connection_state": "STANDBY",
+            "standby_start_time": datetime.now().isoformat(),
+            "last_gateway": broker_key,
+            "last_strategy": selected_strat,
+        })
 
     with exec_col1:
         if not is_live_running:
@@ -469,27 +869,107 @@ def render_live_trade_module():
                         "Live trade execution cannot be started past square-off time."
                     )
                 else:
+                    with st.spinner(f"Verifying {gw_display_name} Live Broker session..."):
+                        if not gw.ensure_authenticated():
+                            gw.login()
+                    now_dt = datetime.now()
+                    term_state = get_terminal_state()
+                    sb_start_iso = term_state.get("standby_start_time")
+                    sb_from = None
+                    sb_to = None
+                    sb_dur = None
+                    if sb_start_iso:
+                        try:
+                            s_dt = datetime.fromisoformat(sb_start_iso)
+                            sb_from = s_dt.strftime("%H:%M:%S")
+                            sb_to = now_dt.strftime("%H:%M:%S")
+                            sb_dur = format_duration((now_dt - s_dt).total_seconds())
+                        except Exception:
+                            pass
+
+                    update_terminal_state({
+                        "connection_state": "CONNECTED",
+                        "connected_start_time": now_dt.isoformat(),
+                        "standby_start_time": None,
+                        "last_gateway": broker_key,
+                        "last_strategy": selected_strat,
+                    })
+
+                    send_live_trade_connected_alert(
+                        gateway=gw_display_name,
+                        strategy=selected_strat,
+                        connected_time=now_dt.strftime("%H:%M:%S"),
+                        standby_from=sb_from,
+                        standby_to=sb_to,
+                        standby_duration_str=sb_dur,
+                        phone=st.session_state.get("wa_phone"),
+                        api_key=st.session_state.get("wa_apikey"),
+                        provider=st.session_state.get("wa_prov"),
+                    )
+
                     st.session_state.live_kotak_executing = True
-                    st.session_state.live_kotak_start_time = datetime.now().strftime("%H:%M:%S")
+                    st.session_state.live_kotak_start_time = now_dt.strftime("%H:%M:%S")
+                    gw.live_order_routing = True
                     st.rerun()
         else:
             if st.button("⏹️ Stop Live Trade Session", type="secondary", use_container_width=True, key="btn_stop_kotak_live"):
+                now_dt = datetime.now()
+                term_state = get_terminal_state()
+                conn_start_iso = term_state.get("connected_start_time")
+                sess_from = None
+                sess_to = None
+                sess_dur = None
+                if conn_start_iso:
+                    try:
+                        c_dt = datetime.fromisoformat(conn_start_iso)
+                        sess_from = c_dt.strftime("%H:%M:%S")
+                        sess_to = now_dt.strftime("%H:%M:%S")
+                        sess_dur = format_duration((now_dt - c_dt).total_seconds())
+                    except Exception:
+                        pass
+
+                update_terminal_state({
+                    "connection_state": "STANDBY",
+                    "connected_start_time": None,
+                    "standby_start_time": now_dt.isoformat(),
+                    "last_gateway": broker_key,
+                    "last_strategy": selected_strat,
+                })
+
+                send_live_trade_disconnected_alert(
+                    gateway=gw_display_name,
+                    strategy=selected_strat,
+                    disconnected_time=now_dt.strftime("%H:%M:%S"),
+                    session_from=sess_from,
+                    session_to=sess_to,
+                    session_duration_str=sess_dur,
+                    standby_started=now_dt.strftime("%H:%M:%S"),
+                    reason="User manually stopped live session",
+                    phone=st.session_state.get("wa_phone"),
+                    api_key=st.session_state.get("wa_apikey"),
+                    provider=st.session_state.get("wa_prov"),
+                )
+
                 st.session_state.live_kotak_executing = False
+                gw.live_order_routing = False
                 st.rerun()
 
     with exec_col2:
         if is_live_running:
+            exp_text = " | **🔥 Expiry Mode (-100)**" if oi_status.get("is_expiry_day") else ""
             st.info(
-                f"⚡ **Kotak Live Trade Active:** Watching **{active_instrument}** with **Kotak Neo Live Priority** | "
-                f"Auto-refresh: **2 seconds** | Session Started: **{st.session_state.get('live_kotak_start_time', '')}**"
+                f"⚡ **{gw.gateway_name} Live Trade Active (REAL BROKER ORDERS):** Watching **{active_instrument}** | "
+                f"Live Order Routing: **ENABLED**{exp_text} | Auto-refresh: **2 seconds** | Session Started: **{st.session_state.get('live_kotak_start_time', '')}**"
             )
         else:
-            st.caption("Engine in Standby. Click **Execute Live Trade** during market hours (09:15 to 15:30 IST) to engage consensus signal scanner and live bracket order placement.")
+            exp_hint = " | **🔥 Today is NIFTY Expiry Day (Holiday Preponed: Expiry Mode -100)**" if oi_status.get("is_expiry_day") else ""
+            st.caption(f"Engine in Standby. Click **Execute Live Trade** during market hours (09:15 to 15:30 IST) to engage consensus signal scanner and live {gw_display_name} orders.{exp_hint}")
 
     with exec_col3:
         # Emergency Square Off Button
-        if st.button("🚨 EMERGENCY SQUARE OFF", type="secondary", help="Immediately squares off all Kotak live positions via broker API", use_container_width=True, key="btn_emergency_sqoff_live"):
-            with st.spinner("Triggering Emergency Square Off to Kotak Neo Live API..."):
+        if st.button("🚨 EMERGENCY SQUARE OFF", type="secondary", help=f"Immediately squares off all {gw_display_name} live positions via broker API", use_container_width=True, key="btn_emergency_sqoff_live"):
+            with st.spinner(f"Triggering Emergency Square Off to {gw_display_name}..."):
+                gw.live_order_routing = True
                 now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 sq_resp = gw.emergency_square_off_all()
 
@@ -511,7 +991,16 @@ def render_live_trade_module():
                             charges=20.0,
                             peak_gain_pct=round(max(0.0, (ltp - ep) / ep * 100.0) if ep > 0 else 0.0, 2),
                         )
-                st.toast("🚨 Kotak Live Emergency Square Off executed successfully!", icon="🚨")
+                        st.session_state.live_last_exit_time = datetime.now()
+                send_emergency_square_off_alert(
+                    gateway=gw_display_name,
+                    strategy=selected_strat,
+                    details=f"{sq_resp.get('count', 0)} position(s) squared off via Emergency Button",
+                    phone=st.session_state.get("wa_phone"),
+                    api_key=st.session_state.get("wa_apikey"),
+                    provider=st.session_state.get("wa_prov"),
+                )
+                st.toast(f"🚨 {gw_display_name} Emergency Square Off executed successfully!", icon="🚨")
                 st.success(f"Emergency Square Off Triggered: {sq_resp.get('count', 0)} position(s) closed.")
                 st.rerun()
 
@@ -524,16 +1013,31 @@ def render_live_trade_module():
     )
 
     # Fetch underlying intraday candles from Kotak gateway or local fallbacks
-    underlying_candles = pd.DataFrame()
-    if underlying_name not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTY 50"):
-        underlying_candles = gw.fetch_historical_candles(
-            symbol=underlying_name,
-            instrument_key=inst_cfg.get("instrument_key", ""),
-            timeframe_minutes=timeframe_m,
-            start_date=today,
-            end_date=today,
-        )
-    # No historical CSV fallback in live/paper trading
+    underlying_candles = gw.fetch_historical_candles(
+        symbol=underlying_name,
+        instrument_key=inst_cfg.get("instrument_key", ""),
+        timeframe_minutes=timeframe_m,
+        start_date=today,
+        end_date=today,
+    )
+    if underlying_candles is None or underlying_candles.empty:
+        for fb in [
+            f"data/{underlying_name.lower()}_spot_{timeframe_m}m.csv",
+            f"data/{underlying_name.lower()}_spot_1m.csv",
+            f"data/{underlying_name.lower()}_{timeframe_m}m.csv",
+            f"data/{underlying_name.lower()}_5m.csv",
+            "data/nifty_spot_1m.csv",
+            "data/nifty_5m.csv",
+            "data/nifty_1m.csv",
+        ]:
+            if os.path.exists(fb):
+                try:
+                    df_fb = pd.read_csv(fb)
+                    if not df_fb.empty and "timestamp" in df_fb.columns:
+                        underlying_candles = df_fb
+                        break
+                except Exception:
+                    pass
 
     if underlying_candles is not None and not underlying_candles.empty:
         underlying_candles["timestamp"] = pd.to_datetime(underlying_candles["timestamp"])
@@ -614,20 +1118,39 @@ def render_live_trade_module():
     m_col1, m_col2, m_col3, m_col4 = st.columns(4)
     if active_instrument:
         m_col1.metric("Option Tick (LTP)", f"₹{live_ltp:,.2f}", f"Contract: {active_instrument}")
-    else:
-        m_col1.metric("Underlying LTP", f"₹{live_ltp:,.2f}", f"OI Strength: {oi_status.get('strength_str', '0%')}")
-    if candles_df is not None and not candles_df.empty:
-        c_high = float(candles_df["high"].max())
-        c_low = float(candles_df["low"].min())
-        day_high_val = max(c_high, q_high, live_ltp) if q_high > 0 else max(c_high, live_ltp)
-        day_low_val = min(c_low, q_low, live_ltp) if q_low > 0 else min(c_low, live_ltp)
+        if q_high > 0 and q_low > 0:
+            opt_c_high = float(candles_df["high"].max()) if (has_real_opt_candles and candles_df is not None and not candles_df.empty) else q_high
+            opt_c_low = float(candles_df["low"].min()) if (has_real_opt_candles and candles_df is not None and not candles_df.empty) else q_low
+            day_high_val = max(opt_c_high, q_high, live_ltp)
+            day_low_val = min(opt_c_low, q_low, live_ltp)
+        elif has_real_opt_candles and candles_df is not None and not candles_df.empty:
+            day_high_val = max(float(candles_df["high"].max()), live_ltp)
+            day_low_val = min(float(candles_df["low"].min()), live_ltp)
+        else:
+            day_high_val = live_ltp
+            day_low_val = live_ltp
+        c_count = len(candles_df) if (has_real_opt_candles and candles_df is not None) else 0
         m_col2.metric("Day High", f"₹{day_high_val:,.2f}")
         m_col3.metric("Day Low", f"₹{day_low_val:,.2f}")
-        m_col4.metric("Candles Today", f"{len(candles_df)} bars ({timeframe_m}m, capped @ 15:30)")
-    elif q_high > 0 and q_low > 0:
-        m_col2.metric("Day High", f"₹{max(q_high, live_ltp):,.2f}")
-        m_col3.metric("Day Low", f"₹{min(q_low, live_ltp):,.2f}")
-        m_col4.metric("Candles Today", f"0 bars ({timeframe_m}m, capped @ 15:30)")
+        m_col4.metric("Candles Today", f"{c_count} bars ({timeframe_m}m, capped @ 15:30)")
+    else:
+        m_col1.metric("Underlying LTP", f"₹{live_ltp:,.2f}", f"OI Strength: {oi_status.get('strength_str', '0%')}")
+        if candles_df is not None and not candles_df.empty:
+            c_high = float(candles_df["high"].max())
+            c_low = float(candles_df["low"].min())
+            day_high_val = max(c_high, q_high, live_ltp) if q_high > 0 else max(c_high, live_ltp)
+            day_low_val = min(c_low, q_low, live_ltp) if q_low > 0 else min(c_low, live_ltp)
+            m_col2.metric("Day High", f"₹{day_high_val:,.2f}")
+            m_col3.metric("Day Low", f"₹{day_low_val:,.2f}")
+            m_col4.metric("Candles Today", f"{len(candles_df)} bars ({timeframe_m}m, capped @ 15:30)")
+        elif q_high > 0 and q_low > 0:
+            m_col2.metric("Day High", f"₹{max(q_high, live_ltp):,.2f}")
+            m_col3.metric("Day Low", f"₹{min(q_low, live_ltp):,.2f}")
+            m_col4.metric("Candles Today", f"0 bars ({timeframe_m}m, capped @ 15:30)")
+        else:
+            m_col2.metric("Day High", f"₹{live_ltp:,.2f}")
+            m_col3.metric("Day Low", f"₹{live_ltp:,.2f}")
+            m_col4.metric("Candles Today", "0 bars")
 
     # Evaluate Strategy Consensus on Candles
     custom_cfg = CustomStrategyConfig(
@@ -657,7 +1180,8 @@ def render_live_trade_module():
     latest_signal = "HOLD"
     latest_components: Dict[str, int] = {}
     scored_candles = pd.DataFrame()
-    completed_candles_df = get_completed_signal_candles(candles_df, timeframe_m=timeframe_m)
+    signal_source_df = candles_df if (candles_df is not None and not candles_df.empty) else underlying_candles
+    completed_candles_df = get_completed_signal_candles(signal_source_df, timeframe_m=timeframe_m)
     if completed_candles_df is not None and not completed_candles_df.empty:
         scored_candles = _cs_mod.calculate_custom_indicators(completed_candles_df, custom_cfg)
         if not scored_candles.empty:
@@ -672,64 +1196,132 @@ def render_live_trade_module():
             latest_signal = str(latest_sig_obj.signal)
             latest_components = latest_sig_obj.components or (all_comp[-1] if all_comp else {})
 
-    # Constant Display of Both Trigger & Signal Bar Check Sections during active live session
+    # Constant Display of Both Trigger & Signal Bar Check Sections during active live session and standby
+    now_dt = datetime.now()
+    tf_val = max(1, timeframe_m)
+    seconds_past_hour = now_dt.minute * 60 + now_dt.second
+    tf_seconds = tf_val * 60
+    next_boundary_sec = ((seconds_past_hour // tf_seconds) + 1) * tf_seconds
+    next_candle_dt = now_dt.replace(minute=0, second=0, microsecond=0) + timedelta(seconds=next_boundary_sec)
+    rem_seconds = max(0, int((next_candle_dt - now_dt).total_seconds()))
+    next_check_str = next_candle_dt.strftime("%H:%M:%S")
+
+    if completed_candles_df is not None and not completed_candles_df.empty:
+        last_candle_row = completed_candles_df.iloc[-1]
+        last_bar_dt = pd.to_datetime(last_candle_row["timestamp"])
+        last_bar_str = last_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
+        bar_closed_at_str = (last_bar_dt + timedelta(minutes=tf_val)).strftime("%H:%M:%S")
+    else:
+        last_bar_dt = now_dt - timedelta(minutes=tf_val)
+        last_bar_str = last_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
+        bar_closed_at_str = now_dt.strftime("%H:%M:%S")
+
+    if latest_signal == "LONG":
+        sig_disp = "LONG"
+        sig_color = "#00e676"
+    elif latest_signal == "SHORT":
+        sig_disp = "SHORT"
+        sig_color = "#ff5252"
+    else:
+        sig_disp = "HOLD"
+        sig_color = "#ffd600"
+
+    # ---------------- Trade Cooldown / Snooze Period Check ----------------
+    snooze_min = int(risk_cfg.get("snooze_minutes", 0) or ind_cfg.get("snooze_minutes", 0) or 5)
+    last_exit_dt = st.session_state.get("live_last_exit_time")
+    if not last_exit_dt and not real_trades.empty and "exit_time" in real_trades.columns:
+        valid_exits = real_trades[real_trades["exit_time"].notna()]["exit_time"]
+        if not valid_exits.empty:
+            try:
+                last_exit_dt = pd.to_datetime(valid_exits.iloc[-1])
+            except Exception:
+                pass
+
+    snooze_active = False
+    cooldown_str = None
+    if snooze_min > 0 and last_exit_dt is not None:
+        try:
+            now_curr = datetime.now()
+            if hasattr(last_exit_dt, "tzinfo") and last_exit_dt.tzinfo is not None:
+                last_exit_dt = last_exit_dt.tz_localize(None)
+            elapsed_sec = (now_curr - last_exit_dt).total_seconds()
+            if 0 <= elapsed_sec < snooze_min * 60:
+                snooze_active = True
+                rem_sec = int(snooze_min * 60 - elapsed_sec)
+                rem_m, rem_s = divmod(rem_sec, 60)
+                cooldown_str = f"{rem_m:02d}m {rem_s:02d}s"
+        except Exception as _sn_err:
+            logger.debug("Live snooze cooldown calculation error: %s", _sn_err)
+
     if is_live_running:
-        now_dt = datetime.now()
-        tf_val = max(1, timeframe_m)
-        seconds_past_hour = now_dt.minute * 60 + now_dt.second
-        tf_seconds = tf_val * 60
-        next_boundary_sec = ((seconds_past_hour // tf_seconds) + 1) * tf_seconds
-        next_candle_dt = now_dt.replace(minute=0, second=0, microsecond=0) + timedelta(seconds=next_boundary_sec)
-        rem_seconds = max(0, int((next_candle_dt - now_dt).total_seconds()))
-        next_check_str = next_candle_dt.strftime("%H:%M:%S")
-
-        if completed_candles_df is not None and not completed_candles_df.empty:
-            last_candle_row = completed_candles_df.iloc[-1]
-            last_bar_dt = pd.to_datetime(last_candle_row["timestamp"])
-            last_bar_str = last_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
-            bar_closed_at_str = (last_bar_dt + timedelta(minutes=tf_val)).strftime("%H:%M:%S")
-        else:
-            last_bar_dt = now_dt - timedelta(minutes=tf_val)
-            last_bar_str = last_bar_dt.strftime("%Y-%m-%d %H:%M:%S")
-            bar_closed_at_str = now_dt.strftime("%H:%M:%S")
-
-        if latest_signal == "LONG":
-            sig_disp = "LONG"
-            sig_color = "#00e676"
-        elif latest_signal == "SHORT":
-            sig_disp = "SHORT"
-            sig_color = "#ff5252"
-        else:
-            sig_disp = "HOLD"
-            sig_color = "#ffd600"
-
-        st.markdown(f"""
+        cooldown_pill = f"""<span style="background: rgba(234, 179, 8, 0.2); color: #eab308; border: 1px solid #eab308; padding: 2px 8px; border-radius: 4px; font-weight: 600; margin-left: 10px;">⏸️ 5m SNOOZE ACTIVE: {cooldown_str}</span>""" if (snooze_active and cooldown_str and active_open_trade is None) else ""
+        render_html_block(f"""
         <div style="background: rgba(33, 150, 243, 0.12); border: 1px solid #2196f3; border-radius: 8px; padding: 10px 16px; margin-top: 10px; margin-bottom: 6px; font-size: 0.95rem;">
-            <b style="color: #64b5f6;">⏱️ CANDLE CLOSE TRIGGER ACTIVE:</b> Next signal check at <b>{next_check_str}</b> (<b>{rem_seconds}s remaining</b>) on <b>{tf_val}m candle close</b>.
+            <b style="color: #64b5f6;">⏱️ CANDLE CLOSE TRIGGER ACTIVE:</b> Next signal check at <b>{next_check_str}</b> (<b>{rem_seconds}s remaining</b>) on <b>{tf_val}m candle close</b>.{cooldown_pill}
         </div>
         <div style="background: rgba(0, 230, 118, 0.08); border: 1px solid rgba(0, 230, 118, 0.35); border-radius: 8px; padding: 10px 16px; margin-bottom: 12px; font-size: 0.95rem;">
             <b style="color: #00e676;">📊 Signal bar close check</b> &nbsp;➔&nbsp; Last Signal Bar: <b>{last_bar_str}</b> (Closed at <b>{bar_closed_at_str}</b>) &nbsp;|&nbsp; Signal: <b style="color: {sig_color};">{sig_disp}</b> &nbsp;|&nbsp; Score: <b>{latest_score}</b> &nbsp;|&nbsp; <i>Continuous 2s LTP, chart & exit monitoring active.</i>
         </div>
-        """, unsafe_allow_html=True)
+        """)
 
-        # Section: Score details of Signal Bar Close
-        score_details_card = build_score_details_html(
-            strategy_name=selected_strat,
-            indicator_scores=latest_components,
-            ind_cfg=ind_cfg,
-            latest_score=latest_score,
-            bar_closed_at_str=bar_closed_at_str,
-            long_th=long_th,
-            short_th=short_th,
-            indicator_details=build_indicator_detail_texts(scored_candles, ind_cfg),
-        )
-        st.markdown(score_details_card, unsafe_allow_html=True)
+    # Section: Score details of Signal Bar Close
+    score_details_card = build_score_details_html(
+        strategy_name=selected_strat,
+        indicator_scores=latest_components,
+        ind_cfg=ind_cfg,
+        latest_score=latest_score,
+        bar_closed_at_str=bar_closed_at_str,
+        long_th=long_th,
+        short_th=short_th,
+        indicator_details=build_indicator_detail_texts(scored_candles, ind_cfg),
+    )
+    render_html_block(score_details_card)
 
     # If live running, check market hours and strategy square-off time; if past square-off or market closed, auto square off and stop
     if is_live_running:
         now_time = datetime.now().time()
         if now_time >= strategy_sq_time or not is_mkt_open:
+            now_dt = datetime.now()
+            term_state = get_terminal_state()
+            conn_start_iso = term_state.get("connected_start_time")
+            sess_from = None
+            sess_to = None
+            sess_dur = None
+            if conn_start_iso:
+                try:
+                    c_dt = datetime.fromisoformat(conn_start_iso)
+                    sess_from = c_dt.strftime("%H:%M:%S")
+                    sess_to = now_dt.strftime("%H:%M:%S")
+                    sess_dur = format_duration((now_dt - c_dt).total_seconds())
+                except Exception:
+                    pass
+
+            auto_reason = f"Strategy Square-off Time ({strategy_sq_time.strftime('%H:%M')} IST) reached" if now_time >= strategy_sq_time else "Market closed at 15:30:00 IST"
+
+            update_terminal_state({
+                "connection_state": "STANDBY",
+                "connected_start_time": None,
+                "standby_start_time": now_dt.isoformat(),
+                "last_gateway": broker_key,
+                "last_strategy": selected_strat,
+            })
+
+            send_live_trade_disconnected_alert(
+                gateway=gw_display_name,
+                strategy=selected_strat,
+                disconnected_time=now_dt.strftime("%H:%M:%S"),
+                session_from=sess_from,
+                session_to=sess_to,
+                session_duration_str=sess_dur,
+                standby_started=now_dt.strftime("%H:%M:%S"),
+                reason=auto_reason,
+                phone=st.session_state.get("wa_phone"),
+                api_key=st.session_state.get("wa_apikey"),
+                provider=st.session_state.get("wa_prov"),
+            )
+
             st.session_state.live_kotak_executing = False
+            gw.live_order_routing = False
             if active_open_trade is not None:
                 now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 e_p = float(active_open_trade.get("entry_price", live_ltp))
@@ -746,6 +1338,22 @@ def render_live_trade_module():
                     charges=20.0,
                     peak_gain_pct=0.0,
                 )
+                send_trade_exit_alert(
+                    gateway=broker_key,
+                    strategy=selected_strat,
+                    symbol=str(active_open_trade.get("symbol", active_instrument)),
+                    side=str(active_open_trade.get("side", "LONG")),
+                    quantity=int(active_open_trade.get("quantity", 65)),
+                    entry_price=e_p,
+                    exit_price=live_ltp,
+                    net_pnl=round(gross - 20.0, 2),
+                    exit_reason=exit_reason,
+                    peak_gain_pct=0.0,
+                    phone=st.session_state.get("wa_phone"),
+                    api_key=st.session_state.get("wa_apikey"),
+                    provider=st.session_state.get("wa_prov"),
+                )
+                st.session_state.live_last_exit_time = datetime.now()
             if now_time >= strategy_sq_time:
                 st.warning(f"🔔 Strategy Square-off Time ({strategy_sq_time.strftime('%H:%M')} IST) reached from Risk Parameters. Live session ended and open positions squared off.")
             else:
@@ -761,24 +1369,41 @@ def render_live_trade_module():
         cur_open_pos = gw.get_open_positions_count()
         max_losses_today = int(risk_cfg.get("max_consecutive_losses", 3))
         loss_trades_today = gw.get_loss_trades_today()
-        max_daily_loss = float(risk_cfg.get("max_daily_loss", 2000.0))
+        base_capital = starting_capital if starting_capital > 0 else 100_000.0
+        capital_mult = max(1, int(current_capital // base_capital))
+        eff_qty = lot_size * capital_mult
+        base_max_daily_loss = float(risk_cfg.get("max_daily_loss", 2000.0))
+        eff_max_daily_loss = base_max_daily_loss * capital_mult
         today_net_pnl = net_pnl
 
+        today_trades = pd.DataFrame()
+        if not real_trades.empty:
+            if "session_date" in real_trades.columns:
+                today_trades = real_trades[real_trades["session_date"].astype(str) == today_str]
+            elif "exit_time" in real_trades.columns:
+                today_trades = real_trades[real_trades["exit_time"].astype(str).str.startswith(today_str)]
+        today_losses = today_trades[today_trades["net_pnl"] < 0] if not today_trades.empty and "net_pnl" in today_trades.columns else pd.DataFrame()
+        today_daily_loss = abs(float(today_losses["net_pnl"].sum())) if not today_losses.empty else 0.0
+
         risk_blocked = False
-        if cur_open_pos >= max_open_pos and active_open_trade is None:
-            st.warning(f"⚠️ **Risk Parameter Limit:** Max Open Positions ({max_open_pos}) reached on Kotak Live API. New entries blocked.")
+        if snooze_active and active_open_trade is None:
+            st.info(f"⏳ **5-Minute Snooze Cooldown Active:** Waiting **{cooldown_str}** after previous trade exit ({snooze_min}m snooze period from strategy parameters). New entries are strictly blocked.")
+            risk_blocked = True
+        elif cur_open_pos >= max_open_pos and active_open_trade is None:
+            st.warning(f"⚠️ **Risk Parameter Limit:** Max Open Positions ({max_open_pos}) reached on {gw_display_name}. New entries blocked.")
             risk_blocked = True
         elif loss_trades_today >= max_losses_today and active_open_trade is None:
-            st.error(f"🛑 **Risk Parameter Limit:** Max Consecutive Losses ({max_losses_today}) reached on Kotak Live API today. New entries blocked.")
+            st.error(f"🛑 **Risk Parameter Limit:** Max Consecutive Losses ({max_losses_today}) reached on {gw_display_name} today. New entries blocked.")
             risk_blocked = True
-        elif today_net_pnl <= -max_daily_loss and active_open_trade is None:
-            st.error(f"🛑 **Risk Parameter Limit:** Max Daily Loss Limit (-₹{max_daily_loss:,.2f}) hit. New entries blocked.")
+        elif (today_daily_loss >= eff_max_daily_loss or today_net_pnl <= -eff_max_daily_loss) and active_open_trade is None:
+            st.error(f"🛑 **Risk Parameter Limit:** Max Daily Loss Limit (₹{eff_max_daily_loss:,.2f}, {capital_mult}x) hit (Total Daily Losses: ₹{today_daily_loss:,.2f}). New entries blocked.")
             risk_blocked = True
         elif (now_time >= strategy_sq_time or now_time > strategy_entry_end) and active_open_trade is None:
             st.info(f"⏳ Current time ({now_time.strftime('%H:%M:%S')}) is past Strategy Entry End ({strategy_entry_end.strftime('%H:%M')}) / Square-off ({strategy_sq_time.strftime('%H:%M')}) from Risk Parameters. New entries are blocked.")
             risk_blocked = True
 
         if active_open_trade is None and not risk_blocked:
+            trade_symbol = active_instrument
             cand_bar_str = (
                 pd.to_datetime(completed_candles_df.iloc[-1]["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
                 if (completed_candles_df is not None and not completed_candles_df.empty)
@@ -811,10 +1436,14 @@ def render_live_trade_module():
 
                     # Step 5 & Step 7: Check strategy conditions on live candle close
                     signal_matched = False
-                    if opt_type == "CE" and latest_signal == "LONG" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
-                        signal_matched = True
-                    elif opt_type == "PE" and latest_signal == "SHORT" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
-                        signal_matched = True
+                    if opt_type == "CE":
+                        if latest_signal == "LONG" and latest_score >= long_th and side_val in ("BOTH", "LONG"):
+                            signal_matched = True
+                    elif opt_type == "PE":
+                        # When evaluating active option contract candles, rising PE premium generates a LONG signal on the PE option chart.
+                        # Fallback if evaluating underlying index: falling index generates SHORT signal.
+                        if ((latest_signal == "LONG" and latest_score >= long_th) or (latest_signal == "SHORT" and latest_score <= short_th)) and side_val in ("BOTH", "SHORT"):
+                            signal_matched = True
 
                     if signal_matched:
                         entry_p = live_ltp
@@ -822,52 +1451,81 @@ def render_live_trade_module():
                         sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
                         next_tid = 6000 + len(real_trades) + 1
 
-                        # Trigger Live Orders on Kotak for option contract
-                        entry_order = gw.place_market_order(
-                            symbol=trade_symbol,
-                            side="BUY",
-                            quantity=lot_size,
-                            reference_price=entry_p,
-                        )
-                        entry_fill_time = entry_order.fill_time or now_time_str
-                        entry_fill_price = float(entry_order.fill_price or entry_p)
+                        try:
+                            # Trigger Regular Order with automated SL & Target activation in a single trade placement workflow
+                            trade_exec_res = gw.place_regular_order_with_sl_target(
+                                symbol=trade_symbol,
+                                side="BUY",
+                                quantity=eff_qty,
+                                stoploss_price=sl_p,
+                                target_price=tgt_p,
+                                reference_price=entry_p,
+                                product=product_choice,
+                            )
+                            entry_order = trade_exec_res.get("entry_order")
+                            sl_order = trade_exec_res.get("sl_order")
+                            tgt_order = trade_exec_res.get("target_order")
 
-                        # Place Target limit order
-                        tgt_order = gw.place_target_order(
-                            symbol=trade_symbol,
-                            side="SELL",
-                            quantity=lot_size,
-                            target_price=tgt_p,
-                        )
+                            entry_fill_time = getattr(entry_order, "fill_time", None) or now_time_str
+                            entry_fill_price = float(getattr(entry_order, "fill_price", None) or entry_p)
 
-                        # Place Stop Loss SL-M order
-                        sl_order = gw.place_stoploss_order(
-                            symbol=trade_symbol,
-                            side="SELL",
-                            quantity=lot_size,
-                            stoploss_price=sl_p,
-                        )
+                            if sl_order and getattr(sl_order, "order_id", None):
+                                st.session_state[f"sl_oid_{next_tid}"] = sl_order.order_id
+                            if tgt_order and getattr(tgt_order, "order_id", None):
+                                st.session_state[f"tgt_oid_{next_tid}"] = tgt_order.order_id
 
-                        # Step 7 & 8: Add active record in Live Trade database
-                        # Once saved, active_open_trade is active, so Step 2 (Strike Rotation) STOPS!
-                        live_db.save_active_trade(
-                            strategy_name=selected_strat,
-                            symbol=trade_symbol,
-                            session_date=today_str,
-                            trade_id=next_tid,
-                            side="LONG",
-                            quantity=lot_size,
-                            entry_time=entry_fill_time,
-                            entry_price=entry_fill_price,
-                            stop_loss=sl_p,
-                            target=tgt_p,
-                            score=latest_score,
-                            regime="TRENDING",
-                            gateway="KOTAK",
-                            index_ltp=underlying_ltp,
-                        )
-                        st.toast(f"🟢 Kotak Live: Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}!", icon="🟢")
-                        st.rerun()
+                            # Step 7 & 8: Validate live broker order ID and add active record in Live Trade database
+                            entry_oid_disp = getattr(entry_order, "order_id", "N/A")
+                            if is_live_running:
+                                oid_str = str(entry_oid_disp).upper()
+                                if not (oid_str.startswith("ANGEL-LIVE") or oid_str.startswith("KOTAK-LIVE") or oid_str.startswith("NEO-")):
+                                    raise RuntimeError(f"Live trade rejected: Broker order ID was not confirmed by {gw.gateway_name} API ({oid_str}). Trade not executed.")
+
+                            live_db.save_active_trade(
+                                strategy_name=selected_strat,
+                                symbol=trade_symbol,
+                                session_date=today_str,
+                                trade_id=next_tid,
+                                side="LONG",
+                                quantity=eff_qty,
+                                entry_time=entry_fill_time,
+                                entry_price=entry_fill_price,
+                                stop_loss=sl_p,
+                                target=tgt_p,
+                                score=latest_score,
+                                regime="TRENDING",
+                                gateway=broker_key,
+                                index_ltp=underlying_ltp,
+                            )
+                            entry_oid_disp = getattr(entry_order, "order_id", "N/A")
+                            send_trade_entry_alert(
+                                gateway=broker_key,
+                                strategy=selected_strat,
+                                symbol=trade_symbol,
+                                side="LONG",
+                                quantity=eff_qty,
+                                entry_price=entry_fill_price,
+                                stop_loss=sl_p,
+                                target=tgt_p,
+                                score=latest_score,
+                                index_ltp=underlying_ltp,
+                                order_id=entry_oid_disp,
+                                product=product_choice,
+                                phone=st.session_state.get("wa_phone"),
+                                api_key=st.session_state.get("wa_apikey"),
+                                provider=st.session_state.get("wa_prov"),
+                            )
+                            st.session_state[f"wa_last_periodic_update_{next_tid}"] = _time.time()
+                            st.toast(f"🟢 {gw.gateway_name} Live: Executed LONG {opt_type} Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}! (Order: {entry_oid_disp})", icon="🟢")
+                            st.rerun()
+                        except Exception as ord_err:
+                            logger.error("%s live order error: %s", gw.gateway_name, ord_err)
+                            st.error(f"❌ {gw.gateway_name} Live Broker Order Placement Failed: {ord_err}")
+                else:
+                    st.info(
+                        f"⏳ **Signal Scanner Active:** Waiting for current 1-minute candle ({cand_bar_str or 'forming'}) to close before evaluating entry signal on {trade_symbol or active_instrument}. "
+                        "Live trades execute strictly at the close of a newly completed candle."
+                    )
 
             elif is_signal_bar_close:
                 # Normal Mode (fo_mode != "OIPulse Mode"):
@@ -878,51 +1536,76 @@ def render_live_trade_module():
                     sl_p = round(entry_p * (1.0 - sl_val / 100.0), 2)
                     next_tid = 6000 + len(real_trades) + 1
 
-                    # Trigger Live Orders on Kotak
-                    entry_order = gw.place_market_order(
-                        symbol=trade_symbol,
-                        side="BUY",
-                        quantity=lot_size,
-                        reference_price=entry_p,
-                    )
-                    entry_fill_time = entry_order.fill_time or now_time_str
-                    entry_fill_price = float(entry_order.fill_price or entry_p)
+                    try:
+                        # Trigger Regular Order with automated SL & Target activation in a single trade placement workflow
+                        trade_exec_res = gw.place_regular_order_with_sl_target(
+                            symbol=trade_symbol,
+                            side="BUY",
+                            quantity=eff_qty,
+                            stoploss_price=sl_p,
+                            target_price=tgt_p,
+                            reference_price=entry_p,
+                            product=product_choice,
+                        )
+                        entry_order = trade_exec_res.get("entry_order")
+                        sl_order = trade_exec_res.get("sl_order")
+                        tgt_order = trade_exec_res.get("target_order")
 
-                    # Place Target limit order
-                    tgt_order = gw.place_target_order(
-                        symbol=trade_symbol,
-                        side="SELL",
-                        quantity=lot_size,
-                        target_price=tgt_p,
-                    )
+                        entry_fill_time = getattr(entry_order, "fill_time", None) or now_time_str
+                        entry_fill_price = float(getattr(entry_order, "fill_price", None) or entry_p)
 
-                    # Place Stop Loss SL-M order
-                    sl_order = gw.place_stoploss_order(
-                        symbol=trade_symbol,
-                        side="SELL",
-                        quantity=lot_size,
-                        stoploss_price=sl_p,
-                    )
+                        if sl_order and getattr(sl_order, "order_id", None):
+                            st.session_state[f"sl_oid_{next_tid}"] = sl_order.order_id
+                        if tgt_order and getattr(tgt_order, "order_id", None):
+                            st.session_state[f"tgt_oid_{next_tid}"] = tgt_order.order_id
 
-                    # Add active record in Live Trade database
-                    live_db.save_active_trade(
-                        strategy_name=selected_strat,
-                        symbol=trade_symbol,
-                        session_date=today_str,
-                        trade_id=next_tid,
-                        side="LONG",
-                        quantity=lot_size,
-                        entry_time=entry_fill_time,
-                        entry_price=entry_fill_price,
-                        stop_loss=sl_p,
-                        target=tgt_p,
-                        score=latest_score,
-                        regime="TRENDING",
-                        gateway="KOTAK",
-                        index_ltp=underlying_ltp,
-                    )
-                    st.toast(f"🟢 Kotak Live: Executed LONG Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}!", icon="🟢")
-                    st.rerun()
+                        # Validate live broker order ID and add active record in Live Trade database
+                        entry_oid_disp = getattr(entry_order, "order_id", "N/A")
+                        if is_live_running:
+                            oid_str = str(entry_oid_disp).upper()
+                            if not (oid_str.startswith("ANGEL-LIVE") or oid_str.startswith("KOTAK-LIVE") or oid_str.startswith("NEO-")):
+                                raise RuntimeError(f"Live trade rejected: Broker order ID was not confirmed by {gw.gateway_name} API ({oid_str}). Trade not executed.")
+
+                        live_db.save_active_trade(
+                            strategy_name=selected_strat,
+                            symbol=trade_symbol,
+                            session_date=today_str,
+                            trade_id=next_tid,
+                            side="LONG",
+                            quantity=eff_qty,
+                            entry_time=entry_fill_time,
+                            entry_price=entry_fill_price,
+                            stop_loss=sl_p,
+                            target=tgt_p,
+                            score=latest_score,
+                            regime="TRENDING",
+                            gateway=broker_key,
+                            index_ltp=underlying_ltp,
+                        )
+                        entry_oid_disp = getattr(entry_order, "order_id", "N/A")
+                        send_trade_entry_alert(
+                            gateway=broker_key,
+                            strategy=selected_strat,
+                            symbol=trade_symbol,
+                            side="LONG",
+                            quantity=eff_qty,
+                            entry_price=entry_fill_price,
+                            stop_loss=sl_p,
+                            target=tgt_p,
+                            score=latest_score,
+                            index_ltp=underlying_ltp,
+                            order_id=entry_oid_disp,
+                            product=product_choice,
+                            phone=st.session_state.get("wa_phone"),
+                            api_key=st.session_state.get("wa_apikey"),
+                            provider=st.session_state.get("wa_prov"),
+                        )
+                        st.session_state[f"wa_last_periodic_update_{next_tid}"] = _time.time()
+                        st.toast(f"🟢 {gw.gateway_name} Live: Executed LONG Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}! (Order: {entry_oid_disp})", icon="🟢")
+                        st.rerun()
+                    except Exception as ord_err:
+                        logger.error("%s live order error: %s", gw.gateway_name, ord_err)
+                        st.error(f"❌ {gw.gateway_name} Live Broker Order Placement Failed: {ord_err}")
 
                 elif latest_signal == "SHORT" and latest_score <= short_th and side_val in ("BOTH", "SHORT"):
                     entry_p = live_ltp
@@ -930,53 +1613,84 @@ def render_live_trade_module():
                     sl_p = round(entry_p * (1.0 + sl_val / 100.0), 2)
                     next_tid = 6000 + len(real_trades) + 1
 
-                    # Trigger Live Orders on Kotak
-                    entry_order = gw.place_market_order(
-                        symbol=trade_symbol,
-                        side="SELL",
-                        quantity=lot_size,
-                        reference_price=entry_p,
-                    )
-                    entry_fill_time = entry_order.fill_time or now_time_str
-                    entry_fill_price = float(entry_order.fill_price or entry_p)
+                    try:
+                        # Trigger Regular Order with automated SL & Target activation in a single trade placement workflow
+                        trade_exec_res = gw.place_regular_order_with_sl_target(
+                            symbol=trade_symbol,
+                            side="SELL",
+                            quantity=eff_qty,
+                            stoploss_price=sl_p,
+                            target_price=tgt_p,
+                            reference_price=entry_p,
+                            product=product_choice,
+                        )
+                        entry_order = trade_exec_res.get("entry_order")
+                        sl_order = trade_exec_res.get("sl_order")
+                        tgt_order = trade_exec_res.get("target_order")
 
-                    # Place Target limit order
-                    tgt_order = gw.place_target_order(
-                        symbol=trade_symbol,
-                        side="BUY",
-                        quantity=lot_size,
-                        target_price=tgt_p,
-                    )
+                        entry_fill_time = getattr(entry_order, "fill_time", None) or now_time_str
+                        entry_fill_price = float(getattr(entry_order, "fill_price", None) or entry_p)
 
-                    # Place Stop Loss SL-M order
-                    sl_order = gw.place_stoploss_order(
-                        symbol=trade_symbol,
-                        side="BUY",
-                        quantity=lot_size,
-                        stoploss_price=sl_p,
-                    )
+                        if sl_order and getattr(sl_order, "order_id", None):
+                            st.session_state[f"sl_oid_{next_tid}"] = sl_order.order_id
+                        if tgt_order and getattr(tgt_order, "order_id", None):
+                            st.session_state[f"tgt_oid_{next_tid}"] = tgt_order.order_id
 
-                    # Add active record in Live Trade database
-                    live_db.save_active_trade(
-                        strategy_name=selected_strat,
-                        symbol=trade_symbol,
-                        session_date=today_str,
-                        trade_id=next_tid,
-                        side="SHORT",
-                        quantity=lot_size,
-                        entry_time=entry_fill_time,
-                        entry_price=entry_fill_price,
-                        stop_loss=sl_p,
-                        target=tgt_p,
-                        score=latest_score,
-                        regime="TRENDING",
-                        gateway="KOTAK",
-                        index_ltp=underlying_ltp,
-                    )
-                    st.toast(f"🔴 Kotak Live: Executed SHORT Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}!", icon="🔴")
-                    st.rerun()
+                        # Validate live broker order ID and add active record in Live Trade database
+                        entry_oid_disp = getattr(entry_order, "order_id", "N/A")
+                        if is_live_running:
+                            oid_str = str(entry_oid_disp).upper()
+                            if not (oid_str.startswith("ANGEL-LIVE") or oid_str.startswith("KOTAK-LIVE") or oid_str.startswith("NEO-")):
+                                raise RuntimeError(f"Live trade rejected: Broker order ID was not confirmed by {gw.gateway_name} API ({oid_str}). Trade not executed.")
+
+                        live_db.save_active_trade(
+                            strategy_name=selected_strat,
+                            symbol=trade_symbol,
+                            session_date=today_str,
+                            trade_id=next_tid,
+                            side="SHORT",
+                            quantity=eff_qty,
+                            entry_time=entry_fill_time,
+                            entry_price=entry_fill_price,
+                            stop_loss=sl_p,
+                            target=tgt_p,
+                            score=latest_score,
+                            regime="TRENDING",
+                            gateway=broker_key,
+                            index_ltp=underlying_ltp,
+                        )
+                        entry_oid_disp = getattr(entry_order, "order_id", "N/A")
+                        send_trade_entry_alert(
+                            gateway=broker_key,
+                            strategy=selected_strat,
+                            symbol=trade_symbol,
+                            side="SHORT",
+                            quantity=eff_qty,
+                            entry_price=entry_fill_price,
+                            stop_loss=sl_p,
+                            target=tgt_p,
+                            score=latest_score,
+                            index_ltp=underlying_ltp,
+                            order_id=entry_oid_disp,
+                            product=product_choice,
+                            phone=st.session_state.get("wa_phone"),
+                            api_key=st.session_state.get("wa_apikey"),
+                            provider=st.session_state.get("wa_prov"),
+                        )
+                        st.session_state[f"wa_last_periodic_update_{next_tid}"] = _time.time()
+                        st.toast(f"🔴 {gw.gateway_name} Live: Executed SHORT Trade #{next_tid} on {trade_symbol} @ ₹{entry_fill_price:.2f}! (Order: {entry_oid_disp})", icon="🔴")
+                        st.rerun()
+                    except Exception as ord_err:
+                        logger.error("%s live order error: %s", gw.gateway_name, ord_err)
+                        st.error(f"❌ {gw.gateway_name} Live Broker Order Placement Failed: {ord_err}")
 
                 st.rerun()
+
+            elif not is_signal_bar_close:
+                st.info(
+                    f"⏳ **Signal Scanner Active:** Waiting for current 1-minute candle ({cand_bar_str or 'forming'}) to close before evaluating entry signal on {active_instrument}. "
+                    "Live trades execute strictly at the close of a newly completed candle."
+                )
 
         elif active_open_trade is not None:
             # Active trade is running: watch for Square-off Time, Target, or Stop Loss execution
@@ -985,6 +1699,173 @@ def render_live_trade_module():
             tgt = float(active_open_trade.get("target") or 0.0)
             sl = float(active_open_trade.get("stop_loss") or 0.0)
             row_db_id = active_open_trade.get("id")
+            tick_size = float(risk_cfg.get("tick_size", 0.05))
+
+            # Continuously track true peak price and peak gain percentage across candles and live ticks
+            cur_peak_p = e_p
+            if candles_df is not None and not candles_df.empty:
+                e_ts = pd.to_datetime(active_open_trade.get("entry_time"))
+                if hasattr(e_ts, "tzinfo") and e_ts.tzinfo is not None:
+                    e_ts = e_ts.replace(tzinfo=None)
+                c_ts = pd.to_datetime(candles_df["timestamp"])
+                if c_ts.dt.tz is not None:
+                    c_ts = c_ts.dt.tz_localize(None)
+                t_mask = c_ts >= (e_ts - timedelta(minutes=1))
+                c_sub = candles_df.loc[t_mask]
+                if not c_sub.empty:
+                    if e_side == "LONG":
+                        cur_peak_p = max(float(c_sub["high"].max()), live_ltp, e_p)
+                    else:
+                        cur_peak_p = min(float(c_sub["low"].min()), live_ltp, e_p)
+                else:
+                    cur_peak_p = max(live_ltp, e_p) if e_side == "LONG" else min(live_ltp, e_p)
+            else:
+                cur_peak_p = max(live_ltp, e_p) if e_side == "LONG" else min(live_ltp, e_p)
+
+            if e_side == "LONG":
+                cur_peak_pct = round(max(0.0, (cur_peak_p - e_p) / e_p * 100.0), 2) if e_p > 0 else 0.0
+            else:
+                cur_peak_pct = round(max(0.0, (e_p - cur_peak_p) / e_p * 100.0), 2) if e_p > 0 else 0.0
+
+            c_gain_pct = 0.0
+            if candles_df is not None and not candles_df.empty:
+                last_c = float(candles_df.iloc[-1]["close"])
+                c_gain_pct = round(max(0.0, (last_c - e_p) / e_p * 100.0) if e_side == "LONG" else max(0.0, (e_p - last_c) / e_p * 100.0), 2) if e_p > 0 else 0.0
+
+            stored_pk = float(active_open_trade.get("peak_gain_pct", 0.0) or 0.0)
+            if cur_peak_pct > stored_pk:
+                active_open_trade["peak_gain_pct"] = cur_peak_pct
+                if hasattr(live_db, "update_trade_peak_gain"):
+                    live_db.update_trade_peak_gain(row_db_id, cur_peak_pct)
+
+            # Milestone protection & dynamic target trailing:
+            # 1. Modify target from 30% to 45% once trade reaches 25% profit; trail SL to 15%
+            # 2. Modify target to 60% when trade reaches 40% profit; trail SL to 30% from 15%
+            # 3. Keep moving target 15% higher while trades move further to profit side; trail SL to next 15% level
+            # 4. At 15% profit, trail stop loss to lock in 5% profit
+            # 5. At 10% profit, trail stop loss to 0% (breakeven from -5%)
+            gain_val = max(cur_peak_pct, c_gain_pct)
+            if gain_val >= 25.0:
+                n = int((gain_val - 25.0) // 15.0)
+                new_tgt_pct = 45.0 + n * 15.0
+                new_sl_pct = 15.0 + n * 15.0
+                if e_side == "LONG":
+                    trailed_tgt = round(round((e_p * (1.0 + new_tgt_pct / 100.0)) / tick_size) * tick_size, 2)
+                    trailed_sl = round(round((e_p * (1.0 + new_sl_pct / 100.0)) / tick_size) * tick_size, 2)
+                    if trailed_tgt > tgt:
+                        tgt = trailed_tgt
+                        active_open_trade["target"] = tgt
+                    if trailed_sl > sl:
+                        sl = trailed_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                    if hasattr(live_db, "update_trade_peak_gain"):
+                        live_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl, target=tgt)
+                else:
+                    trailed_tgt = round(round((e_p * (1.0 - new_tgt_pct / 100.0)) / tick_size) * tick_size, 2)
+                    trailed_sl = round(round((e_p * (1.0 - new_sl_pct / 100.0)) / tick_size) * tick_size, 2)
+                    if trailed_tgt < tgt:
+                        tgt = trailed_tgt
+                        active_open_trade["target"] = tgt
+                    if trailed_sl < sl:
+                        sl = trailed_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                    if hasattr(live_db, "update_trade_peak_gain"):
+                        live_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl, target=tgt)
+            elif gain_val >= 15.0:
+                if e_side == "LONG":
+                    trail_5pct_sl = round(round((e_p * 1.05) / tick_size) * tick_size, 2)
+                    if trail_5pct_sl > sl:
+                        sl = trail_5pct_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                        if hasattr(live_db, "update_trade_peak_gain"):
+                            live_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl)
+                else:
+                    trail_5pct_sl = round(round((e_p * 0.95) / tick_size) * tick_size, 2)
+                    if trail_5pct_sl < sl:
+                        sl = trail_5pct_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                        if hasattr(live_db, "update_trade_peak_gain"):
+                            live_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl)
+            elif gain_val >= 10.0:
+                trail_0pct_sl = round(round((e_p * 1.0) / tick_size) * tick_size, 2)
+                if e_side == "LONG":
+                    if trail_0pct_sl > sl:
+                        sl = trail_0pct_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                        if hasattr(live_db, "update_trade_peak_gain"):
+                            live_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl)
+                else:
+                    if trail_0pct_sl < sl:
+                        sl = trail_0pct_sl
+                        active_open_trade["stop_loss"] = sl
+                        active_open_trade["trailing_active"] = True
+                        if hasattr(live_db, "update_trade_peak_gain"):
+                            live_db.update_trade_peak_gain(row_db_id, cur_peak_pct, stop_loss=sl)
+
+            # Broker-side dynamic order modification (real-time trailing SL and target update)
+            old_stored_sl = float(active_open_trade.get("_last_broker_sl", 0.0) or 0.0)
+            old_stored_tgt = float(active_open_trade.get("_last_broker_tgt", 0.0) or 0.0)
+            sl_oid = st.session_state.get(f"sl_oid_{active_open_trade.get('trade_id')}") or st.session_state.get(f"sl_oid_{row_db_id}")
+            tgt_oid = st.session_state.get(f"tgt_oid_{active_open_trade.get('trade_id')}") or st.session_state.get(f"tgt_oid_{row_db_id}")
+
+            if sl > 0 and sl != old_stored_sl and sl_oid and hasattr(gw, "modify_order"):
+                sl_lmt = round(sl * 0.98 if e_side == "LONG" else sl * 1.02, 2)
+                try:
+                    gw.modify_order(
+                        order_id=sl_oid,
+                        price=sl_lmt,
+                        trigger_price=sl,
+                        symbol=active_instrument,
+                        quantity=lot_size,
+                        product=product_choice,
+                    )
+                    active_open_trade["_last_broker_sl"] = sl
+                except Exception as me:
+                    logger.warning("Broker order SL modification notice: %s", me)
+
+            if tgt > 0 and tgt != old_stored_tgt and tgt_oid and hasattr(gw, "modify_order"):
+                try:
+                    gw.modify_order(
+                        order_id=tgt_oid,
+                        price=tgt,
+                        symbol=active_instrument,
+                        quantity=lot_size,
+                        product=product_choice,
+                    )
+                    active_open_trade["_last_broker_tgt"] = tgt
+                except Exception as me:
+                    logger.warning("Broker order Target modification notice: %s", me)
+
+            # ----------------------------------------------------------------------------------
+            # 3-Minute Periodic WhatsApp Progress Update (Strictly once every 3 mins while open)
+            # ----------------------------------------------------------------------------------
+            trade_ref_id = active_open_trade.get("id") or active_open_trade.get("trade_id")
+            wa_timer_key = f"wa_last_periodic_update_{trade_ref_id}"
+            last_update_ts = float(st.session_state.get(wa_timer_key, 0.0) or 0.0)
+            curr_ts = _time.time()
+            if (curr_ts - last_update_ts) >= 180.0:
+                send_active_trade_periodic_update(
+                    gateway=broker_key,
+                    strategy=selected_strat,
+                    symbol=str(active_open_trade.get("symbol", active_instrument)),
+                    side=e_side,
+                    quantity=int(active_open_trade.get("quantity", lot_size)),
+                    entry_price=e_p,
+                    current_ltp=live_ltp,
+                    stop_loss=sl,
+                    target=tgt,
+                    peak_gain_pct=cur_peak_pct,
+                    entry_time=active_open_trade.get("entry_time"),
+                    phone=st.session_state.get("wa_phone"),
+                    api_key=st.session_state.get("wa_apikey"),
+                    provider=st.session_state.get("wa_prov"),
+                )
+                st.session_state[wa_timer_key] = curr_ts
 
             now_time = datetime.now().time()
             exit_triggered = None
@@ -1002,39 +1883,82 @@ def render_live_trade_module():
                     exit_triggered = "STOP_LOSS"
 
             if exit_triggered:
+                # Cancel pending broker-side Target or Stop Loss orders
+                for ord_k in (f"tgt_oid_{row_db_id}", f"sl_oid_{row_db_id}", f"tgt_oid_{active_open_trade.get('trade_id')}", f"sl_oid_{active_open_trade.get('trade_id')}"):
+                    pending_oid = st.session_state.get(ord_k)
+                    if pending_oid:
+                        try:
+                            gw.cancel_order(pending_oid)
+                        except Exception:
+                            pass
+
                 opp_exit_side = "SELL" if e_side == "LONG" else "BUY"
+                exit_succeeded = False
+                exit_fill_time = now_time_str
+                exit_fill_price = live_ltp
                 try:
                     exit_order = gw.place_market_order(
                         symbol=active_instrument,
                         side=opp_exit_side,
                         quantity=lot_size,
                         reference_price=live_ltp,
+                        product=product_choice,
                     )
-                    exit_fill_time = exit_order.fill_time or now_time_str
-                    exit_fill_price = float(exit_order.fill_price or live_ltp)
+                    if getattr(exit_order, "status", "") == "REJECTED":
+                        st.error(f"❌ {gw.gateway_name} Exit Order REJECTED: {getattr(exit_order, 'reason', 'Order rejected')}. Position remains OPEN on broker!")
+                        logger.error("%s exit order rejected: %s", gw.gateway_name, getattr(exit_order, "reason", ""))
+                    else:
+                        exit_succeeded = True
+                        exit_fill_time = exit_order.fill_time or now_time_str
+                        exit_fill_price = float(exit_order.fill_price or live_ltp)
                 except Exception as ex:
-                    logger.warning("Kotak Live exit market order note: %s", ex)
-                    exit_fill_time = now_time_str
-                    exit_fill_price = live_ltp
+                    logger.error("%s Live exit market order error: %s", gw.gateway_name, ex)
+                    st.error(f"❌ {gw.gateway_name} Live Exit Order Failed: {ex}. Broker position remains OPEN!")
 
-                gross = (exit_fill_price - e_p) * lot_size if e_side == "LONG" else (e_p - exit_fill_price) * lot_size
-                peak_pct = max(0.0, (exit_fill_price - e_p) / e_p * 100.0) if e_side == "LONG" else max(0.0, (e_p - exit_fill_price) / e_p * 100.0)
+                if exit_succeeded:
+                    gross = (exit_fill_price - e_p) * lot_size if e_side == "LONG" else (e_p - exit_fill_price) * lot_size
+                    peak_pct = max(0.0, (exit_fill_price - e_p) / e_p * 100.0) if e_side == "LONG" else max(0.0, (e_p - exit_fill_price) / e_p * 100.0)
+                    highest_pk = max(float(active_open_trade.get("peak_gain_pct", 0.0) or 0.0), cur_peak_pct, peak_pct)
+                    final_peak_pct = round(highest_pk, 2)
 
-                live_db.close_active_trade(
-                    trade_id_or_row_id=row_db_id,
-                    exit_time=exit_fill_time,
-                    exit_price=exit_fill_price,
-                    exit_reason=exit_triggered,
-                    gross_pnl=round(gross, 2),
-                    charges=20.0,
-                    peak_gain_pct=round(peak_pct, 2),
-                )
-                if exit_triggered == "SQUARE_OFF":
-                    st.session_state.live_kotak_executing = False
-                    st.toast(f"🔔 Kotak Live: Strategy Square-off ({strategy_sq_time.strftime('%H:%M')}) triggered! Position closed.", icon="⏹️")
-                else:
-                    st.toast(f"⏹️ Kotak Live: Trade exited via {exit_triggered} at ₹{exit_fill_price:.2f}! Net P&L: ₹{gross - 20:,.2f}", icon="⏹️")
-                st.rerun()
+                    is_trail_exit = (exit_triggered == "STOP_LOSS") and (
+                        bool(active_open_trade.get("trailing_active"))
+                        or (e_side == "LONG" and sl >= e_p)
+                        or (e_side == "SHORT" and sl <= e_p)
+                    )
+                    save_exit_reason = "TRAILING_STOP" if is_trail_exit else exit_triggered
+
+                    live_db.close_active_trade(
+                        trade_id_or_row_id=row_db_id,
+                        exit_time=exit_fill_time,
+                        exit_price=exit_fill_price,
+                        exit_reason=save_exit_reason,
+                        gross_pnl=round(gross, 2),
+                        charges=20.0,
+                        peak_gain_pct=final_peak_pct,
+                    )
+                    send_trade_exit_alert(
+                        gateway=broker_key,
+                        strategy=selected_strat,
+                        symbol=str(active_open_trade.get("symbol", active_instrument)),
+                        side=str(active_open_trade.get("side", e_side)),
+                        quantity=int(active_open_trade.get("quantity", lot_size)),
+                        entry_price=float(active_open_trade.get("entry_price", e_p)),
+                        exit_price=exit_fill_price,
+                        net_pnl=round(gross - 20.0, 2),
+                        exit_reason=save_exit_reason,
+                        peak_gain_pct=final_peak_pct,
+                        phone=st.session_state.get("wa_phone"),
+                        api_key=st.session_state.get("wa_apikey"),
+                        provider=st.session_state.get("wa_prov"),
+                    )
+                    st.session_state.live_last_exit_time = datetime.now()
+                    if exit_triggered == "SQUARE_OFF":
+                        st.session_state.live_kotak_executing = False
+                        st.toast(f"🔔 Kotak Live: Strategy Square-off ({strategy_sq_time.strftime('%H:%M')}) triggered! Position closed.", icon="⏹️")
+                    else:
+                        st.toast(f"⏹️ Kotak Live: Trade exited via {save_exit_reason} at ₹{exit_fill_price:.2f}! Net P&L: ₹{gross - 20:,.2f}", icon="⏹️")
+                    st.rerun()
 
     # Display Interactive Plotly Candlestick Chart (Current Date - strictly up to 15:30)
     if candles_df is not None and not candles_df.empty and HAS_PLOTLY:
@@ -1145,22 +2069,50 @@ def render_live_trade_module():
             if st.button("⏹️ Force Square Off Active Trade Now", key="force_sq_off_btn_live", use_container_width=True):
                 now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 opp_side = "SELL" if side_act == "LONG" else "BUY"
+                # Cancel pending broker target / SL orders
+                for ord_k in (f"tgt_oid_{active_open_trade.get('id')}", f"sl_oid_{active_open_trade.get('id')}", f"tgt_oid_{active_open_trade.get('trade_id')}", f"sl_oid_{active_open_trade.get('trade_id')}"):
+                    p_oid = st.session_state.get(ord_k)
+                    if p_oid:
+                        try:
+                            gw.cancel_order(p_oid)
+                        except Exception:
+                            pass
                 try:
-                    gw.place_market_order(symbol=active_instrument, side=opp_side, quantity=qty, reference_price=cur_ltp)
+                    gw.live_order_routing = True
+                    sq_order = gw.place_market_order(symbol=active_instrument, side=opp_side, quantity=qty, reference_price=cur_ltp, product=product_choice)
+                    if getattr(sq_order, "status", "") == "REJECTED":
+                        st.error(f"❌ Square off order REJECTED: {getattr(sq_order, 'reason', 'Order rejected')}. Position remains OPEN on broker!")
+                    else:
+                        live_db.close_active_trade(
+                            trade_id_or_row_id=active_open_trade.get("id"),
+                            exit_time=now_ts,
+                            exit_price=cur_ltp,
+                            exit_reason="MANUAL_SQUARE_OFF",
+                            gross_pnl=round(unrealized_pnl, 2),
+                            charges=20.0,
+                            peak_gain_pct=round(max(0.0, gain_pct), 2),
+                        )
+                        send_trade_exit_alert(
+                            gateway=broker_key,
+                            strategy=selected_strat,
+                            symbol=str(active_open_trade.get("symbol", active_instrument)),
+                            side=str(active_open_trade.get("side", side_act)),
+                            quantity=int(active_open_trade.get("quantity", qty)),
+                            entry_price=float(active_open_trade.get("entry_price", entry_p_act)),
+                            exit_price=cur_ltp,
+                            net_pnl=round(unrealized_pnl - 20.0, 2),
+                            exit_reason="MANUAL_SQUARE_OFF",
+                            peak_gain_pct=round(max(0.0, gain_pct), 2),
+                            phone=st.session_state.get("wa_phone"),
+                            api_key=st.session_state.get("wa_apikey"),
+                            provider=st.session_state.get("wa_prov"),
+                        )
+                        st.session_state.live_last_exit_time = datetime.now()
+                        st.toast(f"⏹️ Squared off Trade #{active_open_trade.get('trade_id')} on {gw.gateway_name} Live!", icon="⏹️")
+                        st.rerun()
                 except Exception as e:
-                    logger.warning("Square off order error: %s", e)
-
-                live_db.close_active_trade(
-                    trade_id_or_row_id=active_open_trade.get("id"),
-                    exit_time=now_ts,
-                    exit_price=cur_ltp,
-                    exit_reason="MANUAL_SQUARE_OFF",
-                    gross_pnl=round(unrealized_pnl, 2),
-                    charges=20.0,
-                    peak_gain_pct=round(max(0.0, gain_pct), 2),
-                )
-                st.toast(f"⏹️ Squared off Trade #{active_open_trade.get('trade_id')} on Kotak Live!", icon="⏹️")
-                st.rerun()
+                    logger.error("Square off order error: %s", e)
+                    st.error(f"❌ Square off order failed: {e}. Position remains OPEN on broker!")
 
         with btn_c2:
             if not is_mkt_open or datetime.now().time() >= strategy_sq_time:
@@ -1168,22 +2120,27 @@ def render_live_trade_module():
                 if st.button(sq_btn_label, key="mkt_closed_sq_off_live_btn", type="primary", use_container_width=True):
                     opp_side = "SELL" if side_act == "LONG" else "BUY"
                     try:
-                        gw.place_market_order(symbol=active_instrument, side=opp_side, quantity=qty, reference_price=cur_ltp)
+                        gw.live_order_routing = True
+                        sq_order = gw.place_market_order(symbol=active_instrument, side=opp_side, quantity=qty, reference_price=cur_ltp, product=product_choice)
+                        if getattr(sq_order, "status", "") == "REJECTED":
+                            st.error(f"❌ Square off order REJECTED: {getattr(sq_order, 'reason', 'Order rejected')}. Position remains OPEN on broker!")
+                        else:
+                            exit_reason = "SQUARE_OFF" if datetime.now().time() >= strategy_sq_time else "MARKET_CLOSE_SQUARE_OFF"
+                            live_db.close_active_trade(
+                                trade_id_or_row_id=active_open_trade.get("id"),
+                                exit_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                exit_price=cur_ltp,
+                                exit_reason=exit_reason,
+                                gross_pnl=round(unrealized_pnl, 2),
+                                charges=20.0,
+                                peak_gain_pct=round(max(0.0, gain_pct), 2),
+                            )
+                            st.session_state.live_last_exit_time = datetime.now()
+                            st.success(f"Live Position #{active_open_trade.get('trade_id')} squared off successfully!")
+                            st.rerun()
                     except Exception as e:
-                        logger.warning("Square off order note: %s", e)
-
-                    exit_reason = "SQUARE_OFF" if datetime.now().time() >= strategy_sq_time else "MARKET_CLOSE_SQUARE_OFF"
-                    live_db.close_active_trade(
-                        trade_id_or_row_id=active_open_trade.get("id"),
-                        exit_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        exit_price=cur_ltp,
-                        exit_reason=exit_reason,
-                        gross_pnl=round(unrealized_pnl, 2),
-                        charges=20.0,
-                        peak_gain_pct=round(max(0.0, gain_pct), 2),
-                    )
-                    st.success(f"Live Position #{active_open_trade.get('trade_id')} squared off successfully!")
-                    st.rerun()
+                        logger.error("Square off order note: %s", e)
+                        st.error(f"❌ Square off order failed: {e}. Position remains OPEN on broker!")
 
     # ==============================================================================
     # Equity Curve and Daily Net P&L Charts
@@ -1192,8 +2149,34 @@ def render_live_trade_module():
         ch1, ch2, ch3 = st.columns(3)
         with ch1:
             st.subheader("Equity Curve")
-            eq = pd.concat([pd.Series([capital]), capital + real_trades.sort_values("id")["net_pnl"].cumsum()], ignore_index=True)
-            st.line_chart(eq.rename("Equity (₹)"))
+            time_col = "exit_time" if "exit_time" in real_trades.columns else ("entry_time" if "entry_time" in real_trades.columns else None)
+            if time_col is not None and not real_trades.empty:
+                sort_cols = [c for c in [time_col, "entry_time", "id"] if c in real_trades.columns]
+                trades_chrono = real_trades.sort_values(sort_cols, ascending=True).copy()
+                dt_series = pd.to_datetime(trades_chrono[time_col], errors="coerce")
+                cum_eq = capital + trades_chrono["net_pnl"].fillna(0.0).cumsum()
+
+                first_dt = pd.to_datetime(
+                    trades_chrono["entry_time"].iloc[0] if "entry_time" in trades_chrono.columns else dt_series.iloc[0],
+                    errors="coerce"
+                )
+                if pd.isna(first_dt):
+                    first_dt = dt_series.dropna().iloc[0] if not dt_series.dropna().empty else None
+
+                if first_dt is not None:
+                    start_dt = first_dt - pd.Timedelta(minutes=1)
+                    idx_times = [start_dt] + list(dt_series)
+                    eq_vals = [capital] + list(cum_eq.values)
+                else:
+                    idx_times = list(dt_series)
+                    eq_vals = list(cum_eq.values)
+
+                eq_df = pd.DataFrame({"Equity (₹)": eq_vals}, index=pd.to_datetime(idx_times))
+                eq_df = eq_df[~eq_df.index.duplicated(keep="last")]
+                st.line_chart(eq_df["Equity (₹)"])
+            else:
+                eq = pd.concat([pd.Series([capital]), capital + real_trades.sort_values("id")["net_pnl"].cumsum()], ignore_index=True)
+                st.line_chart(eq.rename("Equity (₹)"))
 
         with ch2:
             st.subheader("Daily Net P&L")
@@ -1424,12 +2407,43 @@ def render_live_trade_module():
 
         df_trail["Display_ID"] = df_trail.apply(format_trade_id_display, axis=1)
 
+        # Calculate progressive Current Capital (Starting Capital + Cumulative Net P&L till date)
+        if not df_trail.empty and "net_pnl" in df_trail.columns:
+            if active_open_trade is not None and "status" in df_trail.columns:
+                df_trail.loc[df_trail["status"] == "ACTIVE", "net_pnl"] = round(open_pnl, 2)
+            sort_cols = [c for c in ["session_date", "entry_time", "id"] if c in df_trail.columns]
+            if sort_cols:
+                df_chrono = df_trail.sort_values(sort_cols, ascending=True)
+            else:
+                df_chrono = df_trail.sort_index(ascending=True)
+            running_cum_pnl = df_chrono["net_pnl"].fillna(0.0).cumsum()
+            df_trail.loc[df_chrono.index, "Current Capital"] = (starting_capital + running_cum_pnl).round(2)
+        else:
+            df_trail["Current Capital"] = starting_capital
+
+        # Compute 'day' and 'Nifty_Expiry'
+        from app.reporting.audit_trail_reporter import (
+            compute_trade_day_and_nifty_expiry,
+            get_oi_pulse_daily_summary,
+            get_studio_connection_timeline,
+        )
+        days_list = []
+        nifty_exp_list = []
+        for _, r_row in df_trail.iterrows():
+            d_val, exp_val = compute_trade_day_and_nifty_expiry(
+                r_row.get("entry_time"), session_date_val=r_row.get("session_date")
+            )
+            days_list.append(d_val)
+            nifty_exp_list.append(exp_val)
+        df_trail["day"] = days_list
+        df_trail["Nifty_Expiry"] = nifty_exp_list
+
         cols_wanted = [
-            "Display_ID", "Instrument", "Index-LTP", "Option Type", "side", "regime", "Calculated_Score", "session_date", "entry_time", "exit_time",
-            "quantity", "entry_price", "Margin used", "peak_gain",
+            "Display_ID", "Instrument", "Index-LTP", "day", "Nifty_Expiry", "session_date", "entry_time", "exit_time",
+            "quantity", "entry_price", "exit_price", "stop_loss", "target", "exit_reason",
+            "Margin used", "peak_gain", "gross_pnl", "charges", "net_pnl", "Current Capital", "status",
+            "Option Type", "side", "regime", "Calculated_Score",
             "5%", "10%", "15%", "20%", "25%", "30%",
-            "exit_price", "stop_loss", "target",
-            "exit_reason", "gross_pnl", "charges", "net_pnl", "status",
         ]
         display_cols = [c for c in cols_wanted if c in df_trail.columns]
 
@@ -1452,6 +2466,7 @@ def render_live_trade_module():
             "gross_pnl": "₹{:+,.2f}",
             "charges": "₹{:.2f}",
             "net_pnl": "₹{:+,.2f}",
+            "Current Capital": "₹{:,.2f}",
             "Margin used": "₹{:,.2f}",
             "stop_loss": "₹{:.2f}",
             "target": "₹{:.2f}",
@@ -1465,9 +2480,16 @@ def render_live_trade_module():
             hide_index=True,
             column_config={
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily live trade run identifier mapped to Strategy Name"),
+                "day": st.column_config.TextColumn("day", help="Weekday name of trade entry (e.g. Monday, Tuesday...)"),
+                "Nifty_Expiry": st.column_config.TextColumn("Nifty_Expiry", help="NIFTY Expiry day indicator (yes/no). Weekly Tuesday expiry; if Tuesday is an exchange holiday, preponed to Monday."),
                 "Instrument": st.column_config.TextColumn("Instrument", help="Active constructed instrument / contract symbol (option chain name)"),
                 "Index-LTP": st.column_config.NumberColumn("Index-LTP", help="Underlying Index LTP from oi_strength table at trade entry (used to validate constructed option strike)", format="%.2f"),
                 "Option Type": st.column_config.TextColumn("Option Type", help="Option contract type: CE (Call) or PE (Put)"),
+                "Current Capital": st.column_config.NumberColumn(
+                    "Current Capital",
+                    help=f"Current Capital till date = Starting Capital (₹{starting_capital:,.2f}) + Cumulative Net P&L",
+                    format="₹%.2f",
+                ),
                 "session_date": st.column_config.TextColumn("Session Date"),
                 "status": st.column_config.TextColumn("Status", help="ACTIVE (Open), CLOSED, or NO_TRADE"),
                 "Margin used": st.column_config.TextColumn("Margin used", help="Margin used per trade = Quantity × Entry Price"),
@@ -1567,11 +2589,112 @@ def render_live_trade_module():
             hide_index=True,
             column_config={
                 "Display_ID": st.column_config.TextColumn("Trade Identifier", help="Daily live trade run identifier mapped to Strategy Name"),
+                "day": st.column_config.TextColumn("day", help="Weekday name of trade entry (e.g. Monday, Tuesday...)"),
+                "Nifty_Expiry": st.column_config.TextColumn("Nifty_Expiry", help="NIFTY Expiry day indicator (yes/no). Weekly Tuesday expiry; if Tuesday is an exchange holiday, preponed to Monday."),
                 "Instrument": st.column_config.TextColumn("Instrument", help="Active constructed instrument / contract symbol (option chain name)"),
                 "Index-LTP": st.column_config.NumberColumn("Index-LTP", help="Underlying Index LTP from oi_strength table at trade entry (used to validate constructed option strike)", format="%.2f"),
                 "Option Type": st.column_config.TextColumn("Option Type", help="Option contract type: CE (Call) or PE (Put)"),
+                "Current Capital": st.column_config.NumberColumn(
+                    "Current Capital",
+                    help=f"Current Capital till date = Starting Capital (₹{capital:,.2f}) + Cumulative Net P&L",
+                    format="₹%.2f",
+                ),
             },
         )
+
+        # ==============================================================================
+        # 1. OI Pulse Daily Data Capture Report
+        # ==============================================================================
+        st.markdown("---")
+        st.subheader("📊 OI Pulse Daily Data Capture Report")
+        st.caption("Daily record counts captured in SQLite `oi_strength` database with weekday and NIFTY expiry day indicators.")
+
+        df_oi_summary_live = get_oi_pulse_daily_summary(
+            db_path="data/backtest.db",
+            date_from=strat_from if strat_from else None,
+            date_to=strat_to if strat_to else None,
+        )
+
+        if not df_oi_summary_live.empty:
+            col_oi1, col_oi2 = st.columns([3, 1])
+            with col_oi1:
+                st.caption(f"Showing **{len(df_oi_summary_live)} trading day(s)** captured within strategy evaluation range.")
+            with col_oi2:
+                st.download_button(
+                    label="📥 Export OI Pulse Summary CSV",
+                    data=df_oi_summary_live.to_csv(index=False).encode("utf-8"),
+                    file_name=f"oi_pulse_daily_summary_live_{selected_strat}.csv",
+                    mime="text/csv",
+                    key="dl_oi_pulse_summary_live",
+                    use_container_width=True,
+                )
+            st.dataframe(
+                df_oi_summary_live,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Date": st.column_config.TextColumn("Date", help="Trading date (DD-MM-YYYY)"),
+                    "Day": st.column_config.TextColumn("Day", help="Weekday name"),
+                    "Nifty_Expiry": st.column_config.TextColumn(
+                        "Nifty_Expiry",
+                        help="NIFTY Expiry day indicator (yes/no). Tuesday normal weekly expiry; if Tuesday is NSE holiday, Monday is expiry.",
+                    ),
+                    "rows_captured": st.column_config.NumberColumn(
+                        "Rows Captured",
+                        help="Total discrete 1-minute OI pulse readings recorded for the date",
+                        format="%d",
+                    ),
+                    "start_time": st.column_config.TextColumn("First Time", help="Earliest timestamp recorded"),
+                    "end_time": st.column_config.TextColumn("Last Time", help="Latest timestamp recorded"),
+                },
+            )
+        else:
+            st.info("No OI Pulse data found for the selected date range.")
+
+        # ==============================================================================
+        # 2. Live Studio Connection & Operational Status Timeline Report
+        # ==============================================================================
+        st.markdown("---")
+        st.subheader("📡 Live Studio Connection & Operational Status Timeline")
+        st.caption("Historical & real-time log of when Live Studio was in Standby, Connected, or Disconnected for this strategy.")
+
+        df_conn_timeline_live = get_studio_connection_timeline(
+            strategy_name=selected_strat,
+            date_from=strat_from if strat_from else None,
+            date_to=strat_to if strat_to else None,
+            studio_type="Live Studio",
+        )
+
+        if not df_conn_timeline_live.empty:
+            col_c1, col_c2 = st.columns([3, 1])
+            with col_c1:
+                st.caption(f"Timeline intervals for strategy **`{selected_strat}`** ({len(df_conn_timeline_live)} entries).")
+            with col_c2:
+                st.download_button(
+                    label="📥 Export Connection Status CSV",
+                    data=df_conn_timeline_live.to_csv(index=False).encode("utf-8"),
+                    file_name=f"live_studio_connection_timeline_{selected_strat}.csv",
+                    mime="text/csv",
+                    key="dl_live_studio_connection_timeline",
+                    use_container_width=True,
+                )
+            st.dataframe(
+                df_conn_timeline_live,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Date": st.column_config.TextColumn("Date"),
+                    "Studio": st.column_config.TextColumn("Studio"),
+                    "Strategy": st.column_config.TextColumn("Strategy"),
+                    "From": st.column_config.TextColumn("From", help="Start time of status"),
+                    "To": st.column_config.TextColumn("To", help="End time of status"),
+                    "Status": st.column_config.TextColumn("Status", help="STANDBY / CONNECTED / DISCONNECTED"),
+                    "Duration": st.column_config.TextColumn("Duration"),
+                    "Details": st.column_config.TextColumn("Activity Details"),
+                },
+            )
+        else:
+            st.info(f"No connection log entries found for strategy `{selected_strat}`.")
 
     else:
         st.info(f"No live trades recorded yet for strategy `{selected_strat}` within the previous one month.")

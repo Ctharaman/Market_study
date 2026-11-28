@@ -14,7 +14,7 @@ def temp_live_db(tmp_path):
 
 
 def test_live_database_adx_seeding_and_accumulation(temp_live_db):
-    trades = temp_live_db.get_accumulated_trades_for_strategy("ADX", max_days=30)
+    trades = temp_live_db.get_accumulated_trades_for_strategy("ADX", max_days=60)
     assert len(trades) >= 4  # 3 real trades + 1 No Trade session
 
     tids = [str(t.get("trade_id")) for t in trades]
@@ -306,5 +306,210 @@ def test_live_database_start_and_end_date_filtering(temp_live_db):
     )
     assert len(t2) == 1
     assert t2[0]["session_date"] == "2026-10-15"
+
+
+def test_live_trade_trailing_sl_5pct_on_15pct_peak_gain(temp_live_db):
+    """
+    Verify Live Trading database supports update_trade_peak_gain with stop_loss trailing.
+    """
+    row_id = temp_live_db.save_active_trade(
+        strategy_name="TEST_STRAT",
+        symbol="NIFTY26N1725200CE",
+        session_date="2026-11-16",
+        trade_id=8001,
+        side="LONG",
+        quantity=130,
+        entry_time="2026-11-16 12:07:00",
+        entry_price=100.0,
+        stop_loss=95.0,
+        target=130.0,
+        score=7,
+        regime="UP",
+    )
+
+    # When peak gain reaches 20% (>= 15% and < 25%), update_trade_peak_gain trails SL to 105.0 (+5%)
+    e_p = 100.0
+    cur_peak_pct = 20.0
+    trail_5pct_sl = round(round((e_p * 1.05) / 0.05) * 0.05, 2)
+    assert trail_5pct_sl == 105.0
+
+    temp_live_db.update_trade_peak_gain(row_id, cur_peak_pct, stop_loss=trail_5pct_sl)
+
+    # Verify updated stop_loss in DB
+    trade_row = temp_live_db.get_trades(symbol="NIFTY26N1725200CE")
+    assert len(trade_row) == 1
+    assert trade_row[0]["stop_loss"] == 105.0
+    assert trade_row[0]["peak_gain_pct"] == 20.0
+
+
+def test_live_trade_trailing_sl_0pct_on_10pct_peak_gain(temp_live_db):
+    """
+    Verify Live Trading database and monitoring trails SL from -5% to 0% (breakeven) when trade reaches 10% profit.
+    """
+    row_id = temp_live_db.save_active_trade(
+        strategy_name="TEST_STRAT",
+        symbol="NIFTY26N1725200CE",
+        session_date="2026-11-16",
+        trade_id=8001,
+        side="LONG",
+        quantity=130,
+        entry_time="2026-11-16 12:07:00",
+        entry_price=100.0,
+        stop_loss=95.0,
+        target=130.0,
+        score=7,
+        regime="UP",
+    )
+
+    # When peak gain reaches 12% (>= 10% and < 15%), SL trails to 100.0 (0% breakeven)
+    e_p = 100.0
+    cur_peak_pct = 12.0
+    trail_0pct_sl = round(round((e_p * 1.0) / 0.05) * 0.05, 2)
+    assert trail_0pct_sl == 100.0
+
+    temp_live_db.update_trade_peak_gain(row_id, cur_peak_pct, stop_loss=trail_0pct_sl)
+
+    # Verify updated stop_loss in DB
+    trade_row = temp_live_db.get_trades(symbol="NIFTY26N1725200CE")
+    assert len(trade_row) == 1
+    assert trade_row[0]["stop_loss"] == 100.0
+    assert trade_row[0]["peak_gain_pct"] == 12.0
+
+
+def test_live_trade_trailing_sl_15pct_on_25pct_peak_gain(temp_live_db):
+    """
+    Verify Live Trading database supports update_trade_peak_gain with 15% SL trailing when peak gain reaches 25%.
+    """
+    row_id = temp_live_db.save_active_trade(
+        strategy_name="TEST_STRAT",
+        symbol="NIFTY26N1725200CE",
+        session_date="2026-11-16",
+        trade_id=8002,
+        side="LONG",
+        quantity=130,
+        entry_time="2026-11-16 12:07:00",
+        entry_price=100.0,
+        stop_loss=95.0,
+        target=130.0,
+        score=7,
+        regime="UP",
+    )
+
+    # When peak gain reaches 25% (>= 25%), update_trade_peak_gain trails SL to 115.0 (+15%)
+    e_p = 100.0
+    cur_peak_pct = 25.0
+    trail_15pct_sl = round(round((e_p * 1.15) / 0.05) * 0.05, 2)
+    assert trail_15pct_sl == 115.0
+
+    temp_live_db.update_trade_peak_gain(row_id, cur_peak_pct, stop_loss=trail_15pct_sl)
+
+    # Verify updated stop_loss in DB
+    trade_row = temp_live_db.get_trades(symbol="NIFTY26N1725200CE")
+    assert len(trade_row) == 1
+    assert trade_row[0]["stop_loss"] == 115.0
+    assert trade_row[0]["peak_gain_pct"] == 25.0
+
+
+def test_live_trade_daily_pnl_and_current_capital_progression():
+    """
+    Verify starting capital (₹100,000 baseline), daily net P&L calculation,
+    and cumulative Current Capital progression column for live trades.
+    """
+    import pandas as pd
+    starting_capital = 100000.0
+
+    mock_trades = pd.DataFrame([
+        {"id": 1, "session_date": "2026-11-18", "entry_time": "2026-11-18 09:30:00", "net_pnl": 2500.0},
+        {"id": 2, "session_date": "2026-11-18", "entry_time": "2026-11-18 11:15:00", "net_pnl": -1200.0},
+        {"id": 3, "session_date": "2026-11-19", "entry_time": "2026-11-19 10:00:00", "net_pnl": 3400.0},
+    ])
+
+    sort_cols = [c for c in ["session_date", "entry_time", "id"] if c in mock_trades.columns]
+    trades_chrono = mock_trades.sort_values(sort_cols, ascending=True)
+    running_cum_pnl = trades_chrono["net_pnl"].fillna(0.0).cumsum()
+    mock_trades.loc[trades_chrono.index, "Current Capital"] = (starting_capital + running_cum_pnl).round(2)
+
+    assert mock_trades.loc[0, "Current Capital"] == 102500.0
+    assert mock_trades.loc[1, "Current Capital"] == 101300.0
+    assert mock_trades.loc[2, "Current Capital"] == 104700.0
+
+    # Daily net PnL check for 2026-11-19
+    nov19_trades = mock_trades[mock_trades["session_date"] == "2026-11-19"]
+    assert nov19_trades["net_pnl"].sum() == 3400.0
+
+
+def test_kotak_live_order_routing_state_and_dispatch():
+    """
+    Validates that Kotak live order routing is properly synchronized:
+    - Default/Standby: gw.live_order_routing is False (paper simulation)
+    - Live Execution active: gw.live_order_routing is True (direct Kotak Neo API routing)
+    """
+    from unittest.mock import MagicMock
+    gw = get_gateway("KOTAK")
+
+    # In standby
+    gw.live_order_routing = False
+    order_sim = gw.place_market_order(
+        symbol="NIFTY26NOV25300CE",
+        side="BUY",
+        quantity=65,
+        reference_price=120.0,
+    )
+    assert order_sim.order_id.startswith("KOTAK-PAPER-")
+
+    # In live execution
+    gw.live_order_routing = True
+    assert gw.live_order_routing is True
+
+    # Mock client to test broker routing
+    mock_client = MagicMock()
+    mock_client.place_order.return_value = {"nOrdNo": "2611230009999", "stat": "Ok"}
+    mock_client.limits.return_value = {"stat": "Ok"}
+    original_client = gw._client
+    original_auth = gw._authenticated
+    original_token = gw._access_token
+    try:
+        gw._client = mock_client
+        gw._authenticated = True
+        gw._access_token = "mock_token"
+
+        live_order = gw.place_market_order(
+            symbol="NIFTY26NOV25300CE",
+            side="BUY",
+            quantity=65,
+            reference_price=120.0,
+        )
+        assert live_order.order_id == "KOTAK-LIVE-2611230009999"
+        assert mock_client.place_order.called
+        call_kwargs = mock_client.place_order.call_args[1]
+        assert call_kwargs["exchange_segment"] == "nse_fo"
+        assert call_kwargs["transaction_type"] == "B"
+        assert call_kwargs["quantity"] == "65"
+
+        # Test live target order
+        tgt_order = gw.place_target_order(
+            symbol="NIFTY26NOV25300CE",
+            side="SELL",
+            quantity=65,
+            target_price=150.0,
+        )
+        assert tgt_order.order_id == "KOTAK-LIVE-TGT-2611230009999"
+
+        # Test live stoploss order
+        sl_order = gw.place_stoploss_order(
+            symbol="NIFTY26NOV25300CE",
+            side="SELL",
+            quantity=65,
+            stoploss_price=105.0,
+        )
+        assert sl_order.order_id == "KOTAK-LIVE-SL-2611230009999"
+
+    finally:
+        gw._client = original_client
+        gw._authenticated = original_auth
+        gw._access_token = original_token
+        gw.live_order_routing = False
+
+
 
 

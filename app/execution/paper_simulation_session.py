@@ -1,3 +1,4 @@
+import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime, time
 from typing import Any, Dict, List, Optional
@@ -10,6 +11,8 @@ from app.execution.market_feed import HistoricalReplayFeed
 from app.execution.paper_broker import PaperBroker
 from app.execution.streaming_strategy_engine import StreamingSignal, StreamingStrategyEngine
 from app.strategy.strategy_store import get_strategy
+
+logger = logging.getLogger(__name__)
 
 
 class PaperSimulationSession:
@@ -89,6 +92,7 @@ class PaperSimulationSession:
         self.trail_beyond_target = bool(self.ind_cfg.get("trail_beyond_target", self.risk_cfg.get("trail_beyond_target", False)))
 
         self.max_daily_loss = float(self.risk_cfg.get("max_daily_loss", 2000.0))
+        self.daily_loss = 0.0
         self.lot_size = max(1, int(self.risk_cfg.get("lot_size", 1)))
         self.short_lot_size = max(1, int(self.ind_cfg.get("short_lot_size", self.risk_cfg.get("short_lot_size", 1))))
         self.risk_per_trade_pct = float(self.risk_cfg.get("risk_per_trade_pct", 0.01))
@@ -112,6 +116,7 @@ class PaperSimulationSession:
         )
         self._apply_warmup()
         self.open_trade = None
+        self.daily_loss = 0.0
         self.trade_history.clear()
         self.order_history.clear()
         self.equity_curve.clear()
@@ -202,10 +207,36 @@ class PaperSimulationSession:
 
         # B. Long Trade Stop Loss / Target Checks
         elif side == "LONG":
+            t["peak_price"] = max(t.get("peak_price", t["entry_price"]), high_p)
+            peak_gain_pct = (t["peak_price"] - t["entry_price"]) / t["entry_price"] * 100.0 if t["entry_price"] > 0 else 0.0
+            close_gain_pct = (float(candle["close"]) - t["entry_price"]) / t["entry_price"] * 100.0 if t["entry_price"] > 0 else 0.0
+            gain_val = max(peak_gain_pct, close_gain_pct)
+            if gain_val >= 25.0:
+                n = int((gain_val - 25.0) // 15.0)
+                new_tgt_pct = 45.0 + n * 15.0
+                new_sl_pct = 15.0 + n * 15.0
+                trailed_tgt = round(t["entry_price"] * (1.0 + new_tgt_pct / 100.0), 2)
+                trailed_sl = round(t["entry_price"] * (1.0 + new_sl_pct / 100.0), 2)
+                if trailed_tgt > t["target"]:
+                    t["target"] = trailed_tgt
+                if trailed_sl > t["stop_loss"]:
+                    t["stop_loss"] = trailed_sl
+                    t["trailing_active"] = True
+            elif gain_val >= 15.0:
+                trail_5pct = round(t["entry_price"] * 1.05, 2)
+                if trail_5pct > t["stop_loss"]:
+                    t["stop_loss"] = trail_5pct
+                    t["trailing_active"] = True
+            elif gain_val >= 10.0:
+                trail_0pct = round(t["entry_price"] * 1.0, 2)
+                if trail_0pct > t["stop_loss"]:
+                    t["stop_loss"] = trail_0pct
+                    t["trailing_active"] = True
+
             if low_p <= t["stop_loss"]:
                 exit_triggered = True
                 exit_price = min(t["stop_loss"], open_p)
-                exit_reason = "STOP_LOSS"
+                exit_reason = "TRAILING_STOP" if (t.get("trailing_active") or t["stop_loss"] >= t["entry_price"]) else "STOP_LOSS"
             elif high_p >= t["target"]:
                 if self.trail_beyond_target:
                     # Runner Mode: lock in target and keep trailing
@@ -223,13 +254,40 @@ class PaperSimulationSession:
                 new_sl = float(candle["close"]) - offset
                 if new_sl > t["stop_loss"]:
                     t["stop_loss"] = round(new_sl, 2)
+                    t["trailing_active"] = True
 
         # C. Short Trade Stop Loss / Target Checks
         elif side == "SHORT":
+            t["trough_price"] = min(t.get("trough_price", t["entry_price"]), low_p)
+            peak_gain_pct = (t["entry_price"] - t["trough_price"]) / t["entry_price"] * 100.0 if t["entry_price"] > 0 else 0.0
+            close_gain_pct = (t["entry_price"] - float(candle["close"])) / t["entry_price"] * 100.0 if t["entry_price"] > 0 else 0.0
+            gain_val = max(peak_gain_pct, close_gain_pct)
+            if gain_val >= 25.0:
+                n = int((gain_val - 25.0) // 15.0)
+                new_tgt_pct = 45.0 + n * 15.0
+                new_sl_pct = 15.0 + n * 15.0
+                trailed_tgt = round(t["entry_price"] * (1.0 - new_tgt_pct / 100.0), 2)
+                trailed_sl = round(t["entry_price"] * (1.0 - new_sl_pct / 100.0), 2)
+                if trailed_tgt < t["target"]:
+                    t["target"] = trailed_tgt
+                if trailed_sl < t["stop_loss"]:
+                    t["stop_loss"] = trailed_sl
+                    t["trailing_active"] = True
+            elif gain_val >= 15.0:
+                trail_5pct = round(t["entry_price"] * 0.95, 2)
+                if trail_5pct < t["stop_loss"]:
+                    t["stop_loss"] = trail_5pct
+                    t["trailing_active"] = True
+            elif gain_val >= 10.0:
+                trail_0pct = round(t["entry_price"] * 1.0, 2)
+                if trail_0pct < t["stop_loss"]:
+                    t["stop_loss"] = trail_0pct
+                    t["trailing_active"] = True
+
             if high_p >= t["stop_loss"]:
                 exit_triggered = True
                 exit_price = max(t["stop_loss"], open_p)
-                exit_reason = "STOP_LOSS"
+                exit_reason = "TRAILING_STOP" if (t.get("trailing_active") or t["stop_loss"] <= t["entry_price"]) else "STOP_LOSS"
             elif low_p <= t["target"]:
                 if self.trail_beyond_target:
                     t["target_reached"] = True
@@ -245,6 +303,7 @@ class PaperSimulationSession:
                 new_sl = float(candle["close"]) + offset
                 if new_sl < t["stop_loss"]:
                     t["stop_loss"] = round(new_sl, 2)
+                    t["trailing_active"] = True
 
         if exit_triggered:
             self._close_position(exit_price, exit_reason, ts)
@@ -283,6 +342,8 @@ class PaperSimulationSession:
             "score": t["score"],
         }
         self.trade_history.append(closed_trade)
+        if net_pnl < 0:
+            self.daily_loss += abs(net_pnl)
         self.order_history.append({
             "order_id": order.order_id,
             "timestamp": str(ts),
@@ -316,9 +377,15 @@ class PaperSimulationSession:
         if not (self.entry_start <= c_time <= self.entry_end):
             return
 
-        # Check Daily Loss Circuit Breaker
+        # Dynamic capital multiplier & scaled daily loss limit
         bal = self.broker.get_balance()
-        if bal["net_realized_pnl"] <= -abs(self.max_daily_loss):
+        base_capital = float(self.initial_capital or 100_000.0)
+        curr_equity = float(bal.get("equity", bal.get("cash", base_capital)))
+        capital_mult = max(1, int(curr_equity // base_capital))
+        eff_max_daily_loss = abs(self.max_daily_loss) * capital_mult
+
+        # Check Daily Loss Circuit Breaker: total daily loss (not offset by profits)
+        if self.daily_loss >= eff_max_daily_loss or bal["net_realized_pnl"] <= -eff_max_daily_loss:
             return
 
         decision = signal.decision
@@ -330,11 +397,12 @@ class PaperSimulationSession:
         if curr_cash < 5000.0:
             return
 
-        risk_amount = curr_cash * self.risk_per_trade_pct
+        risk_amount = curr_cash * self.risk_per_trade_pct * capital_mult
         sl_points = close_p * (self.stoploss_pct / 100.0)
         calc_qty = max(1, int(risk_amount / max(sl_points, 1.0)))
-        lot = self.lot_size if decision == "LONG" else self.short_lot_size
-        qty = max(lot, (calc_qty // lot) * lot)
+        unit_lot = self.lot_size if decision == "LONG" else self.short_lot_size
+        lot = unit_lot * capital_mult
+        qty = max(lot, (calc_qty // unit_lot) * unit_lot * capital_mult)
 
         # Cap by available cash
         max_possible = max(1, int(curr_cash / close_p))

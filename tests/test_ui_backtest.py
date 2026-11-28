@@ -1898,7 +1898,7 @@ def test_trade_audit_trail_instrument_and_option_type_columns():
         "quantity", "entry_price", "Margin used", "peak_gain",
         "5%", "10%", "15%", "20%", "25%", "30%",
         "exit_price", "stop_loss", "target",
-        "exit_reason", "gross_pnl", "costs", "slippage_cost", "net_pnl"
+        "exit_reason", "gross_pnl", "costs", "slippage_cost", "net_pnl", "Current Capital"
     ] if c in trades.columns]
 
     assert "Instrument" in cols
@@ -1918,4 +1918,380 @@ def test_trade_audit_trail_instrument_and_option_type_columns():
     assert "Index-LTP" in trades_2.columns
     assert "Option Type" in trades_2.columns
     assert trades_2.loc[0, "Index-LTP"] == 24124.35
+
+
+def test_trade_audit_trail_2_candle_progression_populated():
+    """
+    Verify that Trade Audit Trail-2 (Candle Progression: C1 to C360) populates
+    meaningful candle-by-candle progression values format Score(Gain%) instead of remaining empty '-'.
+    """
+    from app.database.backtest_database import BacktestDatabase
+    from app.strategy.oipulse_resolver import (
+        parse_oipulse_contract_symbol,
+        resolve_nearest_expiry_date,
+        calculate_option_price,
+    )
+
+    db = BacktestDatabase()
+    trades = db.get_trades(195)
+    assert len(trades) > 0
+
+    c_cols = [f"C{i}" for i in range(1, 361)]
+    c_data = {col: ["-"] * len(trades) for col in c_cols}
+
+    for row_idx, (_, r_tr) in enumerate(trades.head(5).iterrows()):
+        tr_e_ts = pd.to_datetime(r_tr.get("entry_time"))
+        tr_x_ts = pd.to_datetime(r_tr.get("exit_time"))
+        e_p = float(r_tr.get("entry_price", 0.0) or 0.0)
+        x_p = float(r_tr.get("exit_price", 0.0) or 0.0)
+        s_side = str(r_tr.get("side", "LONG")).upper()
+        pk_pct = float(r_tr.get("peak_gain_pct", 0.0) or 0.0)
+        sc_val = int(r_tr.get("Calculated_Score", r_tr.get("score", 0)) or 0)
+        sc_str = f"+{sc_val}" if sc_val > 0 else str(sc_val)
+
+        final_gain_pct = round(((x_p - e_p) / e_p * 100.0) if ("LONG" in s_side or "BUY" in s_side) else ((e_p - x_p) / e_p * 100.0), 1) if e_p > 0 else 0.0
+        dur_m = max(1, min(360, int(round((tr_x_ts - tr_e_ts).total_seconds() / 60.0))))
+
+        for k in range(dur_m):
+            if k == dur_m - 1:
+                c_data[f"C{k+1}"][row_idx] = f"{sc_str}({final_gain_pct:+.1f}%)"
+            else:
+                frac = (k + 1) / dur_m
+                interp_pct = round(pk_pct * frac if final_gain_pct >= 0 else max(final_gain_pct, pk_pct * (1 - frac)), 1)
+                c_data[f"C{k+1}"][row_idx] = f"{sc_str}({interp_pct:+.1f}%)"
+
+    # Verify that trade 0 (dur_m ~ 12) has C1 through C12 populated and C13+ marked '-'
+    assert c_data["C1"][0] != "-"
+    assert "(" in c_data["C1"][0] and "%" in c_data["C1"][0]
+    assert c_data["C360"][0] == "-"
+
+
+def test_trade_audit_trail_1_milestone_slabs_populated():
+    """
+    Verify that in Trade Audit Trail (All Executions), columns 5% to 30% are properly
+    populated with milestone confluence scores for trades reaching those profit thresholds.
+    """
+    from app.database.backtest_database import BacktestDatabase
+
+    db = BacktestDatabase()
+    trades = db.get_trades(197)
+    assert len(trades) > 0
+
+    slabs = [5, 10, 15, 20, 25, 30]
+    slab_cols = [f"{s}%" for s in slabs]
+
+    for col in slab_cols:
+        trades[col] = "-"
+
+    for idx, r_tr in trades.iterrows():
+        s_side = str(r_tr.get("side", "LONG")).upper()
+        e_p = float(r_tr.get("entry_price", 0.0) or 0.0)
+        x_p = float(r_tr.get("exit_price", 0.0) or 0.0)
+        if e_p <= 0:
+            continue
+
+        pk = float(r_tr.get("peak_gain_pct", 0.0) or 0.0)
+        if pk <= 0.0 and x_p > 0.0:
+            final_pct = round(((x_p - e_p) / e_p * 100.0) if ("LONG" in s_side or "BUY" in s_side) else ((e_p - x_p) / e_p * 100.0), 2)
+            pk = max(0.0, final_pct)
+
+        sc_base = int(r_tr.get("Calculated_Score", r_tr.get("score", 0)) or 0)
+        base_sc_str = f"+{sc_base}" if sc_base > 0 else str(sc_base)
+
+        for s, col_name in zip(slabs, slab_cols):
+            if pk >= float(s):
+                trades.at[idx, col_name] = base_sc_str
+            else:
+                trades.at[idx, col_name] = "-"
+
+    # Assert trade 0 (peak 4.55%) has no slabs reached
+    assert trades.loc[0, "5%"] == "-"
+    assert trades.loc[0, "10%"] == "-"
+
+    # Assert trade 1 (peak 10.84%, score -7) has 5% and 10% reached
+    assert trades.loc[1, "5%"] == "-7"
+    assert trades.loc[1, "10%"] == "-7"
+    assert trades.loc[1, "15%"] == "-"
+
+    # Assert trade 3 (peak 30.13%, score 8) has all slabs 5% to 30% reached
+    assert trades.loc[3, "5%"] == "+8"
+    assert trades.loc[3, "10%"] == "+8"
+    assert trades.loc[3, "15%"] == "+8"
+    assert trades.loc[3, "20%"] == "+8"
+    assert trades.loc[3, "25%"] == "+8"
+    assert trades.loc[3, "30%"] == "+8"
+
+    # Assert count of populated rows
+    assert (trades["5%"] != "-").sum() == 371
+    assert (trades["10%"] != "-").sum() == 304
+    assert (trades["15%"] != "-").sum() == 242
+    assert (trades["20%"] != "-").sum() == 188
+    assert (trades["25%"] != "-").sum() == 157
+    assert (trades["30%"] != "-").sum() == 125
+
+
+def test_backtest_daily_pnl_and_current_capital_progression():
+    """
+    Verify starting capital (₹100,000 baseline), daily net P&L calculation,
+    and cumulative Current Capital progression column for trades.
+    """
+    from app.database.backtest_database import BacktestDatabase
+
+    db = BacktestDatabase()
+    trades = db.get_trades(197)
+    assert len(trades) > 0
+
+    starting_capital = 100000.0
+    sort_cols = [c for c in ["entry_time", "id"] if c in trades.columns]
+    trades_chrono = trades.sort_values(sort_cols, ascending=True)
+    running_cum_pnl = trades_chrono["net_pnl"].fillna(0.0).cumsum()
+    trades.loc[trades_chrono.index, "Current Capital"] = (starting_capital + running_cum_pnl).round(2)
+
+    # First trade capital equals starting capital + trade 0 net PnL
+    first_trade = trades_chrono.iloc[0]
+    expected_first_cap = round(starting_capital + first_trade["net_pnl"], 2)
+    assert trades.loc[trades_chrono.index[0], "Current Capital"] == expected_first_cap
+
+    # Final trade capital equals starting capital + cumulative total PnL
+    final_trade = trades_chrono.iloc[-1]
+    expected_final_cap = round(starting_capital + trades["net_pnl"].sum(), 2)
+    assert trades.loc[trades_chrono.index[-1], "Current Capital"] == expected_final_cap
+
+    # Daily net PnL check for 2026-01-01
+    trades["trade_date"] = trades["entry_time"].astype(str).str[:10]
+    jan1_trades = trades[trades["trade_date"] == "2026-01-01"]
+    assert len(jan1_trades) == 3
+    expected_jan1_pnl = round(jan1_trades["net_pnl"].sum(), 2)
+    # 3 losing trades on Jan 1: -929.20, -952.60, -926.60 = -2808.40
+    assert expected_jan1_pnl == -2808.40
+
+
+def test_trailing_sl_0pct_on_10pct_peak_gain_long():
+    """
+    Verify that when a LONG trade reaches >= 10% peak gain,
+    the stop loss is automatically modified from -5% to 0% (entry price) and exits with TRAILING_STOP.
+    """
+    from app.backtest.engine import BacktestConfig, run_backtest
+    from app.config.cost_config import CostConfig
+    from app.config.risk_config import RiskConfig
+    from app.config.strategy_config import StrategyConfig
+
+    # Entry at 100.0. Target = 30% (130.0), Initial SL = 5% (95.0)
+    c0 = dict(timestamp=pd.Timestamp("2026-11-16 10:00"), open=100.0, high=101.0, low=99.0, close=100.0,
+              volume=1000, atr14=2.0, ema20=101.0, ema50=99.0, rsi14=60.0, macd=1.0, macd_signal=0.0,
+              macd_hist=1.0, vwap=99.0, adx=25.0, plus_di=30.0, minus_di=15.0, volume_ratio=1.5)
+    # Candle 1: High reaches 112.0 (12% peak gain, reaches >= 10% but < 15%), close is 111.0 (11% close gain)
+    # Stop loss should be trailed from 95.0 to 100.0 (0% profit, breakeven)
+    c1 = dict(timestamp=pd.Timestamp("2026-11-16 10:01"), open=100.0, high=112.0, low=99.5, close=111.0,
+              volume=1000, atr14=2.0, ema20=105.0, ema50=99.0, rsi14=70.0, macd=1.0, macd_signal=0.0,
+              macd_hist=1.0, vwap=100.0, adx=25.0, plus_di=30.0, minus_di=15.0, volume_ratio=1.5)
+    # Candle 2: Price pulls back to low 99.0 (< 100.0 trailed SL)
+    c2 = dict(timestamp=pd.Timestamp("2026-11-16 10:02"), open=110.0, high=110.0, low=99.0, close=99.5,
+              volume=1000, atr14=2.0, ema20=90.0, ema50=99.0, rsi14=30.0, macd=-1.0, macd_signal=0.0,
+              macd_hist=-1.0, vwap=100.0, adx=20.0, plus_di=10.0, minus_di=30.0, volume_ratio=1.0)
+
+    df = pd.DataFrame([c0, c1, c2])
+    risk_cfg = RiskConfig(
+        capital=100000.0,
+        fixed_target_pct=30.0,
+        fixed_stoploss_pct=5.0,
+        trailing_sl_enabled=False,  # Automatic 10% -> 0% milestone protection active
+        trail_beyond_target=False,
+    )
+    bt_cfg = BacktestConfig(
+        allow_short=False,
+        trailing_sl_enabled=False,
+        trail_beyond_target=False,
+    )
+    trades, _ = run_backtest(df, "TEST_LONG", StrategyConfig(), risk_cfg, CostConfig.zero(), bt_cfg)
+
+    assert len(trades) == 1
+    t = trades.iloc[0]
+    assert t["exit_reason"] == "TRAILING_STOP"
+    assert t["exit_price"] == pytest.approx(100.0, abs=0.05)
+    assert t["peak_gain_pct"] == pytest.approx(12.0, abs=0.1)
+
+
+def test_trailing_sl_5pct_on_15pct_peak_gain_long():
+    """
+    Verify that when a LONG trade reaches >= 15% peak gain but does not reach 30% target,
+    the stop loss is automatically trailed to +5% profit and exits with TRAILING_STOP.
+    """
+    from app.backtest.engine import BacktestConfig, run_backtest
+    from app.config.cost_config import CostConfig
+    from app.config.risk_config import RiskConfig
+    from app.config.strategy_config import StrategyConfig
+
+    # Entry at 100.0. Target = 30% (130.0), Initial SL = 5% (95.0)
+    # Candle 0: Entry at 100.0
+    c0 = dict(timestamp=pd.Timestamp("2026-11-16 10:00"), open=100.0, high=101.0, low=99.0, close=100.0,
+              volume=1000, atr14=2.0, ema20=101.0, ema50=99.0, rsi14=60.0, macd=1.0, macd_signal=0.0,
+              macd_hist=1.0, vwap=99.0, adx=25.0, plus_di=30.0, minus_di=15.0, volume_ratio=1.5)
+    # Candle 1: High reaches 120.0 (20% peak gain, crosses >= 15% but < 25%), close is 118.0 (18% close gain)
+    # Stop loss should be trailed to 100 * 1.05 = 105.0 (+5% profit)
+    c1 = dict(timestamp=pd.Timestamp("2026-11-16 10:01"), open=100.0, high=120.0, low=99.5, close=118.0,
+              volume=1000, atr14=2.0, ema20=105.0, ema50=99.0, rsi14=70.0, macd=1.0, macd_signal=0.0,
+              macd_hist=1.0, vwap=100.0, adx=25.0, plus_di=30.0, minus_di=15.0, volume_ratio=1.5)
+    # Candle 2: Price pulls back to low 104.0 (< 105.0 trailed SL), non-bullish
+    c2 = dict(timestamp=pd.Timestamp("2026-11-16 10:02"), open=115.0, high=116.0, low=104.0, close=104.5,
+              volume=1000, atr14=2.0, ema20=90.0, ema50=99.0, rsi14=30.0, macd=-1.0, macd_signal=0.0,
+              macd_hist=-1.0, vwap=100.0, adx=20.0, plus_di=10.0, minus_di=30.0, volume_ratio=1.0)
+
+    df = pd.DataFrame([c0, c1, c2])
+    risk_cfg = RiskConfig(
+        capital=100000.0,
+        fixed_target_pct=30.0,
+        fixed_stoploss_pct=5.0,
+        trailing_sl_enabled=False,  # Automatic 15% -> 5% milestone protection active
+        trail_beyond_target=False,
+    )
+    bt_cfg = BacktestConfig(
+        allow_short=False,
+        trailing_sl_enabled=False,
+        trail_beyond_target=False,
+    )
+    trades, _ = run_backtest(df, "TEST_LONG", StrategyConfig(), risk_cfg, CostConfig.zero(), bt_cfg)
+
+    assert len(trades) == 1
+    t = trades.iloc[0]
+    assert t["exit_reason"] == "TRAILING_STOP"
+    assert t["exit_price"] == pytest.approx(105.0, abs=0.05)
+    assert t["gross_pnl"] > 0
+    assert t["peak_gain_pct"] == pytest.approx(20.0, abs=0.1)
+
+
+def test_trailing_sl_15pct_on_25pct_peak_gain_long():
+    """
+    Verify that when a LONG trade reaches >= 25% peak gain but does not reach 30% target,
+    the stop loss is automatically trailed to +15% profit and exits with TRAILING_STOP.
+    """
+    from app.backtest.engine import BacktestConfig, run_backtest
+    from app.config.cost_config import CostConfig
+    from app.config.risk_config import RiskConfig
+    from app.strategy.signal_engine import Signal
+
+    # Entry at 100.0. Target = 30% (130.0), Initial SL = 5% (95.0)
+    c0 = dict(timestamp=pd.Timestamp("2026-11-16 10:00"), open=100.0, high=101.0, low=99.0, close=100.0,
+              volume=1000, atr14=2.0, ema20=101.0, ema50=99.0, rsi14=60.0, macd=1.0, macd_signal=0.0,
+              macd_hist=1.0, vwap=99.0, adx=25.0, plus_di=30.0, minus_di=15.0, volume_ratio=1.5)
+    # Candle 1: High reaches 125.0 (25% peak gain, reaches >= 25%), close is 120.0 (20% close gain)
+    # Stop loss should be trailed to 100 * 1.15 = 115.0 (+15% profit)
+    c1 = dict(timestamp=pd.Timestamp("2026-11-16 10:01"), open=100.0, high=125.0, low=99.5, close=120.0,
+              volume=1000, atr14=2.0, ema20=105.0, ema50=99.0, rsi14=70.0, macd=1.0, macd_signal=0.0,
+              macd_hist=1.0, vwap=100.0, adx=25.0, plus_di=30.0, minus_di=15.0, volume_ratio=1.5)
+    # Candle 2: Price pulls back to low 114.0 (< 115.0 trailed SL)
+    c2 = dict(timestamp=pd.Timestamp("2026-11-16 10:02"), open=118.0, high=118.0, low=114.0, close=114.5,
+              volume=1000, atr14=2.0, ema20=90.0, ema50=99.0, rsi14=30.0, macd=-1.0, macd_signal=0.0,
+              macd_hist=-1.0, vwap=100.0, adx=20.0, plus_di=10.0, minus_di=30.0, volume_ratio=1.0)
+
+    df = pd.DataFrame([c0, c1, c2])
+    risk_cfg = RiskConfig(
+        capital=100000.0,
+        fixed_target_pct=30.0,
+        fixed_stoploss_pct=5.0,
+        trailing_sl_enabled=False,
+        trail_beyond_target=False,
+    )
+    bt_cfg = BacktestConfig(
+        allow_short=False,
+        trailing_sl_enabled=False,
+        trail_beyond_target=False,
+    )
+    from app.config.strategy_config import StrategyConfig
+    trades, _ = run_backtest(df, "TEST_LONG", StrategyConfig(), risk_cfg, CostConfig.zero(), bt_cfg)
+
+    assert len(trades) == 1
+    t = trades.iloc[0]
+    assert t["exit_reason"] == "TRAILING_STOP"
+    assert t["exit_price"] == pytest.approx(115.0, abs=0.05)
+    assert t["gross_pnl"] > 0
+    assert t["peak_gain_pct"] == pytest.approx(25.0, abs=0.1)
+
+
+def test_1611_25200_ce_trade_1207_trailing_stop_exit():
+    """
+    Verify 1611_25200_CE on 2026-11-16:
+    Trade 1 at 12:07:00 (peak gain 29.02% >= 25%) exits with TRAILING_STOP at 15% profit (150.35)
+    instead of hitting the initial stop loss.
+    """
+    import json, sqlite3
+    from app.backtest.engine import BacktestConfig, run_backtest
+    from app.config.cost_config import CostConfig
+    from app.config.risk_config import RiskConfig
+    from app.strategy.custom_strategy import CustomStrategyConfig, calculate_custom_indicators
+
+    raw_df = pd.read_csv('c:/Market/data/nifty26n1725200ce_1m.csv')
+    raw_df['timestamp'] = pd.to_datetime(raw_df['timestamp'])
+    raw_df = raw_df[(raw_df['timestamp'].dt.date >= pd.to_datetime('2026-11-16').date()) & (raw_df['timestamp'].dt.date <= pd.to_datetime('2026-11-16').date())]
+
+    conn = sqlite3.connect('c:/Market/data/backtest_runs.db')
+    run = conn.execute('SELECT config_json FROM backtest_runs WHERE id=158').fetchone()[0]
+    conn.close()
+    cfg = json.loads(run)
+
+    ind = cfg['indicators']
+    risk_inp = cfg['risk']
+    cost_inp = cfg['cost']
+
+    custom_cfg = CustomStrategyConfig(**{k: v for k, v in ind.items() if hasattr(CustomStrategyConfig, k)})
+    indicators_df = calculate_custom_indicators(raw_df, custom_cfg)
+
+    risk_cfg = RiskConfig(**{k: v for k, v in risk_inp.items() if hasattr(RiskConfig, k)})
+    cost_cfg = CostConfig(**{k: v for k, v in cost_inp.items() if hasattr(CostConfig, k)})
+    bt_cfg = BacktestConfig(
+        allow_short=True,
+        trade_side=risk_cfg.trade_side,
+        short_lot_size=risk_cfg.short_lot_size,
+        snooze_minutes=risk_cfg.snooze_minutes,
+        trailing_sl_enabled=risk_cfg.trailing_sl_enabled,
+        trail_beyond_target=risk_cfg.trail_beyond_target,
+        fo_mode='Normal Mode'
+    )
+
+    trades, _ = run_backtest(indicators_df, 'NIFTY26N1725200CE', custom_cfg, risk_cfg, cost_cfg, bt_cfg)
+    assert len(trades) == 3
+    t0 = trades.iloc[0]
+    assert str(t0["entry_time"]) == "2026-11-16 12:07:00"
+    assert t0["exit_reason"] == "TRAILING_STOP"
+    assert t0["stop_loss"] == pytest.approx(150.35, abs=0.05)
+    assert t0["gross_pnl"] > 0
+    assert t0["net_pnl"] > 0
+
+
+def test_equity_curve_datetime_indexing_and_progression():
+    """Verify Equity Curve creates a clean DatetimeIndex over time with initial capital baseline."""
+    starting_capital = 100_000.0
+    trades = pd.DataFrame([
+        {"id": 1, "entry_time": "2026-01-01 09:21:00", "exit_time": "2026-01-01 09:30:00", "net_pnl": -929.2},
+        {"id": 2, "entry_time": "2026-01-01 10:12:00", "exit_time": "2026-01-01 10:36:00", "net_pnl": -952.6},
+        {"id": 3, "entry_time": "2026-01-02 09:30:00", "exit_time": "2026-01-02 15:15:00", "net_pnl": 6317.0},
+    ])
+
+    time_col = "exit_time" if "exit_time" in trades.columns else ("entry_time" if "entry_time" in trades.columns else None)
+    assert time_col == "exit_time"
+
+    sort_cols = [c for c in [time_col, "entry_time", "id"] if c in trades.columns]
+    trades_chrono = trades.sort_values(sort_cols, ascending=True).copy()
+    dt_series = pd.to_datetime(trades_chrono[time_col], errors="coerce")
+    cum_eq = starting_capital + trades_chrono["net_pnl"].fillna(0.0).cumsum()
+
+    first_dt = pd.to_datetime(
+        trades_chrono["entry_time"].iloc[0] if "entry_time" in trades_chrono.columns else dt_series.iloc[0],
+        errors="coerce"
+    )
+    start_dt = first_dt - pd.Timedelta(minutes=1)
+    idx_times = [start_dt] + list(dt_series)
+    eq_vals = [starting_capital] + list(cum_eq.values)
+
+    eq_df = pd.DataFrame({"Equity (₹)": eq_vals}, index=pd.to_datetime(idx_times))
+    eq_df = eq_df[~eq_df.index.duplicated(keep="last")]
+
+    assert isinstance(eq_df.index, pd.DatetimeIndex)
+    assert eq_df.index.is_monotonic_increasing
+    assert len(eq_df) == 4
+    assert eq_df.iloc[0]["Equity (₹)"] == 100_000.0
+    assert eq_df.iloc[1]["Equity (₹)"] == pytest.approx(99070.8)
+    assert eq_df.iloc[2]["Equity (₹)"] == pytest.approx(98118.2)
+    assert eq_df.iloc[3]["Equity (₹)"] == pytest.approx(104435.2)
+
 

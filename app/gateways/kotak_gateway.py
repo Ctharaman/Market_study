@@ -149,6 +149,7 @@ class KotakGateway(BaseBrokerGateway):
         self._cost_cfg = CostConfig(flat_cost_per_order=0.0)
         self._order_counter = 0
         self.live_order_routing = False
+        self.default_product = "NRML"
         self._symbol_token_cache: Dict[str, Tuple[str, str]] = {}
         self._quote_ohlc_cache: Dict[str, Dict[str, float]] = {}
         self._candles_cache: Dict[Tuple[str, str, str, str], Tuple[float, pd.DataFrame]] = {}
@@ -385,6 +386,7 @@ class KotakGateway(BaseBrokerGateway):
             elif isinstance(pos_resp, list):
                 pos_list = pos_resp
 
+            new_positions = {}
             for rp in pos_list:
                 sym = str(rp.get("trdSym") or rp.get("tradingSymbol") or "")
                 net_qty = int(float(rp.get("netQty", 0) or rp.get("flBuyQty", 0) - float(rp.get("flSellQty", 0) or 0)))
@@ -392,7 +394,7 @@ class KotakGateway(BaseBrokerGateway):
                     avg_p = float(rp.get("buyAvgPrc", 0.0) or rp.get("avgPrc", 0.0) or 0.0)
                     ltp = float(rp.get("mktPrc", 0.0) or avg_p)
                     pnl = float(rp.get("urmtom", 0.0) or rp.get("totalPnl", 0.0) or 0.0)
-                    self._positions[sym] = GatewayPosition(
+                    new_positions[sym] = GatewayPosition(
                         symbol=sym,
                         gateway="KOTAK",
                         quantity=net_qty,
@@ -401,6 +403,7 @@ class KotakGateway(BaseBrokerGateway):
                         pnl=pnl,
                         side="LONG" if net_qty > 0 else "SHORT",
                     )
+            self._positions = new_positions
         except Exception as e:
             logger.debug("Kotak positions sync note: %s", e)
 
@@ -459,6 +462,22 @@ class KotakGateway(BaseBrokerGateway):
         # 3. Check in-memory cache for exact symbol
         if target_sym in self._symbol_token_cache:
             return self._symbol_token_cache[target_sym]
+
+        # Standard Kotak Neo Index tokens mapping (NSE Cash Market Index Tokens)
+        INDEX_TOKENS = {
+            "NIFTY": ("26000", "nse_cm"),
+            "NIFTY50": ("26000", "nse_cm"),
+            "NIFTY 50": ("26000", "nse_cm"),
+            "BANKNIFTY": ("26009", "nse_cm"),
+            "NIFTYBANK": ("26009", "nse_cm"),
+            "NIFTY BANK": ("26009", "nse_cm"),
+            "FINNIFTY": ("26037", "nse_cm"),
+            "MIDCPNIFTY": ("26074", "nse_cm"),
+        }
+        if target_sym in INDEX_TOKENS:
+            tok, seg = INDEX_TOKENS[target_sym]
+            self._symbol_token_cache[target_sym] = (tok, seg)
+            return tok, seg
 
         # 4. Resolve from NIFTY_STANDARD_INSTRUMENTS, saved_strategies.json, or Kotak scrip search
         if target_sym:
@@ -1017,6 +1036,9 @@ class KotakGateway(BaseBrokerGateway):
         instrument_key: Optional[str] = None,
         client_order_id: Optional[str] = None,
         reference_price: Optional[float] = None,
+        product: Optional[str] = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> GatewayOrder:
         """
         Executes Kotak Neo Market Order instantly upon candle close.
@@ -1039,12 +1061,15 @@ class KotakGateway(BaseBrokerGateway):
 
             seg = "nse_fo" if ("fo" in str(instrument_key or isin).lower() or len(symbol) > 10) else "nse_cm"
             tx_type = "B" if side.upper() == "BUY" else "S"
+            prod = (product or getattr(self, "default_product", "NRML")).upper()
             order_id = f"KOTAK-LIVE-{datetime.now().strftime('%y%m%d')}-{self._order_counter:05d}"
 
+            # Generate unique client order tag to avoid HTTP 400 "Client OrderID already exists"
+            order_tag = str(client_order_id) if client_order_id else f"KL{datetime.now().strftime('%H%M%S%f')[:8]}"
             try:
                 resp = self._client.place_order(
                     exchange_segment=seg,
-                    product="MIS",
+                    product=prod,
                     price="0",
                     order_type="MKT",
                     quantity=str(quantity),
@@ -1054,7 +1079,7 @@ class KotakGateway(BaseBrokerGateway):
                     amo="NO",
                     disclosed_quantity="0",
                     trigger_price="0",
-                    tag="KOTAKLIVE"
+                    tag=order_tag
                 )
             except Exception as e:
                 # If 401 or session token expired, retry once after re-login
@@ -1063,7 +1088,7 @@ class KotakGateway(BaseBrokerGateway):
                     self.login()
                     resp = self._client.place_order(
                         exchange_segment=seg,
-                        product="MIS",
+                        product=prod,
                         price="0",
                         order_type="MKT",
                         quantity=str(quantity),
@@ -1073,7 +1098,7 @@ class KotakGateway(BaseBrokerGateway):
                         amo="NO",
                         disclosed_quantity="0",
                         trigger_price="0",
-                        tag="KOTAKLIVE"
+                        tag=order_tag
                     )
                 else:
                     raise
@@ -1089,7 +1114,7 @@ class KotakGateway(BaseBrokerGateway):
                 if self.login():
                     resp = self._client.place_order(
                         exchange_segment=seg,
-                        product="MIS",
+                        product=prod,
                         price="0",
                         order_type="MKT",
                         quantity=str(quantity),
@@ -1099,7 +1124,7 @@ class KotakGateway(BaseBrokerGateway):
                         amo="NO",
                         disclosed_quantity="0",
                         trigger_price="0",
-                        tag="KOTAKLIVE"
+                        tag=order_tag
                     )
 
             # Process broker response
@@ -1208,7 +1233,7 @@ class KotakGateway(BaseBrokerGateway):
         if self._client and getattr(self, "live_order_routing", False):
             try:
                 # If broker live order id
-                broker_num = order_id.replace("KOTAK-LIVE-", "").strip()
+                broker_num = order_id.replace("KOTAK-LIVE-TGT-", "").replace("KOTAK-LIVE-SL-", "").replace("KOTAK-LIVE-", "").strip()
                 if broker_num.isdigit():
                     self._client.cancel_order(order_no=broker_num)
                     return True
@@ -1225,6 +1250,9 @@ class KotakGateway(BaseBrokerGateway):
         isin: Optional[str] = None,
         instrument_key: Optional[str] = None,
         client_order_id: Optional[str] = None,
+        product: Optional[str] = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> GatewayOrder:
         """
         Places a Target LIMIT order in Kotak Neo live or paper mode.
@@ -1239,11 +1267,15 @@ class KotakGateway(BaseBrokerGateway):
                 raise RuntimeError("Kotak Neo live order routing failed: Authentication error.")
             seg = "nse_fo" if ("fo" in str(instrument_key or isin).lower() or len(symbol) > 10) else "nse_cm"
             tx_type = "B" if side.upper() == "BUY" else "S"
+            prod = (product or getattr(self, "default_product", "NRML")).upper()
+            order_tag = str(client_order_id) if client_order_id else f"KT{datetime.now().strftime('%H%M%S%f')[:8]}"
+            # Ensure price is a multiple of 0.05 tick size
+            tgt_rounded = round(round(target_price / 0.05) * 0.05, 2)
             try:
                 resp = self._client.place_order(
                     exchange_segment=seg,
-                    product="MIS",
-                    price=str(round(target_price, 2)),
+                    product=prod,
+                    price=f"{tgt_rounded:.2f}",
                     order_type="L",
                     quantity=str(quantity),
                     validity="DAY",
@@ -1252,11 +1284,18 @@ class KotakGateway(BaseBrokerGateway):
                     amo="NO",
                     disclosed_quantity="0",
                     trigger_price="0",
-                    tag="KOTAKTGT"
+                    tag=order_tag
                 )
                 if isinstance(resp, dict) and "nOrdNo" in resp:
                     order_id = f"KOTAK-LIVE-TGT-{resp['nOrdNo']}"
                     logger.info("Kotak Live Target Limit Order Placed: %s", resp)
+                else:
+                    err_msg = ""
+                    if isinstance(resp, dict):
+                        err_msg = resp.get("errMsg") or resp.get("desc") or resp.get("message") or str(resp)
+                    else:
+                        err_msg = str(resp)
+                    logger.warning("Kotak Live Target Order rejected: %s", err_msg)
             except Exception as e:
                 logger.warning("Kotak Live Target Order error: %s", e)
 
@@ -1288,6 +1327,9 @@ class KotakGateway(BaseBrokerGateway):
         isin: Optional[str] = None,
         instrument_key: Optional[str] = None,
         client_order_id: Optional[str] = None,
+        product: Optional[str] = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> GatewayOrder:
         """
         Places a Stop Loss (SL-M) trigger order in Kotak Neo live or paper mode.
@@ -1302,24 +1344,47 @@ class KotakGateway(BaseBrokerGateway):
                 raise RuntimeError("Kotak Neo live order routing failed: Authentication error.")
             seg = "nse_fo" if ("fo" in str(instrument_key or isin).lower() or len(symbol) > 10) else "nse_cm"
             tx_type = "B" if side.upper() == "BUY" else "S"
+            order_tag = str(client_order_id) if client_order_id else f"KS{datetime.now().strftime('%H%M%S%f')[:8]}"
+            # Ensure trigger price is a multiple of 0.05 tick size
+            sl_rounded = round(round(stoploss_price / 0.05) * 0.05, 2)
+            prod = (product or getattr(self, "default_product", "NRML")).upper()
+
+            # In NSE F&O (Options), SL-M is strictly disallowed by exchange RMS.
+            # Must use SL (Stop Loss Limit) with a limit price buffer.
+            if seg == "nse_fo":
+                order_type_str = "SL"
+                lmt = sl_rounded * 0.98 if tx_type == "S" else sl_rounded * 1.02
+                lmt_rounded = round(round(lmt / 0.05) * 0.05, 2)
+                price_str = f"{lmt_rounded:.2f}"
+            else:
+                order_type_str = "SL-M"
+                price_str = "0"
+
             try:
                 resp = self._client.place_order(
                     exchange_segment=seg,
-                    product="MIS",
-                    price="0",
-                    order_type="SL-M",
+                    product=prod,
+                    price=price_str,
+                    order_type=order_type_str,
                     quantity=str(quantity),
                     validity="DAY",
                     trading_symbol=symbol,
                     transaction_type=tx_type,
                     amo="NO",
                     disclosed_quantity="0",
-                    trigger_price=str(round(stoploss_price, 2)),
-                    tag="KOTAKSL"
+                    trigger_price=f"{sl_rounded:.2f}",
+                    tag=order_tag
                 )
                 if isinstance(resp, dict) and "nOrdNo" in resp:
                     order_id = f"KOTAK-LIVE-SL-{resp['nOrdNo']}"
-                    logger.info("Kotak Live Stoploss SL-M Order Placed: %s", resp)
+                    logger.info("Kotak Live Stoploss %s Order Placed: %s", order_type_str, resp)
+                else:
+                    err_msg = ""
+                    if isinstance(resp, dict):
+                        err_msg = resp.get("errMsg") or resp.get("desc") or resp.get("message") or str(resp)
+                    else:
+                        err_msg = str(resp)
+                    logger.warning("Kotak Live Stoploss Order rejected: %s", err_msg)
             except Exception as e:
                 logger.warning("Kotak Live Stoploss Order error: %s", e)
 
@@ -1489,8 +1554,8 @@ class KotakGateway(BaseBrokerGateway):
             if (now_epoch - cached_ts) < 55.0 and int(now_epoch // 60) == int(cached_ts // 60) and not cached_df.empty:
                 return cached_df.copy()
 
-        # Build date chunks: 30 calendar days max per Kotak Neo 1min API window
-        chunk_days = 30
+        # Build date chunks: 25 calendar days max per Kotak Neo 1min API window
+        chunk_days = 25
         chunks = []
         cursor = start_d
         while cursor <= end_d:

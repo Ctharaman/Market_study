@@ -116,6 +116,9 @@ class UpstoxGateway(BaseBrokerGateway):
         instrument_key: Optional[str] = None,
         client_order_id: Optional[str] = None,
         reference_price: Optional[float] = None,
+        product: Optional[str] = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> GatewayOrder:
         """
         Executes a Market order at candle close.

@@ -218,3 +218,247 @@ def test_database_persists_peak_gain_pct():
     assert "peak_gain_pct" in loaded_trades.columns
     assert loaded_trades.iloc[0]["peak_gain_pct"] == 10.08
     assert loaded_trades.iloc[0]["index_ltp"] == 23793.05
+
+
+def test_backtest_daily_loss_not_offset_by_earlier_profit():
+    """
+    Verifies that in Backtester:
+    Earlier profits do not offset daily loss limit.
+    Once sum of losses from losing trades >= max_daily_loss, subsequent trades on that day are blocked.
+    """
+    from app.backtest.engine import Backtester
+    risk_cfg = RiskConfig(capital=100_000.0, max_daily_loss=2000.0)
+    bt = Backtester("TEST", StrategyConfig(), risk_cfg, ZERO, BacktestConfig())
+
+    # Day 1:
+    class DummyPos:
+        side = "LONG"
+        entry_price = 100.0
+        quantity = 40
+        regime = "TRENDING"
+        score = 5
+        signal_time = pd.Timestamp("2026-08-03 09:30")
+        entry_time = pd.Timestamp("2026-08-03 09:30")
+        stop_loss = 90.0
+        target = 200.0
+        entry_slippage_cost = 0.0
+
+    bt.current_day = pd.Timestamp("2026-08-03").date()
+    bt.position = DummyPos()
+    bt._exit(200.0, pd.Timestamp("2026-08-03 09:45"), "TARGET", slippage=False)
+    assert bt.daily_pnl == 4000.0
+    assert bt.daily_loss == 0.0
+
+    # Simulate trade 2 exit: net loss -1000
+    bt.position = DummyPos()
+    bt.position.entry_price = 100.0
+    bt.position.quantity = 100
+    bt._exit(90.0, pd.Timestamp("2026-08-03 10:15"), "STOP", slippage=False)
+    assert bt.daily_pnl == 3000.0
+    assert bt.daily_loss == 1000.0
+
+    # Simulate trade 3 exit: net loss -1000
+    bt.position = DummyPos()
+    bt.position.entry_price = 100.0
+    bt.position.quantity = 100
+    bt._exit(90.0, pd.Timestamp("2026-08-03 11:15"), "STOP", slippage=False)
+    assert bt.daily_pnl == 2000.0
+    assert bt.daily_loss == 2000.0
+
+    # Signal 4 arrives on same day:
+    bull_candle = candle("2026-08-03 12:00", 100, 102, 98, 100, "bull")
+    bt._process_candle(pd.Series(bull_candle))
+    # It must NOT enter a trade because daily loss limit (2000) was hit
+    assert bt.position is None
+    assert bt.rejections["trading disabled for the day"] >= 1
+
+
+def test_backtest_dynamic_capital_scaling():
+    """
+    Backtester should track current_capital across trades and scale order quantity
+    and risk accordingly:
+    - 1 lakh capital: 1x quantity
+    - >= 2 lakh capital: 2x quantity
+    - >= 3 lakh capital: 3x quantity
+    """
+    from app.backtest.engine import Backtester
+    rcfg = RiskConfig(capital=100_000.0, lot_size=50)
+    scfg = StrategyConfig()
+    bt = Backtester("TEST", scfg, rcfg, ZERO, BacktestConfig())
+    assert bt.current_capital == 100_000.0
+
+    class DummyPos:
+        side = "LONG"
+        quantity = 50
+        entry_price = 100.0
+        signal_time = pd.Timestamp("2026-08-03 09:30")
+        entry_time = pd.Timestamp("2026-08-03 09:30")
+        stop_loss = 90.0
+        target = 3200.0
+        entry_slippage_cost = 0.0
+
+    bt.current_day = pd.Timestamp("2026-08-03").date()
+
+    # Initial trade signal with 100,000 capital (1x sizing: 50 qty)
+    c1 = candle("2026-08-03 09:30", 100, 105, 95, 100, "bull")
+    bt._look_for_entry(pd.Series(c1))
+    assert bt.position is not None
+    assert bt.position.quantity == 50
+
+    # Trade 1 exits with huge profit +110,000 -> current_capital becomes 210,000 (>= 2 lakh -> 2x multiplier)
+    bt._exit(3200.0, pd.Timestamp("2026-08-03 10:00"), "TARGET", slippage=False)
+    assert bt.current_capital >= 200_000.0
+
+    # Next day starts
+    c2_open = candle("2026-08-04 09:15", 100, 105, 95, 100, "neutral")
+    bt._start_new_day(pd.Timestamp("2026-08-04 09:15"), pd.Series(c1))
+    assert bt.current_capital >= 200_000.0
+
+    # New entry on day 2 should have 2x quantity (100 qty)
+    c2_entry = candle("2026-08-04 09:30", 100, 105, 95, 100, "bull")
+    bt._look_for_entry(pd.Series(c2_entry))
+    assert bt.position is not None
+    assert bt.position.quantity == 100  # Doubled quantity (2x)!
+
+
+def test_dynamic_target_and_sl_trailing_milestones():
+    """
+    User requirement:
+    - Modify target from 30% to 45% once trade reaches 25% profit; trail SL to 15%.
+    - Modify target to 60% when trade reaches 40% profit; trail SL to 30%.
+    - Keep on moving target 15% higher while trades moving further to profit side; trail SL to next 15% level.
+    """
+    from app.backtest.engine import Backtester
+    rcfg = RiskConfig(capital=100_000.0, lot_size=10, fixed_target_pct=30.0, fixed_stoploss_pct=5.0)
+    scfg = StrategyConfig()
+    bt = Backtester("TEST", scfg, rcfg, ZERO, BacktestConfig())
+    bt.current_day = pd.Timestamp("2026-08-03").date()
+
+    # Entry at 100. Target = 130 (30%), SL = 95 (-5%)
+    c1 = candle("2026-08-03 09:30", 100, 100, 100, 100, "bull")
+    bt._look_for_entry(pd.Series(c1))
+    assert bt.position is not None
+    p = bt.position
+    assert p.entry_price == 100.0
+    assert p.target == 130.0
+    assert p.stop_loss == 95.0
+
+    # 1. Price reaches 116 (+16%): SL trails to 105 (+5%), target remains 130
+    c_16 = candle("2026-08-03 09:31", 100, 116, 100, 115, "neutral")
+    bt._check_stop_target(pd.Series(c_16))
+    assert bt.position is not None
+    assert p.stop_loss == 105.0
+    assert p.target == 130.0
+
+    # 2. Price reaches 126 (+26%): Target modified to 145 (+45%), SL trails to 115 (+15%)
+    c_26 = candle("2026-08-03 09:32", 115, 126, 114, 125, "neutral")
+    bt._check_stop_target(pd.Series(c_26))
+    assert bt.position is not None
+    assert p.target == 145.0
+    assert p.stop_loss == 115.0
+
+    # 3. Price goes through 132 (+32%): does NOT exit at 130 because target is now 145!
+    c_32 = candle("2026-08-03 09:33", 125, 132, 124, 131, "neutral")
+    bt._check_stop_target(pd.Series(c_32))
+    assert bt.position is not None
+    assert p.target == 145.0
+
+    # 4. Price reaches 141 (+41%): Target modified to 160 (+60%), SL trails to 130 (+30%)
+    c_41 = candle("2026-08-03 09:34", 131, 141, 130, 140, "neutral")
+    bt._check_stop_target(pd.Series(c_41))
+    assert bt.position is not None
+    assert p.target == 160.0
+    assert p.stop_loss == 130.0
+
+    # 5. Price reverses down to 128: hits trailing stop at 130!
+    c_rev = candle("2026-08-03 09:35", 140, 140, 128, 129, "neutral")
+    bt._check_stop_target(pd.Series(c_rev))
+    assert bt.position is None
+    assert len(bt.trades) == 1
+    t = bt.trades[0]
+    assert t.exit_reason == "TRAILING_STOP"
+    assert t.exit_price == 130.0
+    assert t.quantity == 200
+    assert t.net_pnl == (130.0 - 100.0) * 200  # 6000.0
+
+
+def test_trailing_sl_modify_from_minus_5_to_0_on_10pct_profit_long():
+    """
+    Verify user requirement:
+    MODIFY SL from -5% TO 0% whenever the trade reaches 10% profit (LONG).
+    """
+    from app.backtest.engine import Backtester
+    rcfg = RiskConfig(capital=100_000.0, lot_size=10, fixed_target_pct=30.0, fixed_stoploss_pct=5.0)
+    scfg = StrategyConfig()
+    bt = Backtester("TEST_LONG_10PCT", scfg, rcfg, ZERO, BacktestConfig())
+    bt.current_day = pd.Timestamp("2026-08-03").date()
+
+    # Entry at 100. Target = 130 (+30%), Initial SL = 95 (-5%)
+    c1 = candle("2026-08-03 09:30", 100, 100, 100, 100, "bull")
+    bt._look_for_entry(pd.Series(c1))
+    assert bt.position is not None
+    p = bt.position
+    assert p.entry_price == 100.0
+    assert p.target == 130.0
+    assert p.stop_loss == 95.0
+
+    # 1. Price reaches 110 (+10% profit): SL modifies from 95 (-5%) to 100 (0% breakeven)
+    c_10 = candle("2026-08-03 09:31", 100, 110, 100, 109, "neutral")
+    bt._check_stop_target(pd.Series(c_10))
+    assert bt.position is not None
+    assert p.stop_loss == 100.0
+    assert p.target == 130.0
+    assert p.trailing_active is True
+
+    # 2. Price reverses down to 99.5: exits at 100.0 with TRAILING_STOP
+    c_exit = candle("2026-08-03 09:32", 108, 108, 99.5, 100, "neutral")
+    bt._check_stop_target(pd.Series(c_exit))
+    assert bt.position is None
+    assert len(bt.trades) == 1
+    t = bt.trades[0]
+    assert t.exit_reason == "TRAILING_STOP"
+    assert t.exit_price == 100.0
+
+
+def test_trailing_sl_modify_from_minus_5_to_0_on_10pct_profit_short():
+    """
+    Verify user requirement:
+    MODIFY SL from -5% TO 0% whenever the trade reaches 10% profit (SHORT).
+    """
+    from app.backtest.engine import Backtester
+    rcfg = RiskConfig(capital=100_000.0, lot_size=10, fixed_target_pct=30.0, fixed_stoploss_pct=5.0)
+    scfg = StrategyConfig()
+    bt = Backtester("TEST_SHORT_10PCT", scfg, rcfg, ZERO, BacktestConfig(allow_short=True))
+    bt.current_day = pd.Timestamp("2026-08-03").date()
+
+    # Entry at 100. Target = 70 (-30%), Initial SL = 105 (+5% loss, -5%)
+    c1 = candle("2026-08-03 09:30", 100, 100, 100, 100, "bear")
+    bt._look_for_entry(pd.Series(c1))
+    assert bt.position is not None
+    p = bt.position
+    assert p.entry_price == 100.0
+    assert p.target == 70.0
+    assert p.stop_loss == 105.0
+
+    # 1. Price drops to 90 (+10% profit): SL modifies from 105 (-5%) to 100 (0% breakeven)
+    c_10 = candle("2026-08-03 09:31", 100, 100, 90, 91, "neutral")
+    bt._check_stop_target(pd.Series(c_10))
+    assert bt.position is not None
+    assert p.stop_loss == 100.0
+    assert p.target == 70.0
+    assert p.trailing_active is True
+
+    # 2. Price reverses up to 100.5: exits at 100.0 with TRAILING_STOP
+    c_exit = candle("2026-08-03 09:32", 92, 100.5, 91, 100, "neutral")
+    bt._check_stop_target(pd.Series(c_exit))
+    assert bt.position is None
+    assert len(bt.trades) == 1
+    t = bt.trades[0]
+    assert t.exit_reason == "TRAILING_STOP"
+    assert t.exit_price == 100.0
+
+
+
+
+
+

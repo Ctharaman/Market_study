@@ -1,15 +1,21 @@
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, Union
 from app.gateways.base_gateway import BaseBrokerGateway
 from app.gateways.upstox_gateway import UpstoxGateway
 from app.gateways.kotak_gateway import KotakGateway
+from app.gateways.angel_gateway import AngelOneGateway
 
-_GATEWAY_INSTANCES: Dict[str, BaseBrokerGateway] = {}
+_GATEWAY_INSTANCES: Dict[str, Any] = {}
 
 
-def get_gateway(gateway_name: str = "UPSTOX") -> BaseBrokerGateway:
-    """Factory to retrieve or instantiate Upstox or Kotak Neo gateway."""
+def get_gateway(gateway_name: str = "UPSTOX") -> Any:
+    """Factory to retrieve or instantiate Upstox, Kotak Neo, or Angel One gateway."""
     normalized = gateway_name.strip().upper()
-    if "KOTAK" in normalized:
+    if "ANGEL" in normalized:
+        key = "ANGELONE"
+        if key not in _GATEWAY_INSTANCES:
+            _GATEWAY_INSTANCES[key] = AngelOneGateway()
+        return _GATEWAY_INSTANCES[key]
+    elif "KOTAK" in normalized:
         key = "KOTAK"
         if key not in _GATEWAY_INSTANCES:
             _GATEWAY_INSTANCES[key] = KotakGateway()
@@ -22,4 +28,4 @@ def get_gateway(gateway_name: str = "UPSTOX") -> BaseBrokerGateway:
 
 
 def list_supported_gateways():
-    return ["UPSTOX", "KOTAK"]
+    return ["UPSTOX", "KOTAK", "ANGELONE"]

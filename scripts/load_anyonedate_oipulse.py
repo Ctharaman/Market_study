@@ -1,25 +1,26 @@
 """
-Reorganize and Load OI Pulse Data for Any Date
-----------------------------------------------
-Reusable utility to ingest raw copy-pasted table data from OI Pulse for ANY single trading date.
+Reorganize and Load OI Pulse Data for Any Date(s)
+------------------------------------------------
+Reusable utility to ingest raw copy-pasted table data from OI Pulse for single or multiple trading dates.
 
 Workflow:
-1. Detects the date (DD-MM-YYYY) automatically from the raw file content.
-2. Extracts core readings: Date, Time, LTP, Strength.
+1. Detects all dates (DD-MM-YYYY) automatically from the raw file content.
+2. Extracts core readings: Date, Time, LTP, Strength (handling unicode minus and positive signs cleanly).
 3. Reorganizes and interpolates to standard 1-minute descending records matching:
    Date,Time,LTP,Strength
    DD-MM-YYYY,15:16:00,LTP,Strength
    DD-MM-YYYY,15:15:00,LTP,Strength
    ...
    DD-MM-YYYY,09:15:00,LTP,Strength
-4. Saves a date-specific reorganized CSV: data/oipulse_<Date>_reorganized.csv.
-5. Deletes existing records for that detected date ONLY from table 'oi_strength' in data/backtest.db.
+4. Saves date-specific reorganized CSV: data/oipulse_<Date>_reorganized.csv.
+5. Deletes existing records for detected dates from table 'oi_strength' in data/backtest.db.
 6. Inserts the newly reorganized 1-minute records into 'oi_strength'.
-7. Verifies database integrity and outputs summary report.
+7. Updates master cumulative data files data/oipulse_data_new.txt and data/oipulse_data.txt.
+8. Verifies database integrity and outputs summary report.
 
 Usage:
     python scripts/load_anyonedate_oipulse.py
-    python scripts/load_anyonedate_oipulse.py data/oipulse_27OCT.txt
+    python scripts/load_anyonedate_oipulse.py data/OI_data_from_oct21_2026.txt
     python scripts/load_anyonedate_oipulse.py "C:/path/to/any_oipulse_raw_file.txt"
 """
 
@@ -33,8 +34,10 @@ import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
-DEFAULT_RAW = DATA_DIR / "oipulse_27OCT.txt"
+DEFAULT_RAW = DATA_DIR / "OI_data_from_oct21_2026.txt"
 DB_PATH = DATA_DIR / "backtest.db"
+MASTER_1M_FILE = DATA_DIR / "oipulse_data_new.txt"
+MASTER_3M_FILE = DATA_DIR / "oipulse_data.txt"
 
 
 def parse_raw_oipulse_file(input_path: Path):
@@ -51,27 +54,39 @@ def parse_raw_oipulse_file(input_path: Path):
     )
     matches = list(pattern.finditer(text))
 
-    time_map = {}
     records = []
-    dates_found = set()
+    dates_found = []
 
     for i, m in enumerate(matches):
         start = m.end()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         chunk = text[start:end]
 
-        st_match = re.search(r"([+-]?\d+%)", chunk)
-        st_val = st_match.group(1) if st_match else "0%"
+        # Support both ASCII minus and unicode minus \u2212
+        st_match = re.search(r"([+\-\u2212]?\d+%)", chunk)
+        if st_match:
+            st_val = st_match.group(1).replace("\u2212", "-")
+            if not st_val.startswith("+") and not st_val.startswith("-") and st_val != "0%":
+                st_val = "+" + st_val
+        else:
+            st_val = "0%"
 
         d_str = m.group(2).strip()
         t_str = m.group(3).strip()
         ltp_str = m.group(4).replace(",", "").strip()
 
         records.append((d_str, t_str, ltp_str, st_val))
-        time_map[t_str] = (ltp_str, st_val)
-        dates_found.add(d_str)
+        if d_str not in dates_found:
+            dates_found.append(d_str)
 
-    return records, time_map, sorted(list(dates_found))
+    def parse_dt(d_str):
+        try:
+            return datetime.strptime(d_str, "%d-%m-%Y")
+        except Exception:
+            return datetime.min
+
+    dates_found.sort(key=parse_dt)
+    return records, dates_found
 
 
 def build_1m_records(date_str: str, time_map: dict):
@@ -100,7 +115,7 @@ def build_1m_records(date_str: str, time_map: dict):
             last_val = start_val
         val_map[t_str] = last_val
 
-    # Produce rows sorted in DESCENDING order by Time (matching master sample format)
+    # Produce rows sorted in DESCENDING order by Time
     rows_desc = []
     for t_str in reversed(grid):
         rows_desc.append({
@@ -113,58 +128,99 @@ def build_1m_records(date_str: str, time_map: dict):
     return rows_desc
 
 
-def process_single_date(raw_file: Path, db_file: Path = DB_PATH):
+def update_master_files(all_new_1m_rows: list, all_raw_records: list):
+    """Update cumulative master files oipulse_data_new.txt and oipulse_data.txt."""
+    if not all_new_1m_rows:
+        return
+
+    processed_dates = set(r["Date"] for r in all_new_1m_rows)
+
+    # 1. Update oipulse_data_new.txt
+    if MASTER_1M_FILE.exists():
+        existing_df = pd.read_csv(MASTER_1M_FILE, dtype=str)
+        filtered_df = existing_df[~existing_df["Date"].isin(processed_dates)]
+    else:
+        filtered_df = pd.DataFrame(columns=["Date", "Time", "LTP", "Strength"])
+
+    new_1m_df = pd.DataFrame(all_new_1m_rows)
+    # Format LTP string nicely
+    new_1m_df["LTP"] = new_1m_df["LTP"].apply(lambda v: f"{v:.2f}")
+
+    combined_1m = pd.concat([filtered_df, new_1m_df], ignore_index=True)
+
+    # Sort combined by Date chronological and Time descending
+    def date_sort_key(d):
+        try:
+            return datetime.strptime(d, "%d-%m-%Y")
+        except Exception:
+            return datetime.min
+
+    combined_1m["dt_sort"] = combined_1m["Date"].apply(date_sort_key)
+    combined_1m = combined_1m.sort_values(by=["dt_sort", "Time"], ascending=[True, False]).drop(columns=["dt_sort"])
+    combined_1m.to_csv(MASTER_1M_FILE, index=False)
+    print(f"      [OK] Updated cumulative master 1m file: {MASTER_1M_FILE} ({len(combined_1m)} total rows)")
+
+    # 2. Update oipulse_data.txt
+    if MASTER_3M_FILE.exists():
+        existing_3m = pd.read_csv(MASTER_3M_FILE, dtype=str)
+        filtered_3m = existing_3m[~existing_3m["Date"].isin(processed_dates)]
+    else:
+        filtered_3m = pd.DataFrame(columns=["Date", "Time", "LTP", "Strength"])
+
+    new_3m_df = pd.DataFrame([
+        {"Date": r[0], "Time": r[1], "LTP": f"{float(r[2]):.2f}", "Strength": r[3]}
+        for r in all_raw_records
+    ])
+    combined_3m = pd.concat([filtered_3m, new_3m_df], ignore_index=True)
+    combined_3m["dt_sort"] = combined_3m["Date"].apply(date_sort_key)
+    combined_3m = combined_3m.sort_values(by=["dt_sort", "Time"], ascending=[True, False]).drop(columns=["dt_sort"])
+    combined_3m.to_csv(MASTER_3M_FILE, index=False)
+    print(f"      [OK] Updated cumulative master 3m file: {MASTER_3M_FILE} ({len(combined_3m)} total rows)")
+
+
+def process_raw_file(raw_file: Path, db_file: Path = DB_PATH):
     print(f"\n========================================================")
-    print(f"OI PULSE SINGLE-DATE INGESTION PIPELINE")
+    print(f"OI PULSE INGESTION PIPELINE")
     print(f"Source Raw File: {raw_file}")
     print(f"Target Database: {db_file}")
     print(f"========================================================")
 
     # 1. Parse raw file
-    raw_records, time_map, dates_found = parse_raw_oipulse_file(raw_file)
+    raw_records, dates_found = parse_raw_oipulse_file(raw_file)
     if not raw_records:
         raise ValueError(f"No valid OI Pulse records detected in: {raw_file}")
 
     print(f"[1/4] Parsed {len(raw_records)} discrete readings.")
-    print(f"      Dates detected in file: {dates_found}")
+    print(f"      Dates detected in file ({len(dates_found)} dates): {dates_found}")
 
-    # Process each detected date (typically single date)
+    all_1m_records = []
+
+    # Connect to DB once
+    conn = sqlite3.connect(db_file)
+    cursor = conn.cursor()
+
+    cursor.execute("PRAGMA table_info(oi_strength);")
+    cols = [col[1] for col in cursor.fetchall()]
+    has_trigger_time = "Trigger_Time" in cols
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    print(f"\n[2/4 & 3/4] Generating 1-minute interpolated records and updating DB...")
     for target_date in dates_found:
         sub_time_map = {r[1]: (r[2], r[3]) for r in raw_records if r[0] == target_date}
-        print(f"\n>>> Processing Date: {target_date} ({len(sub_time_map)} raw rows)")
 
-        # 2. Build 1-minute descending records
-        print(f"[2/4] Generating 1-minute interpolated records...")
         rows_1m = build_1m_records(target_date, sub_time_map)
-        df_1m = pd.DataFrame(rows_1m)
-        print(f"      Generated {len(df_1m)} 1-minute records spanning {rows_1m[0]['Time']} down to {rows_1m[-1]['Time']}.")
+        all_1m_records.extend(rows_1m)
 
         # Save date-specific CSV
         safe_date_tag = target_date.replace("-", "")
         reorg_csv = DATA_DIR / f"oipulse_{safe_date_tag}_reorganized.csv"
+        df_1m = pd.DataFrame(rows_1m)
         df_1m.to_csv(reorg_csv, index=False)
-        print(f"      Saved date-specific CSV to: {reorg_csv}")
-
-        # 3. Database operations
-        print(f"[3/4] Connecting to SQLite database...")
-        conn = sqlite3.connect(db_file)
-        cursor = conn.cursor()
 
         # Delete existing data for target_date ONLY
-        cursor.execute("SELECT COUNT(*) FROM oi_strength WHERE Date = ?", (target_date,))
-        prev_count = cursor.fetchone()[0]
         cursor.execute("DELETE FROM oi_strength WHERE Date = ?", (target_date,))
-        deleted_count = cursor.rowcount
-        conn.commit()
-        print(f"      [OK] Deleted {deleted_count} existing records for Date '{target_date}' from oi_strength table.")
 
-        # Check Trigger_Time column
-        cursor.execute("PRAGMA table_info(oi_strength);")
-        cols = [col[1] for col in cursor.fetchall()]
-        has_trigger_time = "Trigger_Time" in cols
-
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
+        # Insert new rows
         if has_trigger_time:
             insert_records = [
                 (r["Date"], r["Time"], float(r["LTP"]), r["Strength"], now_str)
@@ -189,48 +245,45 @@ def process_single_date(raw_file: Path, db_file: Path = DB_PATH):
                 """,
                 insert_records,
             )
-        conn.commit()
-        print(f"      [OK] Inserted {len(rows_1m)} newly reorganized records for Date '{target_date}'.")
 
-        # 4. Verification
-        print(f"[4/4] Verifying database integrity...")
-        cursor.execute("SELECT COUNT(*) FROM oi_strength WHERE Date = ?", (target_date,))
-        today_cnt = cursor.fetchone()[0]
+        print(f"      Date: {target_date} -> {len(rows_1m)} rows ({rows_1m[0]['Time']} to {rows_1m[-1]['Time']}) -> DB & {reorg_csv.name}")
 
-        cursor.execute("SELECT COUNT(*) FROM oi_strength;")
-        total_cnt = cursor.fetchone()[0]
+    conn.commit()
 
-        cursor.execute("SELECT COUNT(DISTINCT Date) FROM oi_strength;")
-        dist_dates = cursor.fetchone()[0]
+    # Update cumulative master files
+    print(f"\n[3.5] Updating master cumulative text files...")
+    update_master_files(all_1m_records, raw_records)
 
-        cursor.execute(
-            "SELECT Date, Time, LTP, Strength FROM oi_strength WHERE Date = ? ORDER BY Time DESC LIMIT 3;",
-            (target_date,),
-        )
-        sample_head = cursor.fetchall()
+    # 4. Verification
+    print(f"\n[4/4] Verifying database integrity...")
+    cursor.execute("SELECT COUNT(*) FROM oi_strength;")
+    total_cnt = cursor.fetchone()[0]
 
-        cursor.execute(
-            "SELECT Date, Time, LTP, Strength FROM oi_strength WHERE Date = ? ORDER BY Time ASC LIMIT 3;",
-            (target_date,),
-        )
-        sample_tail = cursor.fetchall()
+    cursor.execute("SELECT COUNT(DISTINCT Date) FROM oi_strength;")
+    dist_dates = cursor.fetchone()[0]
 
-        conn.close()
+    print(f"--------------------------------------------------------")
+    print(f"DATABASE SUMMARY:")
+    print(f"  Total records in oi_strength:     {total_cnt}")
+    print(f"  Total distinct dates in DB:       {dist_dates}")
+    print(f"--------------------------------------------------------")
+    print(f"  Recent dates check (from {dates_found[0]} to {dates_found[-1]}):")
+    for d in dates_found:
+        cursor.execute("SELECT COUNT(*), MIN(Time), MAX(Time), MIN(LTP), MAX(LTP) FROM oi_strength WHERE Date = ?", (d,))
+        cnt, min_t, max_t, min_p, max_p = cursor.fetchone()
+        cursor.execute("SELECT Strength FROM oi_strength WHERE Date = ? AND Time = '09:15:00'", (d,))
+        st_open = cursor.fetchone()[0]
+        cursor.execute("SELECT Strength FROM oi_strength WHERE Date = ? AND Time = '15:15:00'", (d,))
+        st_close = cursor.fetchone()[0]
+        print(f"    {d}: {cnt} rows | Time: {min_t} -> {max_t} | LTP: {min_p:.2f} - {max_p:.2f} | Open: {st_open}, Close: {st_close}")
 
-        print(f"--------------------------------------------------------")
-        print(f"VERIFICATION SUMMARY for Date: {target_date}")
-        print(f"  Rows in oi_strength for {target_date}: {today_cnt}")
-        print(f"  Total rows in oi_strength (all dates): {total_cnt}")
-        print(f"  Total distinct trading days in DB:     {dist_dates}")
-        print(f"  Sample Head (Descending):")
-        for r in sample_head:
-            print(f"    {r[0]},{r[1]},{r[2]:.2f},{r[3]}")
-        print(f"  Sample Tail (Ascending):")
-        for r in sample_tail:
-            print(f"    {r[0]},{r[1]},{r[2]:.2f},{r[3]}")
-        print(f"--------------------------------------------------------")
+    conn.close()
+    print(f"\n[ALL DONE] Ingestion completed successfully for all {len(dates_found)} dates!\n")
 
-    print(f"\n[ALL DONE] Single-date ingestion completed successfully.\n")
+
+def process_single_date(raw_file: Path, db_file: Path = DB_PATH):
+    """Backwards-compatible wrapper."""
+    process_raw_file(raw_file, db_file)
 
 
 def main():
@@ -244,7 +297,7 @@ def main():
         print(f"Usage: python scripts/load_anyonedate_oipulse.py [path_to_raw_oipulse_txt]")
         sys.exit(1)
 
-    process_single_date(target_file)
+    process_raw_file(target_file)
 
 
 if __name__ == "__main__":

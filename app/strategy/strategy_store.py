@@ -543,6 +543,10 @@ def delete_strategy(name: str) -> bool:
 
 
 def list_strategy_names() -> List[str]:
-    """Returns sorted list of available strategy names."""
+    """Returns sorted list of available strategy names, prioritizing Rolling+50 first if present."""
     all_strats = load_all_strategies()
-    return sorted(list(all_strats.keys()))
+    names = sorted(list(all_strats.keys()))
+    if "Rolling+50" in names:
+        names.remove("Rolling+50")
+        names.insert(0, "Rolling+50")
+    return names

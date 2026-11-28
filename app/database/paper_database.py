@@ -83,7 +83,12 @@ class PaperTradeDatabase:
     """Manages persistent SQLite storage and analytics for paper trading sessions and trades."""
 
     def __init__(self, db_path: str = DEFAULT_DB_PATH):
-        self.db_path = db_path
+        if not os.path.isabs(db_path):
+            from pathlib import Path
+            project_root = Path(__file__).resolve().parent.parent.parent
+            self.db_path = str(project_root / db_path)
+        else:
+            self.db_path = db_path
         os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -599,6 +604,8 @@ class PaperTradeDatabase:
         score: Optional[int] = None,
         regime: str = "TRENDING",
         index_ltp: Optional[float] = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> int:
         """Persists a newly opened active paper trade."""
         with self.conn:
@@ -628,6 +635,56 @@ class PaperTradeDatabase:
                 ),
             )
             return cur.lastrowid
+
+    def update_trade_peak_gain(
+        self,
+        trade_id_or_row_id: Any,
+        peak_gain_pct: float,
+        stop_loss: Optional[float] = None,
+        target: Optional[float] = None,
+    ) -> None:
+        """Updates the running peak_gain_pct (and optional trailed stop loss and target) for a paper trade."""
+        with self.conn:
+            if stop_loss is not None and target is not None:
+                self.conn.execute(
+                    """
+                    UPDATE paper_trades
+                    SET peak_gain_pct = MAX(COALESCE(peak_gain_pct, 0.0), ?),
+                        stop_loss = ?,
+                        target = ?
+                    WHERE id = ? OR trade_id = ?
+                    """,
+                    (float(peak_gain_pct), float(stop_loss), float(target), trade_id_or_row_id, trade_id_or_row_id),
+                )
+            elif stop_loss is not None:
+                self.conn.execute(
+                    """
+                    UPDATE paper_trades
+                    SET peak_gain_pct = MAX(COALESCE(peak_gain_pct, 0.0), ?),
+                        stop_loss = ?
+                    WHERE id = ? OR trade_id = ?
+                    """,
+                    (float(peak_gain_pct), float(stop_loss), trade_id_or_row_id, trade_id_or_row_id),
+                )
+            elif target is not None:
+                self.conn.execute(
+                    """
+                    UPDATE paper_trades
+                    SET peak_gain_pct = MAX(COALESCE(peak_gain_pct, 0.0), ?),
+                        target = ?
+                    WHERE id = ? OR trade_id = ?
+                    """,
+                    (float(peak_gain_pct), float(target), trade_id_or_row_id, trade_id_or_row_id),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    UPDATE paper_trades
+                    SET peak_gain_pct = MAX(COALESCE(peak_gain_pct, 0.0), ?)
+                    WHERE id = ? OR trade_id = ?
+                    """,
+                    (float(peak_gain_pct), trade_id_or_row_id, trade_id_or_row_id),
+                )
 
     def close_active_trade(
         self,
@@ -796,6 +853,21 @@ class PaperTradeDatabase:
         with self.conn:
             rows = self.conn.execute(query, params).fetchall()
             return [r[0] for r in rows]
+
+    def delete_trade(self, trade_id_or_row_id: int, strategy_name: Optional[str] = None) -> bool:
+        """Deletes a specific trade by trade_id or row id."""
+        with self.conn:
+            if strategy_name:
+                cur = self.conn.execute(
+                    "DELETE FROM paper_trades WHERE strategy_name = ? AND (trade_id = ? OR id = ?)",
+                    (strategy_name, trade_id_or_row_id, trade_id_or_row_id),
+                )
+            else:
+                cur = self.conn.execute(
+                    "DELETE FROM paper_trades WHERE trade_id = ? OR id = ?",
+                    (trade_id_or_row_id, trade_id_or_row_id),
+                )
+            return cur.rowcount > 0
 
     def clear_history_for_strategy(self, strategy_name: str) -> None:
         """Deletes all trade and run records for a specific strategy."""

@@ -4,7 +4,7 @@ import os
 import re
 import sqlite3
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
 from scipy.stats import norm
@@ -19,7 +19,81 @@ WEEKDAY_ADJUSTMENTS = {
     "Friday": 150,
     "Monday": 0,
     "Tuesday": -100,
+    "Expiry": -100,
 }
+
+
+def is_nifty_expiry_day(
+    check_date: Union[date, datetime, str],
+    underlying: str = "NIFTY",
+    available_expiries: Optional[List[str]] = None,
+) -> bool:
+    """
+    Verifies daily whether check_date is the expiry day for the underlying index.
+    Accurately accounts for holiday preponements:
+    - Normal weekly expiry for NIFTY / FINNIFTY is Tuesday.
+    - If Tuesday (or the normal expiry day) is an NSE trading holiday,
+      the expiry is preponed to the preceding business day (typically Monday).
+    - Checks DEFAULT_INDEX_EXPIRIES, nearest resolved expiry, and NSE holiday calendar.
+    """
+    if isinstance(check_date, str):
+        for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%B-%Y", "%d-%m-%Y"):
+            try:
+                check_date = datetime.strptime(check_date.strip(), fmt).date()
+                break
+            except Exception:
+                pass
+    if isinstance(check_date, datetime):
+        check_date = check_date.date()
+    if not isinstance(check_date, date):
+        return False
+
+    und = str(underlying).strip().upper()
+
+    # 1. Check against available or default configured expiries
+    exp_list = available_expiries
+    if not exp_list:
+        try:
+            from app.data.instrument_loader import DEFAULT_INDEX_EXPIRIES
+            exp_list = DEFAULT_INDEX_EXPIRIES.get(und, [])
+        except Exception:
+            exp_list = []
+
+    check_str_iso = check_date.strftime("%Y-%m-%d")
+    check_str_disp = check_date.strftime("%d-%b-%Y").upper()
+    for e in exp_list:
+        e_clean = str(e).strip().upper()
+        if e_clean in (check_str_iso, check_str_disp):
+            return True
+
+    # 2. Check if tomorrow is a holiday and normal weekly expiry would fall tomorrow
+    try:
+        from app.data.instrument_loader import NSE_HOLIDAYS_2026
+        # If today is Monday (weekday 0) and Tuesday (check_date + 1 day) is an exchange holiday:
+        tue_date = check_date + timedelta(days=1)
+        if check_date.weekday() == 0 and (tue_date.strftime("%Y-%m-%d") in NSE_HOLIDAYS_2026 or tue_date in NSE_HOLIDAYS_2026):
+            return True
+    except Exception:
+        pass
+
+    # 3. Check resolve_nearest_expiry_date
+    try:
+        nearest_dt, _ = resolve_nearest_expiry_date(check_date, underlying=und, available_expiries=exp_list)
+        if nearest_dt == check_date:
+            return True
+    except Exception:
+        pass
+
+    # 4. Standard Tuesday weekly expiry (if not a holiday)
+    if check_date.weekday() == 1:
+        try:
+            from app.data.instrument_loader import NSE_HOLIDAYS_2026
+            if check_date.strftime("%Y-%m-%d") not in NSE_HOLIDAYS_2026 and check_date not in NSE_HOLIDAYS_2026:
+                return True
+        except Exception:
+            return True
+
+    return False
 
 
 def calculate_oipulse_strike_and_type(
@@ -27,8 +101,10 @@ def calculate_oipulse_strike_and_type(
     current_day: str,
     oi_strength: float,
     underlying: str = "NIFTY",
-    ce_strength: float = 50.0,
-    pe_strength: float = -50.0,
+    ce_strength: float = 20.0,
+    pe_strength: float = -20.0,
+    is_expiry: Optional[bool] = None,
+    candle_date: Optional[date] = None,
 ) -> Tuple[Optional[int], str]:
     """
     Implements OIPulse Strike and Option Type Resolution:
@@ -36,8 +112,9 @@ def calculate_oipulse_strike_and_type(
        - NIFTY / FINNIFTY: 50 points -> ((int(LTP) - 1) // 50) * 50 + 1
        - BANKNIFTY: 100 points -> ((int(LTP) - 1) // 100) * 100 + 1
        - MIDCPNIFTY: 25 points -> ((int(LTP) - 1) // 25) * 25 + 1
-    2. Adjust based on weekday:
+    2. Adjust based on weekday or Expiry Day:
        Wednesday: +350, Thursday: +250, Friday: +150, Monday: 0, Tuesday: -100
+       Expiry Day (Tuesday, or preponed holiday expiry like Monday when Tue is holiday): -100
     3. Signal based on OIStrength:
        > ce_strength  -> CE: strike = previous_bound + adjustment - 1
        < pe_strength  -> PE: strike = previous_bound - adjustment - 1
@@ -46,10 +123,11 @@ def calculate_oipulse_strike_and_type(
     if ltp is None or oi_strength is None:
         return None, "No Signal"
 
-    day_clean = current_day.strip().capitalize()
-    if day_clean not in WEEKDAY_ADJUSTMENTS:
-        logger.debug("Day '%s' not in Monday-Friday adjustments", current_day)
-        return None, "No Signal"
+    # Verify whether today is Expiry Day
+    if is_expiry is None and candle_date is not None:
+        is_expiry = is_nifty_expiry_day(candle_date, underlying)
+
+    day_clean = current_day.strip().capitalize() if current_day else "Monday"
 
     # Step 1: Calculate lower bound
     und = underlying.strip().upper()
@@ -64,8 +142,16 @@ def calculate_oipulse_strike_and_type(
     else:
         option_type = "No Signal"
 
-    # Step 4: Calculate strike
-    adjustment = WEEKDAY_ADJUSTMENTS[day_clean]
+    # Step 4: Determine adjustment based on Expiry Day or Weekday
+    if is_expiry or day_clean in ("Expiry", "Tuesday"):
+        adjustment = -100
+    elif day_clean in WEEKDAY_ADJUSTMENTS:
+        adjustment = WEEKDAY_ADJUSTMENTS[day_clean]
+    else:
+        logger.debug("Day '%s' not in Monday-Friday adjustments", current_day)
+        return None, "No Signal"
+
+    # Step 5: Calculate strike
     if option_type == "CE":
         strike = int(previous_bound + adjustment - 1)
     elif option_type == "PE":
@@ -102,7 +188,16 @@ def resolve_nearest_expiry_date(
     Resolves the nearest upcoming weekly Tuesday expiry for a given date.
     Returns (expiry_date, (display_dt, sym_code)).
     """
-    # 1. If list of available expiries provided, search for earliest >= candle_date
+    # 1. If list of available expiries not provided, check DEFAULT_INDEX_EXPIRIES
+    was_explicit = bool(available_expiries)
+    if not available_expiries:
+        try:
+            from app.data.instrument_loader import DEFAULT_INDEX_EXPIRIES
+            available_expiries = DEFAULT_INDEX_EXPIRIES.get(str(underlying).upper(), [])
+        except Exception:
+            available_expiries = []
+
+    # If list of available expiries provided or resolved from default, search for earliest >= candle_date
     if available_expiries:
         valid_expiries = []
         for exp in available_expiries:
@@ -120,7 +215,10 @@ def resolve_nearest_expiry_date(
         if valid_expiries:
             valid_expiries.sort(key=lambda x: x[0])
             best_dt, best_str = valid_expiries[0]
-            return best_dt, parse_expiry_info(best_str)
+            if not was_explicit and (best_dt - candle_date).days > 8:
+                pass  # Fall through to regular weekly calculation
+            else:
+                return best_dt, parse_expiry_info(best_str)
 
     # 2. Weekly Tuesday expiry calculation:
     # Every week Tuesday (weekday 1) is expiry day.
@@ -133,6 +231,17 @@ def resolve_nearest_expiry_date(
         days_ahead = 8 - weekday
 
     exp_dt = candle_date + timedelta(days=days_ahead)
+
+    # Check if target Tuesday is an exchange holiday; if so, prepone to Monday (or previous business day)
+    try:
+        from app.data.instrument_loader import NSE_HOLIDAYS_2026
+        if exp_dt.strftime("%Y-%m-%d") in NSE_HOLIDAYS_2026 or exp_dt in NSE_HOLIDAYS_2026:
+            preponed_dt = exp_dt - timedelta(days=1)
+            if candle_date <= preponed_dt:
+                exp_dt = preponed_dt
+    except Exception:
+        pass
+
     exp_str = exp_dt.strftime("%d-%b-%Y").upper()
     return exp_dt, parse_expiry_info(exp_str)
 
@@ -226,6 +335,96 @@ def parse_oipulse_contract_symbol(
 
 
 
+_OPTION_MARKET_CACHE: Dict[str, Dict[datetime, Dict[str, float]]] = {}
+
+
+def get_option_market_candle(
+    contract_symbol: str,
+    candle_dt: Any,
+    timeframe_minutes: int = 1,
+) -> Optional[Dict[str, float]]:
+    """
+    Retrieves live / actual market candle for the contract at the specified datetime.
+    Caches historical candles in memory for ultra-fast backtest execution.
+    Returns dict with keys: open, high, low, close, volume or None if not found.
+    """
+    if not contract_symbol:
+        return None
+
+    sym_clean = str(contract_symbol).strip().upper()
+    cache_key = f"{sym_clean}_{timeframe_minutes}"
+
+    if cache_key not in _OPTION_MARKET_CACHE:
+        sym_lower = sym_clean.lower()
+        possible_paths = [
+            os.path.join("data", f"{sym_lower}_{timeframe_minutes}m.csv"),
+            os.path.join("data", f"{sym_lower}_1m.csv"),
+            os.path.join("data", f"{sym_lower}_5m.csv"),
+            os.path.join("data", f"{sym_lower}.csv"),
+            os.path.join("data", "options", f"{sym_clean}.csv"),
+            os.path.join("data", "options", f"{sym_lower}.csv"),
+            os.path.join("data", "options", f"{sym_lower}_{timeframe_minutes}m.csv"),
+        ]
+        loaded_df = None
+        for p in possible_paths:
+            if os.path.exists(p):
+                try:
+                    df = pd.read_csv(p)
+                    if not df.empty and "timestamp" in df.columns:
+                        loaded_df = df
+                        break
+                except Exception:
+                    pass
+
+        dt_map: Dict[datetime, Dict[str, float]] = {}
+        if loaded_df is not None:
+            try:
+                loaded_df["dt"] = pd.to_datetime(loaded_df["timestamp"])
+                if loaded_df["dt"].dt.tz is not None:
+                    loaded_df["dt"] = loaded_df["dt"].dt.tz_localize(None)
+                for _, row in loaded_df.iterrows():
+                    ts_val = row["dt"].to_pydatetime() if hasattr(row["dt"], "to_pydatetime") else row["dt"]
+                    norm_ts = ts_val.replace(second=0, microsecond=0)
+                    dt_map[norm_ts] = {
+                        "open": float(row.get("open", 0.0)),
+                        "high": float(row.get("high", 0.0)),
+                        "low": float(row.get("low", 0.0)),
+                        "close": float(row.get("close", 0.0)),
+                        "volume": float(row.get("volume", 0.0)),
+                    }
+            except Exception as e:
+                logger.debug("Error indexing option candles for %s: %s", sym_clean, e)
+
+        _OPTION_MARKET_CACHE[cache_key] = dt_map
+
+    dt_dict = _OPTION_MARKET_CACHE.get(cache_key)
+    if not dt_dict:
+        return None
+
+    if isinstance(candle_dt, str):
+        try:
+            candle_dt = pd.to_datetime(candle_dt)
+        except Exception:
+            return None
+
+    if hasattr(candle_dt, "to_pydatetime"):
+        candle_dt = candle_dt.to_pydatetime()
+    if hasattr(candle_dt, "tzinfo") and candle_dt.tzinfo is not None:
+        candle_dt = candle_dt.replace(tzinfo=None)
+
+    norm_dt = candle_dt.replace(second=0, microsecond=0)
+    if norm_dt in dt_dict:
+        return dt_dict[norm_dt]
+
+    # Look for candle within +/- 1 minute
+    for delta_sec in (-60, 60):
+        nearby_dt = norm_dt + timedelta(seconds=delta_sec)
+        if nearby_dt in dt_dict:
+            return dt_dict[nearby_dt]
+
+    return None
+
+
 def calculate_option_price(
     underlying_price: float,
     strike_price: float,
@@ -234,20 +433,41 @@ def calculate_option_price(
     expiry_dt: date,
     iv: float = 0.14,
     r: float = 0.07,
+    contract_symbol: Optional[str] = None,
+    use_market_data: bool = True,
+    price_col: str = "close",
 ) -> float:
     """
-    Calculates realistic option premium using Black-Scholes formula:
-    - S: underlying LTP
-    - K: strike price
-    - T: time to expiry in years (targeting 15:30 on expiry date)
-    - iv: implied volatility (default 14% for NIFTY)
-    - r: risk-free rate (default 7%)
-    Returns option premium in standard range (e.g. ₹70 to ₹135).
+    Calculates realistic option premium:
+    1. First attempts to match with real live market data (actual option candles)
+       for the appropriate strike and contract symbol.
+    2. Falls back to realistic Black-Scholes formula when real market candles are not available.
     """
     if underlying_price is None or strike_price is None or strike_price <= 0:
         return 50.0
 
+    # 1. Match with live market data if enabled
+    if use_market_data:
+        sym = contract_symbol
+        if not sym and expiry_dt is not None:
+            try:
+                _, (_, exp_code) = resolve_nearest_expiry_date(
+                    candle_dt.date() if hasattr(candle_dt, "date") else candle_dt,
+                    underlying="NIFTY",
+                )
+                sym = f"NIFTY{exp_code}{int(strike_price)}{option_type}"
+            except Exception:
+                sym = None
+
+        if sym:
+            real_cand = get_option_market_candle(sym, candle_dt)
+            if real_cand is not None and real_cand.get(price_col, 0.0) > 0:
+                return round(float(real_cand[price_col]), 2)
+
+    # 2. Black-Scholes formula fallback
     exp_datetime = datetime.combine(expiry_dt, datetime.min.time()).replace(hour=15, minute=30)
+    if hasattr(candle_dt, "tzinfo") and candle_dt.tzinfo is not None:
+        candle_dt = candle_dt.replace(tzinfo=None)
     time_diff = (exp_datetime - candle_dt).total_seconds()
     # Floor T at 1 minute to avoid negative or zero division near/after 15:30 on expiry day
     T = max(time_diff / (365.25 * 86400), 1 / (365.25 * 1440))
@@ -319,15 +539,25 @@ def fetch_option_market_candles(
             logger.debug("Gateway historical candles for %s note: %s", contract_symbol, e)
 
     # 2. Local options cache check
-    local_path = os.path.join("data", "options", f"{contract_symbol}.csv")
-    if os.path.exists(local_path):
-        try:
-            df = pd.read_csv(local_path)
-            if not df.empty and "timestamp" in df.columns and _has_valid_volume(df):
-                df["timestamp"] = pd.to_datetime(df["timestamp"])
-                return df
-        except Exception as e:
-            logger.debug("Error loading local option CSV %s: %s", local_path, e)
+    sym_lower = str(contract_symbol or "").lower().strip()
+    candidate_paths = [
+        os.path.join("data", f"{sym_lower}_{timeframe_minutes}m.csv"),
+        os.path.join("data", f"{sym_lower}_1m.csv"),
+        os.path.join("data", f"{sym_lower}_5m.csv"),
+        os.path.join("data", f"{sym_lower}.csv"),
+        os.path.join("data", "options", f"{contract_symbol}.csv"),
+        os.path.join("data", "options", f"{sym_lower}.csv"),
+        os.path.join("data", "options", f"{sym_lower}_{timeframe_minutes}m.csv"),
+    ]
+    for local_path in candidate_paths:
+        if os.path.exists(local_path):
+            try:
+                df = pd.read_csv(local_path)
+                if not df.empty and "timestamp" in df.columns and _has_valid_volume(df):
+                    df["timestamp"] = pd.to_datetime(df["timestamp"])
+                    return df
+            except Exception as e:
+                logger.debug("Error loading local option CSV %s: %s", local_path, e)
 
     return None
 
@@ -542,8 +772,8 @@ def resolve_oipulse_option(
     available_expiries: Optional[List[str]] = None,
     live_ltp: Optional[float] = None,
     live_strength: Optional[float] = None,
-    ce_strength: float = 50.0,
-    pe_strength: float = -50.0,
+    ce_strength: float = 20.0,
+    pe_strength: float = -20.0,
 ) -> Dict[str, Any]:
     """
     Comprehensive dynamic resolver for OIPulse Mode:
@@ -566,8 +796,10 @@ def resolve_oipulse_option(
             oi_strength = db_strength
 
     current_day = candle_dt.strftime("%A")
+    is_exp = is_nifty_expiry_day(candle_dt.date(), underlying=und, available_expiries=available_expiries)
     strike, option_type = calculate_oipulse_strike_and_type(
-        ltp, current_day, oi_strength, underlying=und, ce_strength=ce_strength, pe_strength=pe_strength
+        ltp, current_day, oi_strength, underlying=und, ce_strength=ce_strength, pe_strength=pe_strength,
+        is_expiry=is_exp, candle_date=candle_dt.date()
     )
     expiry_date, (expiry_display, expiry_code) = resolve_nearest_expiry_date(
         candle_dt.date(), underlying=und, available_expiries=available_expiries
@@ -596,6 +828,7 @@ def resolve_oipulse_option(
         "underlying": und,
         "candle_dt": candle_dt,
         "current_day": current_day,
+        "is_expiry_day": is_exp,
         "ltp": ltp,
         "oi_strength": oi_strength,
         "ce_strength": ce_strength,
@@ -617,8 +850,8 @@ def resolve_oipulse_option(
 def get_live_oipulse_status(
     underlying: str = "NIFTY",
     db_path: str = "data/backtest.db",
-    ce_strength: float = 50.0,
-    pe_strength: float = -50.0,
+    ce_strength: float = 20.0,
+    pe_strength: float = -20.0,
 ) -> Dict[str, Any]:
     """
     Fetches the latest dynamic 1-minute OI Pulse trigger from the SQLite DB/scheduler,
@@ -628,12 +861,18 @@ def get_live_oipulse_status(
     from scripts.schedule_oipulse_strength import get_latest_oipulse_row
     from pathlib import Path
 
-    row = get_latest_oipulse_row(Path(db_path), prefer_memory=True)
+    db_p = Path(db_path)
+    if not db_p.is_absolute():
+        project_root = Path(__file__).resolve().parent.parent.parent
+        db_p = project_root / db_path
+
+    row = get_latest_oipulse_row(db_p, prefer_memory=True)
     if not row:
         now = datetime.now()
         day_name = now.strftime("%A")
         if day_name in ("Saturday", "Sunday"):
             day_name = "Friday"
+        is_exp = is_nifty_expiry_day(now.date(), underlying=underlying)
         return {
             "has_data": False,
             "trigger_no": 1,
@@ -653,7 +892,9 @@ def get_live_oipulse_status(
             "has_active_instrument": False,
             "active_instrument": None,
             "weekday": day_name,
-            "adjustment": WEEKDAY_ADJUSTMENTS.get(day_name, 0),
+            "is_expiry_day": is_exp,
+            "expiry_tag": "🔥 Expiry Day (Holiday Preponed)" if (is_exp and day_name != "Tuesday") else ("🔥 Expiry Day" if is_exp else "Non-Expiry"),
+            "adjustment": -100 if is_exp else WEEKDAY_ADJUSTMENTS.get(day_name, 0),
         }
 
     raw_tc = row.get("Trigger_Count")
@@ -701,8 +942,10 @@ def get_live_oipulse_status(
         current_day = "Friday"
 
     und = underlying.strip().upper()
+    is_exp = is_nifty_expiry_day(candle_dt.date(), underlying=und)
     strike, option_type = calculate_oipulse_strike_and_type(
-        ltp, current_day, strength_val, underlying=und, ce_strength=ce_strength, pe_strength=pe_strength
+        ltp, current_day, strength_val, underlying=und, ce_strength=ce_strength, pe_strength=pe_strength,
+        is_expiry=is_exp, candle_date=candle_dt.date()
     )
 
     expiry_date, (expiry_display, expiry_code) = resolve_nearest_expiry_date(
@@ -738,12 +981,15 @@ def get_live_oipulse_status(
         "pe_strength": pe_strength,
         "option_type": option_type,
         "strike": strike,
+        "expiry_date": expiry_date,
         "expiry_display": expiry_display,
         "expiry_code": expiry_code,
         "resolved_symbol": resolved_sym,
         "has_active_instrument": has_active,
         "active_instrument": active_inst,
         "weekday": current_day,
-        "adjustment": WEEKDAY_ADJUSTMENTS.get(current_day, 0),
+        "is_expiry_day": is_exp,
+        "expiry_tag": "🔥 Expiry Day (Holiday Preponed)" if (is_exp and current_day != "Tuesday") else ("🔥 Expiry Day" if is_exp else "Non-Expiry"),
+        "adjustment": -100 if is_exp else WEEKDAY_ADJUSTMENTS.get(current_day, 0),
     }
 

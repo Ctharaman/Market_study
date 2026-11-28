@@ -1,0 +1,618 @@
+"""
+WhatsApp Notification Service for Live Trading Triggers
+-------------------------------------------------------
+Sends instant WhatsApp notifications for:
+- Trade Entry Triggers (Broker, Strategy, Symbol, Price, SL, Target, Score, Order ID)
+- Trade Exit Triggers (Exit Price, PnL, Reason, Duration)
+- Emergency Square Off Alerts
+
+Supported Gateways/APIs:
+1. CallMeBot WhatsApp API (Free personal messaging API):
+   - Endpoint: https://api.callmebot.com/whatsapp.php?phone=[phone]&text=[text]&apikey=[apikey]
+   - Setup: Send "I allow callmebot to send me messages" to +34 941 12 11 20 on WhatsApp.
+     Bot returns a free personal API key.
+2. Twilio WhatsApp API:
+   - Configured via TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_FROM
+3. Generic Webhook:
+   - Configured via WHATSAPP_WEBHOOK_URL
+
+Non-blocking / Background:
+All outgoing alerts are dispatched in a background daemon thread so network I/O
+never introduces latency into order execution loops.
+"""
+
+import os
+import time
+import json
+import ctypes
+import urllib.parse
+import threading
+import logging
+from datetime import datetime
+from typing import Optional, Dict, Any
+
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+logger = logging.getLogger(__name__)
+
+# Default recipient requested by user
+DEFAULT_WHATSAPP_PHONE = "+919884123987"
+
+TERMINAL_STATE_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "data",
+    "live_terminal_state.json",
+)
+
+
+def format_duration(seconds: float) -> str:
+    """Formats duration in seconds into a human-readable string (e.g., '1h 12m 30s')."""
+    secs = int(max(0, seconds))
+    hours = secs // 3600
+    minutes = (secs % 3600) // 60
+    rem_secs = secs % 60
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {rem_secs:02d}s"
+    elif minutes > 0:
+        return f"{minutes}m {rem_secs:02d}s"
+    else:
+        return f"{rem_secs}s"
+
+
+def get_terminal_state() -> Dict[str, Any]:
+    """Reads terminal connection and standby state from persistent disk cache."""
+    try:
+        if os.path.exists(TERMINAL_STATE_FILE):
+            with open(TERMINAL_STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as e:
+        logger.debug("Failed reading terminal state: %s", e)
+    return {}
+
+
+def update_terminal_state(updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Updates terminal connection and standby state on disk."""
+    try:
+        os.makedirs(os.path.dirname(TERMINAL_STATE_FILE), exist_ok=True)
+        data = get_terminal_state()
+        data.update(updates)
+        with open(TERMINAL_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        return data
+    except Exception as e:
+        logger.error("Failed saving terminal state: %s", e)
+        return {}
+
+
+def get_whatsapp_config() -> Dict[str, Any]:
+    """Retrieves WhatsApp alerting configuration from environment or defaults."""
+    phone = os.getenv("WHATSAPP_PHONE", DEFAULT_WHATSAPP_PHONE).strip()
+    if not phone:
+        phone = DEFAULT_WHATSAPP_PHONE
+
+    # Ensure phone has leading + if missing
+    if phone and not phone.startswith("+"):
+        if phone.startswith("91") and len(phone) == 12:
+            phone = f"+{phone}"
+        elif len(phone) == 10:
+            phone = f"+91{phone}"
+
+    enabled = os.getenv("WHATSAPP_ENABLED", "True").strip().lower() in ("1", "true", "yes", "on")
+    api_key = os.getenv("WHATSAPP_API_KEY", "").strip()
+    provider = os.getenv("WHATSAPP_PROVIDER", "local_desktop").strip().lower()
+    webhook_url = os.getenv("WHATSAPP_WEBHOOK_URL", "").strip()
+
+    return {
+        "enabled": enabled,
+        "phone": phone,
+        "api_key": api_key,
+        "provider": provider,
+        "webhook_url": webhook_url,
+    }
+
+
+def _send_local_desktop(phone: str, text: str, wait_seconds: float = 1.8) -> Dict[str, Any]:
+    """
+    Sends message using locally running Windows WhatsApp Desktop app via whatsapp:// protocol.
+    No API key or external gateway required.
+    """
+    clean_phone = phone.replace("+", "").replace(" ", "").replace("-", "")
+    encoded_text = urllib.parse.quote(text)
+    uri = f"whatsapp://send?phone={clean_phone}&text={encoded_text}"
+    try:
+        os.startfile(uri)
+        time.sleep(wait_seconds)
+        
+        # Press Enter key (VK_RETURN = 0x0D) to send the pre-filled message
+        VK_RETURN = 0x0D
+        KEYEVENTF_KEYUP = 0x0002
+        user32 = ctypes.windll.user32
+        user32.keybd_event(VK_RETURN, 0, 0, 0)
+        time.sleep(0.05)
+        user32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
+        logger.info("WhatsApp alert dispatched via Local WhatsApp Desktop app to %s", phone)
+        return {"success": True, "provider": "local_desktop", "phone": phone}
+    except Exception as e:
+        logger.error("Failed to send via Local WhatsApp Desktop: %s", e)
+        return {"success": False, "provider": "local_desktop", "error": str(e)}
+
+
+def _send_callmebot(phone: str, text: str, api_key: str) -> Dict[str, Any]:
+    """Sends a WhatsApp message via CallMeBot API."""
+    clean_phone = phone.replace("+", "").replace(" ", "").replace("-", "")
+    encoded_text = urllib.parse.quote(text)
+    
+    # CallMeBot URL format
+    url = f"https://api.callmebot.com/whatsapp.php?phone={clean_phone}&text={encoded_text}&apikey={api_key}"
+    try:
+        resp = requests.get(url, timeout=8)
+        if resp.status_code == 200 and ("Message queued" in resp.text or "success" in resp.text.lower() or "ok" in resp.text.lower()):
+            logger.info("WhatsApp alert delivered to %s via CallMeBot", phone)
+            return {"success": True, "provider": "callmebot", "response": resp.text.strip()}
+        else:
+            logger.warning("CallMeBot HTTP %d response: %s", resp.status_code, resp.text.strip())
+            return {"success": False, "provider": "callmebot", "error": resp.text.strip(), "status_code": resp.status_code}
+    except Exception as e:
+        logger.error("CallMeBot request failed: %s", e)
+        return {"success": False, "provider": "callmebot", "error": str(e)}
+
+
+def _send_twilio(phone: str, text: str) -> Dict[str, Any]:
+    """Sends a WhatsApp message via Twilio REST API without requiring twilio package."""
+    account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+    auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+    from_number = os.getenv("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886").strip()
+
+    if not (account_sid and auth_token):
+        return {"success": False, "provider": "twilio", "error": "TWILIO_ACCOUNT_SID or TWILIO_AUTH_TOKEN missing"}
+
+    to_number = f"whatsapp:{phone}" if not phone.startswith("whatsapp:") else phone
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json"
+    data = {
+        "From": from_number,
+        "To": to_number,
+        "Body": text,
+    }
+    try:
+        resp = requests.post(url, data=data, auth=(account_sid, auth_token), timeout=8)
+        if resp.status_code in (200, 201):
+            logger.info("WhatsApp alert delivered to %s via Twilio", phone)
+            return {"success": True, "provider": "twilio", "response": resp.json()}
+        else:
+            logger.warning("Twilio error %d: %s", resp.status_code, resp.text)
+            return {"success": False, "provider": "twilio", "error": resp.text, "status_code": resp.status_code}
+    except Exception as e:
+        logger.error("Twilio request failed: %s", e)
+        return {"success": False, "provider": "twilio", "error": str(e)}
+
+
+def _send_webhook(webhook_url: str, phone: str, text: str) -> Dict[str, Any]:
+    """Sends a WhatsApp message via generic webhook."""
+    payload = {
+        "phone": phone,
+        "message": text,
+        "timestamp": datetime.now().isoformat(),
+        "source": "Market Trading Terminal",
+    }
+    try:
+        resp = requests.post(webhook_url, json=payload, timeout=8)
+        return {
+            "success": resp.status_code in (200, 201, 202),
+            "provider": "webhook",
+            "status_code": resp.status_code,
+            "response": resp.text[:200],
+        }
+    except Exception as e:
+        logger.error("WhatsApp webhook failed: %s", e)
+        return {"success": False, "provider": "webhook", "error": str(e)}
+
+
+def send_whatsapp_message(
+    message: str,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    sync: bool = False,
+) -> Dict[str, Any]:
+    """
+    Sends a WhatsApp message to the specified phone number.
+    By default runs asynchronously in a daemon thread so it never blocks trading execution.
+    """
+    cfg = get_whatsapp_config()
+    target_phone = phone or cfg["phone"] or DEFAULT_WHATSAPP_PHONE
+    key = api_key if api_key is not None else cfg["api_key"]
+    active_provider = (provider or cfg["provider"] or "local_desktop").strip().lower()
+    webhook_url = cfg["webhook_url"]
+
+    if not cfg["enabled"]:
+        logger.debug("WhatsApp alerts are disabled in config (WHATSAPP_ENABLED=False).")
+        return {"success": False, "reason": "disabled"}
+
+    def _execute():
+        # 1. Custom Webhook if configured
+        if webhook_url and active_provider == "webhook":
+            return _send_webhook(webhook_url, target_phone, message)
+
+        # 2. Twilio if configured
+        if active_provider == "twilio" or (os.getenv("TWILIO_ACCOUNT_SID") and os.getenv("TWILIO_AUTH_TOKEN")):
+            res = _send_twilio(target_phone, message)
+            if res.get("success"):
+                return res
+
+        # 3. CallMeBot if specifically selected
+        if active_provider == "callmebot":
+            if key:
+                return _send_callmebot(target_phone, message, key)
+            else:
+                logger.info(
+                    "CallMeBot API key missing for %s. Set WHATSAPP_API_KEY in .env or switch to Local WhatsApp Desktop.",
+                    target_phone
+                )
+                return {
+                    "success": False,
+                    "reason": "missing_api_key",
+                    "phone": target_phone,
+                    "help": "Send 'I allow callmebot to send me messages' to +34 941 12 11 20 on WhatsApp, or select 'Local WhatsApp Desktop'",
+                }
+
+        # 4. Local Desktop App (Default when WhatsApp is running on Windows)
+        return _send_local_desktop(target_phone, message)
+
+    if sync:
+        return _execute()
+    else:
+        thread = threading.Thread(target=_execute, daemon=True, name="WhatsAppAlertThread")
+        thread.start()
+        return {"success": True, "status": "dispatched_async", "phone": target_phone, "provider": active_provider}
+
+
+def send_trade_entry_alert(
+    gateway: str,
+    strategy: str,
+    symbol: str,
+    side: str,
+    quantity: int,
+    entry_price: float,
+    stop_loss: float,
+    target: float,
+    score: Any,
+    index_ltp: Optional[float] = None,
+    order_id: Optional[str] = None,
+    product: Optional[str] = None,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> None:
+    """Dispatches a formatted WhatsApp alert when a live trade entry executes."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    oid_text = f"🆔 *Order ID:* `{order_id}`\n" if order_id else ""
+    idx_text = f"📊 *Index LTP:* {index_ltp:,.2f}\n" if index_ltp else ""
+    prod_text = f"🏷️ *Product:* {product}\n" if product else ""
+
+    side_emoji = "🟢" if side.upper() == "LONG" or side.upper() == "BUY" else "🔴"
+    
+    sl_pct = abs((stop_loss - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+    tgt_pct = abs((target - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+
+    msg = (
+        f"🚀 *LIVE TRADE ENTRY TRIGGERED*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gw_name} Live Studio\n"
+        f"📈 *Strategy:* {strategy}\n"
+        f"{side_emoji} *Action:* {side.upper()} {symbol}\n"
+        f"🔢 *Quantity:* {quantity}\n"
+        f"💵 *Entry Price:* ₹{entry_price:.2f}\n"
+        f"🛑 *Stop Loss:* ₹{stop_loss:.2f} (-{sl_pct:.1f}%)\n"
+        f"🎯 *Target:* ₹{target:.2f} (+{tgt_pct:.1f}%)\n"
+        f"⚡ *Signal Score:* {score}\n"
+        f"{idx_text}"
+        f"{prod_text}"
+        f"{oid_text}"
+        f"⏰ *Time:* {now_str} IST\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📱 *Market Live Trading Terminal*"
+    )
+    send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=False)
+
+
+def send_trade_exit_alert(
+    gateway: str,
+    strategy: str,
+    symbol: str,
+    side: str,
+    quantity: int,
+    entry_price: float,
+    exit_price: float,
+    net_pnl: float,
+    exit_reason: str,
+    peak_gain_pct: float = 0.0,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> None:
+    """Dispatches a formatted WhatsApp alert when a live trade exits."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    
+    pnl_emoji = "🎉 🟢" if net_pnl >= 0 else "🔻 🔴"
+    pnl_sign = "+" if net_pnl >= 0 else ""
+    pnl_pct = ((exit_price - entry_price) / entry_price * 100.0) if (side.upper() == "LONG" and entry_price > 0) else (((entry_price - exit_price) / entry_price * 100.0) if entry_price > 0 else 0.0)
+
+    msg = (
+        f"⏹️ *LIVE TRADE EXIT COMPLETED*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gw_name} Live Studio\n"
+        f"📈 *Strategy:* {strategy}\n"
+        f"🎯 *Contract:* {symbol} ({side.upper()})\n"
+        f"🔢 *Quantity:* {quantity}\n"
+        f"💵 *Entry Price:* ₹{entry_price:.2f}\n"
+        f"💵 *Exit Price:* ₹{exit_price:.2f}\n"
+        f"🏷️ *Exit Reason:* {exit_reason}\n"
+        f"{pnl_emoji} *Net P&L:* {pnl_sign}₹{net_pnl:,.2f} ({pnl_sign}{pnl_pct:.1f}%)\n"
+        f"🏆 *Peak Gain:* +{peak_gain_pct:.1f}%\n"
+        f"⏰ *Exit Time:* {now_str} IST\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📱 *Market Live Trading Terminal*"
+    )
+    send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=False)
+
+
+def send_emergency_square_off_alert(
+    gateway: str,
+    strategy: str,
+    details: str = "Emergency Square Off triggered manually via UI",
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> None:
+    """Dispatches an emergency alert when positions are squared off."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    msg = (
+        f"🚨 *EMERGENCY SQUARE OFF ALERT*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gateway.upper()}\n"
+        f"📈 *Strategy:* {strategy}\n"
+        f"⚠️ *Status:* All open live positions closed immediately\n"
+        f"📝 *Details:* {details}\n"
+        f"⏰ *Time:* {now_str} IST\n"
+        f"━━━━━━━━━━━━━━━━━━"
+    )
+    send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=False)
+
+
+def send_live_trade_connected_alert(
+    gateway: str,
+    strategy: str,
+    connected_time: Optional[str] = None,
+    standby_from: Optional[str] = None,
+    standby_to: Optional[str] = None,
+    standby_duration_str: Optional[str] = None,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    sync: bool = False,
+) -> Dict[str, Any]:
+    """Dispatches a notification when the Live Trading Terminal connects & starts live order routing."""
+    now_str = connected_time or datetime.now().strftime("%H:%M:%S")
+    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+
+    standby_block = ""
+    if standby_from and standby_to:
+        dur_txt = f" ({standby_duration_str})" if standby_duration_str else ""
+        standby_block = f"⏸️ *Standby Period:* From {standby_from} to {standby_to} IST{dur_txt}\n"
+
+    msg = (
+        f"🟢 *LIVE TRADE CONNECTED*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gw_name}\n"
+        f"📈 *Strategy:* {strategy}\n"
+        f"⏰ *Connected At:* {now_str} IST\n"
+        f"{standby_block}"
+        f"⚡ *Status:* Live Order Routing ACTIVE\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📱 *Market Live Trading Terminal*"
+    )
+    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+
+
+def send_live_trade_disconnected_alert(
+    gateway: str,
+    strategy: str,
+    disconnected_time: Optional[str] = None,
+    session_from: Optional[str] = None,
+    session_to: Optional[str] = None,
+    session_duration_str: Optional[str] = None,
+    standby_started: Optional[str] = None,
+    reason: Optional[str] = None,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    sync: bool = False,
+) -> Dict[str, Any]:
+    """Dispatches a notification when the Live Trading Terminal disconnects & enters standby mode."""
+    now_str = disconnected_time or datetime.now().strftime("%H:%M:%S")
+    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+
+    session_block = ""
+    if session_from and session_to:
+        dur_txt = f" ({session_duration_str})" if session_duration_str else ""
+        session_block = f"⏳ *Live Session Duration:* From {session_from} to {session_to} IST{dur_txt}\n"
+
+    standby_time_str = standby_started or now_str
+    reason_txt = f"ℹ️ *Reason:* {reason}\n" if reason else ""
+
+    msg = (
+        f"⏸️ *LIVE TRADE DISCONNECTED / STANDBY*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gw_name}\n"
+        f"📈 *Strategy:* {strategy}\n"
+        f"⏰ *Disconnected At:* {now_str} IST\n"
+        f"{session_block}"
+        f"💤 *Standby Mode:* Engine entered Standby mode at {standby_time_str} IST\n"
+        f"{reason_txt}"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📱 *Market Live Trading Terminal*"
+    )
+    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+
+
+def send_trade_modification_alert(
+    gateway: str,
+    strategy: str,
+    symbol: str,
+    new_sl: Optional[float] = None,
+    new_target: Optional[float] = None,
+    current_ltp: Optional[float] = None,
+    reason: Optional[str] = None,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> None:
+    """Dispatches a WhatsApp alert when a live ROBO bracket order's SL or Target is dynamically modified."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+
+    sl_text = f"🛑 *Modified Stop Loss:* ₹{new_sl:.2f}\n" if new_sl else ""
+    tgt_text = f"🎯 *Modified Target:* ₹{new_target:.2f}\n" if new_target else ""
+    ltp_text = f"📊 *Current LTP:* ₹{current_ltp:.2f}\n" if current_ltp else ""
+    reason_text = f"🏆 *Trigger:* {reason}\n" if reason else ""
+
+    msg = (
+        f"⚡ *ROBO BRACKET ORDER MODIFIED*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gw_name}\n"
+        f"📈 *Strategy:* {strategy}\n"
+        f"🎯 *Symbol:* {symbol}\n"
+        f"{sl_text}"
+        f"{tgt_text}"
+        f"{ltp_text}"
+        f"{reason_text}"
+        f"⏰ *Time:* {now_str} IST\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📱 *Market Live Trading Terminal*"
+    )
+    send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=False)
+
+
+def send_active_trade_periodic_update(
+    gateway: str,
+    strategy: str,
+    symbol: str,
+    side: str,
+    quantity: int,
+    entry_price: float,
+    current_ltp: float,
+    stop_loss: float,
+    target: float,
+    peak_gain_pct: float = 0.0,
+    entry_time: Optional[str] = None,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    sync: bool = False,
+) -> Dict[str, Any]:
+    """
+    Dispatches a structured progress update every 3 minutes while an active trade is open.
+    Reports current LTP, unrealized P&L, duration, peak gain, and active SL/Target.
+    """
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%H:%M:%S")
+    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+
+    side_u = str(side).upper()
+    side_emoji = "🟢" if side_u in ("LONG", "BUY") else "🔴"
+
+    diff = (current_ltp - entry_price) if side_u in ("LONG", "BUY") else (entry_price - current_ltp)
+    unrealized_pnl = diff * quantity
+    unrealized_pct = (diff / entry_price * 100.0) if entry_price > 0 else 0.0
+
+    pnl_sign = "+" if unrealized_pnl >= 0 else ""
+    pnl_emoji = "📈 🟢" if unrealized_pnl >= 0 else "📉 🔴"
+
+    dur_str = "Active"
+    if entry_time:
+        try:
+            e_dt = datetime.strptime(str(entry_time), "%Y-%m-%d %H:%M:%S")
+            dur_sec = (now_dt - e_dt).total_seconds()
+            dur_str = format_duration(dur_sec)
+        except Exception:
+            try:
+                e_dt = datetime.fromisoformat(str(entry_time))
+                dur_sec = (now_dt - e_dt).total_seconds()
+                dur_str = format_duration(dur_sec)
+            except Exception:
+                pass
+
+    sl_pct = abs((stop_loss - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+    sl_prefix = "+" if stop_loss >= entry_price else "-"
+    tgt_pct = abs((target - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+
+    msg = (
+        f"📊 *LIVE TRADE UPDATE (EVERY 3 MINS)*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gw_name}\n"
+        f"📈 *Strategy:* {strategy}\n"
+        f"{side_emoji} *Position:* {side_u} {symbol} ({quantity} qty)\n"
+        f"💵 *Entry Price:* ₹{entry_price:.2f}\n"
+        f"📈 *Current LTP:* ₹{current_ltp:.2f}\n"
+        f"{pnl_emoji} *Unrealized P&L:* {pnl_sign}₹{unrealized_pnl:,.2f} ({pnl_sign}{unrealized_pct:.1f}%)\n"
+        f"🏆 *Peak Gain:* +{peak_gain_pct:.1f}%\n"
+        f"🛑 *Current SL:* ₹{stop_loss:.2f} ({sl_prefix}{sl_pct:.1f}%)\n"
+        f"🎯 *Current Target:* ₹{target:.2f} (+{tgt_pct:.1f}%)\n"
+        f"⏱️ *Duration Open:* {dur_str}\n"
+        f"⏰ *Time:* {now_str} IST\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📱 *Market Live Trading Terminal*"
+    )
+    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+
+
+def send_standby_summary_alert(
+    gateway: str,
+    strategy: str,
+    standby_from: str,
+    standby_to: str,
+    duration_str: str,
+    status: str = "In Standby Mode",
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    sync: bool = True,
+) -> Dict[str, Any]:
+    """Sends an on-demand summary of the engine standby mode interval."""
+    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    msg = (
+        f"💤 *LIVE TERMINAL STANDBY REPORT*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gw_name}\n"
+        f"📈 *Strategy:* {strategy}\n"
+        f"⏰ *Standby Window:* From {standby_from} to {standby_to} IST\n"
+        f"⏳ *Total Standby Duration:* {duration_str}\n"
+        f"⚡ *Current Status:* {status}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📱 *Market Live Trading Terminal*"
+    )
+    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+
+
+def send_test_whatsapp_alert(
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Sends an immediate test message to verify WhatsApp connectivity."""
+    target_phone = phone or DEFAULT_WHATSAPP_PHONE
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    test_msg = (
+        f"🧪 *TEST ALERT: Market Live Trading Studio*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"✅ WhatsApp notifications are successfully connected!\n"
+        f"📱 *Recipient:* {target_phone}\n"
+        f"⏰ *Timestamp:* {now_str} IST\n"
+        f"🚀 You will receive instant live trade trigger alerts here.\n"
+        f"━━━━━━━━━━━━━━━━━━"
+    )
+    return send_whatsapp_message(test_msg, phone=target_phone, api_key=api_key, provider=provider, sync=True)

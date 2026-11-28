@@ -72,6 +72,8 @@ class LiveTradeEngine:
         self.open_position: Optional[Dict[str, Any]] = None
         self.is_active = True
         self.daily_pnl = 0.0
+        self.daily_loss = 0.0
+        self.current_capital = float(capital)
         self.total_trades = 0
         self.trade_counter = 0
         self.logs: List[Dict[str, Any]] = []
@@ -122,9 +124,12 @@ class LiveTradeEngine:
         if self.open_position is not None:
             self._evaluate_exits(candle, close_p, high_p, low_p, now_time, sq_t)
 
-        # Check daily loss circuit breaker
-        if self.daily_pnl <= -self.max_daily_loss:
-            self._log("WARNING", f"Max Daily Loss limit hit (-₹{abs(self.daily_pnl):,.2f}). Trading paused.")
+        # Check daily loss circuit breaker: user requirement is that max_daily_loss tracks total daily losses (not offset by profits)
+        base_capital = float(self.capital or 100_000.0)
+        capital_mult = max(1, int(self.current_capital // base_capital))
+        eff_max_daily_loss = self.max_daily_loss * capital_mult
+        if self.daily_loss >= eff_max_daily_loss or self.daily_pnl <= -eff_max_daily_loss:
+            self._log("WARNING", f"Max Daily Loss limit hit (Total Daily Loss: ₹{self.daily_loss:,.2f}, Limit: ₹{eff_max_daily_loss:,.2f}). Trading paused.")
             self.is_active = False
             self.db.update_session_status(self.session_id, "DAILY_LOSS_LIMIT", self.total_trades, self.daily_pnl)
             return {"status": "MAX_LOSS_HALT"}
@@ -139,9 +144,11 @@ class LiveTradeEngine:
         return {"status": "OK", "last_close": close_p, "signal": signal.decision, "score": signal.score}
 
     def _execute_entry(self, signal, candle: pd.Series, close_p: float, ts: str) -> None:
+        base_capital = float(self.capital or 100_000.0)
+        capital_mult = max(1, int(self.current_capital // base_capital))
         side = signal.decision
         order_side = "BUY" if side == "LONG" else "SELL"
-        qty = self.lot_size
+        qty = self.lot_size * capital_mult
 
         # Place instant Market Order through Gateway
         try:
@@ -247,10 +254,40 @@ class LiveTradeEngine:
         # B. Check Stop Loss & Target
         if not exit_triggered:
             if side == "LONG":
+                pos["peak_price"] = max(pos.get("peak_price", entry_p), high_p)
+                peak_gain_pct = (pos["peak_price"] - entry_p) / entry_p * 100.0 if entry_p > 0 else 0.0
+                close_gain_pct = (close_p - entry_p) / entry_p * 100.0 if entry_p > 0 else 0.0
+                gain_val = max(peak_gain_pct, close_gain_pct)
+                if gain_val >= 25.0:
+                    n = int((gain_val - 25.0) // 15.0)
+                    new_tgt_pct = 45.0 + n * 15.0
+                    new_sl_pct = 15.0 + n * 15.0
+                    trailed_tgt = round(entry_p * (1.0 + new_tgt_pct / 100.0), 2)
+                    trailed_sl = round(entry_p * (1.0 + new_sl_pct / 100.0), 2)
+                    if trailed_tgt > tp_p:
+                        pos["target"] = trailed_tgt
+                        tp_p = trailed_tgt
+                    if trailed_sl > sl_p:
+                        pos["stop_loss"] = trailed_sl
+                        sl_p = trailed_sl
+                        pos["trailing_active"] = True
+                elif gain_val >= 15.0:
+                    trailed_5pct = round(entry_p * 1.05, 2)
+                    if trailed_5pct > sl_p:
+                        pos["stop_loss"] = trailed_5pct
+                        sl_p = trailed_5pct
+                        pos["trailing_active"] = True
+                elif gain_val >= 10.0:
+                    trailed_0pct = round(entry_p * 1.0, 2)
+                    if trailed_0pct > sl_p:
+                        pos["stop_loss"] = trailed_0pct
+                        sl_p = trailed_0pct
+                        pos["trailing_active"] = True
+
                 if low_p <= sl_p:
                     exit_triggered = True
                     exit_price = sl_p
-                    exit_reason = "STOP_LOSS"
+                    exit_reason = "TRAILING_STOP" if pos.get("trailing_active") or sl_p >= entry_p else "STOP_LOSS"
                 elif high_p >= tp_p:
                     if self.trailing_sl_enabled and self.trail_beyond_target:
                         pos["target_reached"] = True
@@ -260,10 +297,40 @@ class LiveTradeEngine:
                         exit_price = tp_p
                         exit_reason = "TARGET"
             else:  # SHORT
+                pos["trough_price"] = min(pos.get("trough_price", entry_p), low_p)
+                peak_gain_pct = (entry_p - pos["trough_price"]) / entry_p * 100.0 if entry_p > 0 else 0.0
+                close_gain_pct = (entry_p - close_p) / entry_p * 100.0 if entry_p > 0 else 0.0
+                gain_val = max(peak_gain_pct, close_gain_pct)
+                if gain_val >= 25.0:
+                    n = int((gain_val - 25.0) // 15.0)
+                    new_tgt_pct = 45.0 + n * 15.0
+                    new_sl_pct = 15.0 + n * 15.0
+                    trailed_tgt = round(entry_p * (1.0 - new_tgt_pct / 100.0), 2)
+                    trailed_sl = round(entry_p * (1.0 - new_sl_pct / 100.0), 2)
+                    if trailed_tgt < tp_p:
+                        pos["target"] = trailed_tgt
+                        tp_p = trailed_tgt
+                    if trailed_sl < sl_p:
+                        pos["stop_loss"] = trailed_sl
+                        sl_p = trailed_sl
+                        pos["trailing_active"] = True
+                elif gain_val >= 15.0:
+                    trailed_5pct = round(entry_p * 0.95, 2)
+                    if trailed_5pct < sl_p:
+                        pos["stop_loss"] = trailed_5pct
+                        sl_p = trailed_5pct
+                        pos["trailing_active"] = True
+                elif gain_val >= 10.0:
+                    trailed_0pct = round(entry_p * 1.0, 2)
+                    if trailed_0pct < sl_p:
+                        pos["stop_loss"] = trailed_0pct
+                        sl_p = trailed_0pct
+                        pos["trailing_active"] = True
+
                 if high_p >= sl_p:
                     exit_triggered = True
                     exit_price = sl_p
-                    exit_reason = "STOP_LOSS"
+                    exit_reason = "TRAILING_STOP" if pos.get("trailing_active") or sl_p <= entry_p else "STOP_LOSS"
                 elif low_p <= tp_p:
                     if self.trailing_sl_enabled and self.trail_beyond_target:
                         pos["target_reached"] = True
@@ -291,6 +358,9 @@ class LiveTradeEngine:
             net_pnl = round(gross_pnl - charges, 2)
 
             self.daily_pnl += net_pnl
+            self.current_capital += net_pnl
+            if net_pnl < 0:
+                self.daily_loss += abs(net_pnl)
             self.total_trades += 1
 
             # Save trade record
@@ -350,6 +420,9 @@ class LiveTradeEngine:
             gross_pnl = round(qty * (exit_p - pos["entry_price"]) if side == "LONG" else qty * (pos["entry_price"] - exit_p), 2)
             net_pnl = round(gross_pnl - order.charges, 2)
             self.daily_pnl += net_pnl
+            self.current_capital += net_pnl
+            if net_pnl < 0:
+                self.daily_loss += abs(net_pnl)
             self.total_trades += 1
 
             self.db.record_trade({
@@ -450,6 +523,9 @@ class LiveTradeEngine:
         gross_pnl = round(qty * (exit_p - pos["entry_price"]) if side == "LONG" else qty * (pos["entry_price"] - exit_p), 2)
         net_pnl = round(gross_pnl - order.charges, 2)
         self.daily_pnl += net_pnl
+        self.current_capital += net_pnl
+        if net_pnl < 0:
+            self.daily_loss += abs(net_pnl)
         self.total_trades += 1
 
         self.db.record_trade({

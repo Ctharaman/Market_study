@@ -52,6 +52,29 @@ def test_daily_loss_latches_trading_off():
     assert engine.evaluate(make_signal(ts="2026-08-03 10:10"), PortfolioState()).approved
 
 
+def test_daily_loss_not_offset_by_cumulative_profit():
+    """
+    User scenario:
+    Profit of 4000 in first trade, loss of 1000 in second trade, loss of 1000 in third trade.
+    Net cumulative daily PnL is +2000 (profit), but total daily losses from losing trades reached 2000.
+    RiskEngine with max_daily_loss=2000 must stop trading for the day.
+    """
+    engine = RiskEngine(CFG)
+    # 1. First trade gives 4000 profit (daily_pnl = 4000, daily_loss = 0)
+    d1 = engine.evaluate(make_signal(ts="2026-08-03 09:30"), PortfolioState(daily_pnl=4000.0, daily_loss=0.0))
+    assert d1.approved
+
+    # 2. Second trade loses 1000 (daily_pnl = 3000, daily_loss = 1000)
+    d2 = engine.evaluate(make_signal(ts="2026-08-03 10:00"), PortfolioState(daily_pnl=3000.0, daily_loss=1000.0))
+    assert d2.approved
+
+    # 3. Third trade loses 1000 (daily_pnl = 2000, daily_loss = 2000)
+    d3 = engine.evaluate(make_signal(ts="2026-08-03 10:30"), PortfolioState(daily_pnl=2000.0, daily_loss=2000.0))
+    assert not d3.approved
+    assert engine.trading_enabled is False
+    assert "trading disabled for the day" in d3.rejection_reason
+
+
 def test_max_open_positions():
     state = PortfolioState(open_positions=[OpenPosition("A", 1, 10.0),
                                            OpenPosition("B", 1, 10.0),
@@ -159,3 +182,80 @@ def test_available_cash_limits_quantity():
     d = RiskEngine(CFG).evaluate(make_signal(), PortfolioState(available_cash=50_000.0))
     assert d.approved
     assert d.quantity == 19      # 50,000 x 0.99 = 49,500 -> floor(49,500 / 2,500)
+
+
+def test_dynamic_capital_scaling_quantity_and_risk():
+    """
+    User rule:
+    - 1 lakh initial capital -> 1x qty, risk 1,000, daily loss limit 2,000
+    - >= 2 lakh current capital -> 2x qty, risk 2,000, daily loss limit 4,000
+    - >= 3 lakh current capital -> 3x qty, risk 3,000, daily loss limit 6,000
+    """
+    # 1. 1 lakh capital
+    eng1 = RiskEngine(CFG)
+    d1 = eng1.evaluate(make_signal(ts="2026-08-03 09:30"), PortfolioState(current_capital=100_000.0))
+    assert d1.approved
+    base_qty = d1.quantity
+    base_risk = d1.risk_amount
+    assert base_risk <= 1000.0 + 1e-6
+
+    # Daily loss limit at 1x is 2,000:
+    assert eng1.evaluate(make_signal(ts="2026-08-03 10:00"), PortfolioState(current_capital=100_000.0, daily_loss=1900.0)).approved
+    d1_rej = eng1.evaluate(make_signal(ts="2026-08-03 10:05"), PortfolioState(current_capital=100_000.0, daily_loss=2000.0))
+    assert not d1_rej.approved
+    assert "limit 2000.00" in d1_rej.rejection_reason
+
+    # 2. 2 lakh capital (double quantity, double risk 2,000, double daily loss limit 4,000)
+    eng2 = RiskEngine(CFG)
+    d2 = eng2.evaluate(make_signal(ts="2026-08-03 09:30"), PortfolioState(current_capital=200_000.0))
+    assert d2.approved
+    assert d2.quantity == base_qty * 2
+    assert d2.risk_amount == round(base_risk * 2, 2)
+    assert d2.risk_amount <= 2000.0 + 1e-6
+
+    # Daily loss limit at 2x is 4,000 (trading not halted at 2,000):
+    assert eng2.evaluate(make_signal(ts="2026-08-03 10:00"), PortfolioState(current_capital=200_000.0, daily_loss=3000.0)).approved
+    d2_rej = eng2.evaluate(make_signal(ts="2026-08-03 10:05"), PortfolioState(current_capital=200_000.0, daily_loss=4000.0))
+    assert not d2_rej.approved
+    assert "limit 4000.00" in d2_rej.rejection_reason
+
+    # 3. 3 lakh capital (triple quantity, triple risk 3,000, triple daily loss limit 6,000)
+    eng3 = RiskEngine(CFG)
+    d3 = eng3.evaluate(make_signal(ts="2026-08-03 09:30"), PortfolioState(current_capital=320_000.0))
+    assert d3.approved
+    assert d3.quantity == base_qty * 3
+    assert d3.risk_amount == round(base_risk * 3, 2)
+    assert d3.risk_amount <= 3000.0 + 1e-6
+
+    # Daily loss limit at 3x is 6,000 (trading not halted at 4,000):
+    assert eng3.evaluate(make_signal(ts="2026-08-03 10:00"), PortfolioState(current_capital=320_000.0, daily_loss=5000.0)).approved
+    d3_rej = eng3.evaluate(make_signal(ts="2026-08-03 10:05"), PortfolioState(current_capital=320_000.0, daily_loss=6000.0))
+    assert not d3_rej.approved
+    assert "limit 6000.00" in d3_rej.rejection_reason
+
+
+def test_dynamic_capital_scaling_fo_derivatives():
+    """
+    In F&O / OIPulse Mode:
+    - 1 lakh capital: 1 lot (e.g. 65 qty for NIFTY)
+    - 2 lakh capital: 2 lots (130 qty)
+    - 3 lakh capital: 3 lots (195 qty)
+    """
+    fo_cfg = dataclasses.replace(CFG, lot_size=65)
+    engine = RiskEngine(fo_cfg)
+
+    # 1 lakh
+    d1 = engine.evaluate(make_signal(close=150.0, ts="2026-08-03 09:30"), PortfolioState(current_capital=100_000.0))
+    assert d1.approved
+    assert d1.quantity == 65
+
+    # 2 lakh
+    d2 = engine.evaluate(make_signal(close=150.0, ts="2026-08-03 09:35"), PortfolioState(current_capital=215_000.0))
+    assert d2.approved
+    assert d2.quantity == 130
+
+    # 3 lakh
+    d3 = engine.evaluate(make_signal(close=150.0, ts="2026-08-03 09:40"), PortfolioState(current_capital=350_000.0))
+    assert d3.approved
+    assert d3.quantity == 195
+

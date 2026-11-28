@@ -223,20 +223,20 @@ Key variables:
 
 #### Launch Unified Application:
 ```bash
-streamlit run main_app.py
+python -m streamlit run main_app.py
 ```
 *(Default login credentials: `admin` / `admin123`, or register a new user on the Sign Up tab).*
 
 #### Launch Standalone Modules:
 ```bash
 # Backtesting Studio
-streamlit run app/ui/backtest_app.py --server.port 8501
+python -m streamlit run app/ui/backtest_app.py --server.port 8501
 
 # Paper Trading Studio
-streamlit run app/ui/paper_trade_app.py --server.port 8502
+python -m streamlit run app/ui/paper_trade_app.py --server.port 8502
 
 # Live Trading Terminal
-streamlit run app/ui/live_trade_app.py --server.port 8503
+python -m streamlit run app/ui/live_trade_app.py --server.port 8503
 ```
 
 ---

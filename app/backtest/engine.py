@@ -27,8 +27,8 @@ class BacktestConfig:
     trail_beyond_target: bool = False  # If True, trade does not exit at target, keeps trailing
     execution_mode: str = "SIGNAL_BAR_CLOSE"  # "SIGNAL_BAR_CLOSE" (immediate fill at candle close) or "NEXT_BAR_OPEN"
     fo_mode: str = "Normal Mode"  # "Normal Mode" or "OIPulse Mode"
-    ce_strength: float = 50.0  # CE Strength threshold (e.g. 10 to 90)
-    pe_strength: float = -50.0 # PE Strength threshold (e.g. -10 to -90)
+    ce_strength: float = 20.0  # CE Strength threshold (e.g. 10 to 90)
+    pe_strength: float = -20.0 # PE Strength threshold (e.g. -10 to -90)
 
 
 @dataclass
@@ -114,9 +114,11 @@ class Backtester:
         self.position = None          # OpenTrade or None
         self.pending = None           # (RiskDecision, Signal, regime) waiting for next open
         self.daily_pnl = 0.0
+        self.daily_loss = 0.0
         self.consecutive_losses = 0
         self.current_day = None
         self.last_exit_time = None
+        self.current_capital = float(getattr(risk_cfg, "capital", 100_000.0) or 100_000.0)
         self.signal_counts = Counter()
         self.rejections = Counter()
 
@@ -132,8 +134,12 @@ class Backtester:
         if self.position is not None and prev is not None:
             p = self.position
             if getattr(p, "opt_strike", None) is not None and p.opt_exp_dt is not None:
-                from app.strategy.oipulse_resolver import calculate_option_price
-                exit_ref = calculate_option_price(prev["close"], p.opt_strike, p.opt_type, prev["timestamp"], p.opt_exp_dt)
+                from app.strategy.oipulse_resolver import calculate_option_price, get_option_market_candle
+                real_c = get_option_market_candle(p.contract_symbol, prev["timestamp"])
+                if real_c is not None:
+                    exit_ref = float(real_c["close"])
+                else:
+                    exit_ref = calculate_option_price(prev["close"], p.opt_strike, p.opt_type, prev["timestamp"], p.opt_exp_dt, contract_symbol=p.contract_symbol)
             else:
                 exit_ref = prev["close"]
             self._exit(exit_ref, prev["timestamp"], "END_OF_DATA", slippage=True)
@@ -145,13 +151,18 @@ class Backtester:
         if self.position is not None and prev is not None:   # safety net; square-off should prevent this
             p = self.position
             if getattr(p, "opt_strike", None) is not None and p.opt_exp_dt is not None:
-                from app.strategy.oipulse_resolver import calculate_option_price
-                exit_ref = calculate_option_price(prev["close"], p.opt_strike, p.opt_type, prev["timestamp"], p.opt_exp_dt)
+                from app.strategy.oipulse_resolver import calculate_option_price, get_option_market_candle
+                real_c = get_option_market_candle(p.contract_symbol, prev["timestamp"])
+                if real_c is not None:
+                    exit_ref = float(real_c["close"])
+                else:
+                    exit_ref = calculate_option_price(prev["close"], p.opt_strike, p.opt_type, prev["timestamp"], p.opt_exp_dt, contract_symbol=p.contract_symbol)
             else:
                 exit_ref = prev["close"]
             self._exit(exit_ref, prev["timestamp"], "FORCED_DAY_END", slippage=True)
         self.pending = None
         self.daily_pnl = 0.0
+        self.daily_loss = 0.0
         self.consecutive_losses = 0
         self.last_exit_time = None
         self.risk.reset_for_new_day()
@@ -165,8 +176,12 @@ class Backtester:
             if self.risk.should_square_off(ts):
                 p = self.position
                 if getattr(p, "opt_strike", None) is not None and p.opt_exp_dt is not None:
-                    from app.strategy.oipulse_resolver import calculate_option_price
-                    exit_ref = calculate_option_price(row["open"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt)
+                    from app.strategy.oipulse_resolver import calculate_option_price, get_option_market_candle
+                    real_c = get_option_market_candle(p.contract_symbol, ts)
+                    if real_c is not None:
+                        exit_ref = float(real_c["open"])
+                    else:
+                        exit_ref = calculate_option_price(row["open"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt, contract_symbol=p.contract_symbol)
                 else:
                     exit_ref = row["open"]
                 self._exit(exit_ref, ts, "SQUARE_OFF", slippage=True)
@@ -206,6 +221,8 @@ class Backtester:
                 calculate_option_price,
             )
             strength = row.get("strength")
+            if isinstance(strength, str):
+                strength = parse_strength_value(strength)
             ltp = row.get("ltp", row.get("close"))
 
             if strength is None:
@@ -215,8 +232,8 @@ class Backtester:
                 if ltp is None:
                     ltp = db_ltp
 
-            ce_strength = getattr(self.bt_cfg, "ce_strength", 50.0)
-            pe_strength = getattr(self.bt_cfg, "pe_strength", -50.0)
+            ce_strength = getattr(self.bt_cfg, "ce_strength", 20.0)
+            pe_strength = getattr(self.bt_cfg, "pe_strength", -20.0)
             if strength is None or (pe_strength <= strength <= ce_strength):
                 self.signal_counts["HOLD"] += 1
                 self.rejections[f"OIPulse: Strength within neutral band ({pe_strength:.0f} to {ce_strength:.0f})"] += 1
@@ -236,8 +253,8 @@ class Backtester:
             strike = oi_res["strike"]
             exp_date = oi_res["expiry_date"]
 
-            # Calculate realistic option premium price
-            opt_price = calculate_option_price(ltp, strike, opt_type, dt_val, exp_date)
+            # Calculate realistic option premium price (matches real market candle for appropriate strike if available)
+            opt_price = calculate_option_price(ltp, strike, opt_type, dt_val, exp_date, contract_symbol=resolved_contract_symbol)
 
             # 2. Watchlist of strategy: apply technical indicators & validation gates
             sig_obj = generate_signal(row, self.symbol, self.strategy_cfg)
@@ -261,9 +278,12 @@ class Backtester:
 
             self.signal_counts[signal_side] += 1
 
-            trade_side = getattr(self.bt_cfg, "trade_side", "BOTH") or getattr(self.risk.cfg, "trade_side", "BOTH") or "BOTH"
-            if trade_side == "SHORT" and signal_side == "LONG":
-                self.rejections["LONG ignored (SHORT only selected)"] += 1
+            trade_side = (getattr(self.bt_cfg, "trade_side", "BOTH") or getattr(self.risk.cfg, "trade_side", "BOTH") or "BOTH").upper()
+            if trade_side == "LONG" and opt_type == "PE":
+                self.rejections["PE ignored (LONG only selected)"] += 1
+                return
+            if trade_side == "SHORT" and opt_type == "CE":
+                self.rejections["CE ignored (SHORT only selected)"] += 1
                 return
 
             from app.strategy.signal_engine import Signal
@@ -306,8 +326,10 @@ class Backtester:
             opt_meta = (None, None, None, None)
 
         state = PortfolioState(open_positions=[], daily_pnl=self.daily_pnl,
+                               daily_loss=self.daily_loss,
                                consecutive_losses=self.consecutive_losses,
-                               last_exit_time=self.last_exit_time)
+                               last_exit_time=self.last_exit_time,
+                               current_capital=self.current_capital)
         decision = self.risk.evaluate(signal, state)
         if decision.approved:
             regime = row.get("regime", "") or detect_regime_row(row)
@@ -405,8 +427,12 @@ class Backtester:
         self.pending = None
         leg = "BUY" if decision.side == "LONG" else "SELL"
         if opt_strike is not None and opt_exp_dt is not None:
-            from app.strategy.oipulse_resolver import calculate_option_price
-            reference = calculate_option_price(row["open"], opt_strike, opt_type, row["timestamp"], opt_exp_dt)
+            from app.strategy.oipulse_resolver import calculate_option_price, get_option_market_candle
+            real_c = get_option_market_candle(contract_sym, row["timestamp"])
+            if real_c is not None:
+                reference = float(real_c["open"])
+            else:
+                reference = calculate_option_price(row["open"], opt_strike, opt_type, row["timestamp"], opt_exp_dt, contract_symbol=contract_sym, price_col="open")
         else:
             reference = row["open"]
         fill = apply_slippage(reference, leg, self.cost_cfg.slippage_pct,
@@ -449,18 +475,27 @@ class Backtester:
         ts, o = row["timestamp"], row["open"]
 
         if getattr(p, "opt_strike", None) is not None and p.opt_exp_dt is not None:
-            from app.strategy.oipulse_resolver import calculate_option_price
-            opt_c = calculate_option_price(row["close"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt)
-            opt_o = calculate_option_price(row["open"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt)
-            opt_h = calculate_option_price(row["low" if p.opt_type == "PE" else "high"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt)
-            opt_l = calculate_option_price(row["high" if p.opt_type == "PE" else "low"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt)
-            candle_h = max(opt_h, opt_c, opt_o)
-            candle_l = min(opt_l, opt_c, opt_o)
-            candle_o = opt_o
+            from app.strategy.oipulse_resolver import calculate_option_price, get_option_market_candle
+            real_cand = get_option_market_candle(p.contract_symbol, ts)
+            if real_cand is not None:
+                candle_o = float(real_cand["open"])
+                candle_h = float(real_cand["high"])
+                candle_l = float(real_cand["low"])
+                candle_c = float(real_cand["close"])
+            else:
+                opt_c = calculate_option_price(row["close"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt, contract_symbol=p.contract_symbol)
+                opt_o = calculate_option_price(row["open"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt, contract_symbol=p.contract_symbol)
+                opt_h = calculate_option_price(row["low" if p.opt_type == "PE" else "high"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt, contract_symbol=p.contract_symbol)
+                opt_l = calculate_option_price(row["high" if p.opt_type == "PE" else "low"], p.opt_strike, p.opt_type, ts, p.opt_exp_dt, contract_symbol=p.contract_symbol)
+                candle_h = max(opt_h, opt_c, opt_o)
+                candle_l = min(opt_l, opt_c, opt_o)
+                candle_o = opt_o
+                candle_c = opt_c
         else:
             candle_h = row["high"]
             candle_l = row["low"]
             candle_o = o
+            candle_c = row["close"]
 
         trailing_enabled = bool(
             getattr(self.bt_cfg, "trailing_sl_enabled", False)
@@ -487,13 +522,44 @@ class Backtester:
                     reason = "STOP"
                 self._exit(min(p.stop_loss, candle_o), ts, reason, slippage=True)
                 return
-            elif not trail_beyond and candle_h >= p.target:
+
+            # Milestone protection & dynamic target trailing:
+            # 1. Modify target from 30% to 45% once trade reaches 25% profit; trail SL to 15%
+            # 2. Modify target to 60% when trade reaches 40% profit; trail SL to 30% from 15%
+            # 3. Keep moving target 15% higher while trades move further to profit side; trail SL to next 15% level
+            # 4. At 15% profit, trail stop loss to lock in 5% profit
+            # 5. At 10% profit, trail stop loss to 0% (breakeven from -5%)
+            peak_gain_pct = ((p.peak_price - p.entry_price) / p.entry_price * 100.0) if p.entry_price > 0 else 0.0
+            close_gain_pct = ((candle_c - p.entry_price) / p.entry_price * 100.0) if p.entry_price > 0 else 0.0
+            gain_val = max(peak_gain_pct, close_gain_pct)
+            if gain_val >= 25.0:
+                n = int((gain_val - 25.0) // 15.0)
+                new_tgt_pct = 45.0 + n * 15.0
+                new_sl_pct = 15.0 + n * 15.0
+                trailed_tgt = round_to_tick(p.entry_price * (1.0 + new_tgt_pct / 100.0), tick_size)
+                trailed_sl = round_to_tick(p.entry_price * (1.0 + new_sl_pct / 100.0), tick_size)
+                if trailed_tgt > p.target:
+                    p.target = trailed_tgt
+                if trailed_sl > p.stop_loss:
+                    p.stop_loss = trailed_sl
+                    p.trailing_active = True
+            elif gain_val >= 15.0:
+                trail_5pct_sl = round_to_tick(p.entry_price * 1.05, tick_size)
+                if trail_5pct_sl > p.stop_loss:
+                    p.stop_loss = trail_5pct_sl
+                    p.trailing_active = True
+            elif gain_val >= 10.0:
+                trail_0pct_sl = round_to_tick(p.entry_price * 1.0, tick_size)
+                if trail_0pct_sl > p.stop_loss:
+                    p.stop_loss = trail_0pct_sl
+                    p.trailing_active = True
+
+            if not trail_beyond and candle_h >= p.target:
                 self._exit(max(p.target, candle_o), ts, "TARGET", slippage=False)
                 return
 
-            # Update Trailing Stop for subsequent candles if enabled
+            # Update Trailing Stop for subsequent candles if enabled (Model B)
             if trailing_enabled and fixed_target_pct and fixed_stoploss_pct:
-                p.peak_price = max(getattr(p, "peak_price", p.entry_price), candle_h)
                 # Model B: Milestone 1 - 50% of Target % triggers Breakeven (entry price)
                 be_trigger = p.entry_price * (1.0 + 0.5 * (float(fixed_target_pct) / 100.0))
                 if p.peak_price >= be_trigger:
@@ -517,13 +583,44 @@ class Backtester:
                     reason = "STOP"
                 self._exit(max(p.stop_loss, candle_o), ts, reason, slippage=True)
                 return
-            elif not trail_beyond and candle_l <= p.target:
+
+            # Milestone protection & dynamic target trailing:
+            # 1. Modify target from 30% to 45% once trade reaches 25% profit; trail SL to 15%
+            # 2. Modify target to 60% when trade reaches 40% profit; trail SL to 30% from 15%
+            # 3. Keep moving target 15% higher while trades move further to profit side; trail SL to next 15% level
+            # 4. At 15% profit, trail stop loss to lock in 5% profit
+            # 5. At 10% profit, trail stop loss to 0% (breakeven from -5%)
+            peak_gain_pct = ((p.entry_price - p.trough_price) / p.entry_price * 100.0) if p.entry_price > 0 else 0.0
+            close_gain_pct = ((p.entry_price - candle_c) / p.entry_price * 100.0) if p.entry_price > 0 else 0.0
+            gain_val = max(peak_gain_pct, close_gain_pct)
+            if gain_val >= 25.0:
+                n = int((gain_val - 25.0) // 15.0)
+                new_tgt_pct = 45.0 + n * 15.0
+                new_sl_pct = 15.0 + n * 15.0
+                trailed_tgt = round_to_tick(p.entry_price * (1.0 - new_tgt_pct / 100.0), tick_size)
+                trailed_sl = round_to_tick(p.entry_price * (1.0 - new_sl_pct / 100.0), tick_size)
+                if trailed_tgt < p.target:
+                    p.target = trailed_tgt
+                if trailed_sl < p.stop_loss:
+                    p.stop_loss = trailed_sl
+                    p.trailing_active = True
+            elif gain_val >= 15.0:
+                trail_5pct_sl = round_to_tick(p.entry_price * 0.95, tick_size)
+                if trail_5pct_sl < p.stop_loss:
+                    p.stop_loss = trail_5pct_sl
+                    p.trailing_active = True
+            elif gain_val >= 10.0:
+                trail_0pct_sl = round_to_tick(p.entry_price * 1.0, tick_size)
+                if trail_0pct_sl < p.stop_loss:
+                    p.stop_loss = trail_0pct_sl
+                    p.trailing_active = True
+
+            if not trail_beyond and candle_l <= p.target:
                 self._exit(min(p.target, candle_o), ts, "TARGET", slippage=False)
                 return
 
-            # Update Trailing Stop for subsequent candles if enabled
+            # Update Trailing Stop for subsequent candles if enabled (Model B)
             if trailing_enabled and fixed_target_pct and fixed_stoploss_pct:
-                p.trough_price = min(getattr(p, "trough_price", p.entry_price), candle_l)
                 # Model B: Milestone 1 - 50% of Target % triggers Breakeven (entry price)
                 be_trigger = p.entry_price * (1.0 - 0.5 * (float(fixed_target_pct) / 100.0))
                 if p.trough_price <= be_trigger:
@@ -578,6 +675,9 @@ class Backtester:
             index_ltp=getattr(p, "index_ltp", None),
         ))
         self.daily_pnl += net
+        self.current_capital += net
+        if net < 0:
+            self.daily_loss += abs(net)
         self.consecutive_losses = self.consecutive_losses + 1 if net < 0 else 0
         self.last_exit_time = ts
         self.position = None

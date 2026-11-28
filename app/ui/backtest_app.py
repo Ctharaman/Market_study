@@ -49,6 +49,7 @@ from app.strategy.custom_strategy import (
     calculate_custom_indicators,
     score_custom_row,
 )
+from app.strategy.oipulse_resolver import is_nifty_expiry_day
 from app.strategy.strategy_store import (
     auto_suggest_strategy_name,
     delete_strategy,
@@ -327,8 +328,8 @@ def render_backtest_module():
         return {
             "market_segment": st.session_state.get("market_segment", "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]"),
             "fo_mode": fo_mode,
-            "ce_strength": int(st.session_state.get("backtest_ce_strength", 50)),
-            "pe_strength": int(st.session_state.get("backtest_pe_strength", -50)),
+            "ce_strength": int(st.session_state.get("backtest_ce_strength", 20)),
+            "pe_strength": int(st.session_state.get("backtest_pe_strength", -20)),
             "symbol": st.session_state.get("symbol", "NIFTY"),
             "isin": st.session_state.get("isin", ""),
             "equity_name": st.session_state.get("equity_name", ""),
@@ -370,7 +371,9 @@ def render_backtest_module():
 
         saved_strats = list_strategy_names()
         if "selected_strategy_name" not in st.session_state:
-            st.session_state.selected_strategy_name = saved_strats[0] if saved_strats else "EMA_RSI_MACD_Balanced"
+            default_strat = "Rolling+50" if "Rolling+50" in saved_strats else (saved_strats[0] if saved_strats else "EMA_RSI_MACD_Balanced")
+            st.session_state.selected_strategy_name = default_strat
+            load_strategy_into_session(default_strat)
         if "strategy_name_input" not in st.session_state:
             st.session_state.strategy_name_input = st.session_state.selected_strategy_name
         if "step1_strat_name_input_field" not in st.session_state:
@@ -649,6 +652,52 @@ def render_backtest_module():
         st.sidebar.info(f"No executions found for '{selected_strat_filter}'. Complete a backtest to see history.")
 
     st.sidebar.markdown("---")
+    st.sidebar.markdown("### 🏦 Broker Gateway")
+    bt_broker_options = ["🔵 Kotak Neo Live Priority", "🔴 Angel One SmartAPI", "🟢 Upstox Pro v2"]
+    def_bt_idx = 1 if (os.getenv("ANGEL_API_KEY") and os.getenv("ANGEL_CLIENT_CODE")) else 0
+    selected_bt_broker = st.sidebar.selectbox(
+        "Broker Simulation & Feed",
+        bt_broker_options,
+        index=st.session_state.get("bt_broker_idx", def_bt_idx),
+        key="bt_broker_select",
+        help="Select live broker gateway for historical candle feed, quotes, and execution simulation.",
+    )
+    st.session_state["bt_broker_idx"] = bt_broker_options.index(selected_bt_broker)
+    bt_broker_key = "ANGELONE" if "Angel" in selected_bt_broker else ("UPSTOX" if "Upstox" in selected_bt_broker else "KOTAK")
+
+    if bt_broker_key == "ANGELONE":
+        bt_prod_options = [
+            "BO (ROBO Single Bracket Order - Entry, SL & Target in 1 Order)",
+            "CF (Carry Forward - Regular Order)",
+            "INTRADAY (MIS)",
+        ]
+        bt_prod_sel = st.sidebar.selectbox(
+            "🏷️ Angel One Order Mode / Product",
+            bt_prod_options,
+            index=0,
+            key="bt_angel_prod_select",
+            help="Select 'BO (ROBO Single Bracket Order)' to submit Entry, SL, and Target as 1 single order to Angel One SmartAPI, or 'CF (Carry Forward)' for standard Regular F&O orders.",
+        )
+        if "BO" in bt_prod_sel or "ROBO" in bt_prod_sel:
+            bt_product_choice = "BO"
+        elif "INTRADAY" in bt_prod_sel:
+            bt_product_choice = "INTRADAY"
+        else:
+            bt_product_choice = "CARRYFORWARD"
+    else:
+        bt_prod_options = ["NRML", "MIS"]
+        bt_prod_sel = st.sidebar.selectbox(
+            "🏷️ Product Type",
+            bt_prod_options,
+            index=0,
+            key="bt_prod_select",
+            help="Order product type ('NRML' for F&O contracts to avoid intraday square-off, 'MIS' for Intraday).",
+        )
+        bt_product_choice = bt_prod_sel
+    st.session_state["bt_product_choice"] = bt_product_choice
+    st.session_state["bt_broker_key"] = bt_broker_key
+
+    st.sidebar.markdown("---")
     st.sidebar.subheader("📖 Documentation & Help")
     if st.sidebar.button("❓ Strategy & Scoring Guide", use_container_width=True, key="btn_side_guide"):
         show_guide_dialog()
@@ -796,30 +845,51 @@ def render_backtest_module():
                     except Exception as _m_err:
                         logger.warning("Error reading master dataset %s: %s", nifty_master_file, _m_err)
 
-            # 1. Fetch from Kotak Neo Gateway (Primary for F&O and Kotak instruments)
+            # 1. Fetch from Selected Broker Gateway (Angel One SmartAPI, Kotak Neo, or Upstox)
+            angel_err = ""
             if (raw_df is None or raw_df.empty) and (is_kotak_inst or is_fo):
-                try:
-                    import socket as _sock
-                    if not hasattr(_sock, "_true_orig_getaddrinfo") or getattr(_sock._true_orig_getaddrinfo, "__name__", "") == "_kotak_ipv4_getaddrinfo":
-                        import app.gateways.kotak_gateway as _kg_mod
-                        import app.gateways.gateway_factory as _gf_mod
-                        importlib.reload(_kg_mod)
-                        _gf_mod.KotakGateway = _kg_mod.KotakGateway
-                        _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
-                    kotak_gw = get_gateway("KOTAK")
-                    logger.info("Fetching historical candles from Kotak Neo for %s (%s)", st.session_state.symbol, inst_key)
-                    raw_df = kotak_gw.fetch_historical_candles(
-                        symbol=st.session_state.symbol,
-                        instrument_key=inst_key,
-                        timeframe_minutes=st.session_state.timeframe,
-                        start_date=start_d,
-                        end_date=end_d,
-                    )
-                    if raw_df is None or raw_df.empty:
-                        kotak_err = "Kotak API returned 0 candles for requested symbol and date window."
-                except Exception as e:
-                    kotak_err = str(e)
-                    logger.warning("Kotak Neo candle fetch exception: %s", e)
+                active_bt_gateway = st.session_state.get("bt_broker_key", "KOTAK")
+                if active_bt_gateway == "ANGELONE":
+                    try:
+                        angel_gw = get_gateway("ANGELONE")
+                        logger.info("Fetching historical candles from Angel One SmartAPI for %s", st.session_state.symbol)
+                        raw_df = angel_gw.fetch_historical_candles(
+                            symbol=st.session_state.symbol,
+                            instrument_key=inst_key,
+                            timeframe_minutes=st.session_state.timeframe,
+                            start_date=start_d,
+                            end_date=end_d,
+                        )
+                        if raw_df is None or raw_df.empty:
+                            angel_err = "Angel One SmartAPI returned 0 candles for requested symbol and date window."
+                    except Exception as ae:
+                        angel_err = str(ae)
+                        logger.warning("Angel One candle fetch exception: %s", ae)
+
+                # Fallback to Kotak Neo Gateway if not yet fetched
+                if raw_df is None or raw_df.empty:
+                    try:
+                        import socket as _sock
+                        if not hasattr(_sock, "_true_orig_getaddrinfo") or getattr(_sock._true_orig_getaddrinfo, "__name__", "") == "_kotak_ipv4_getaddrinfo":
+                            import app.gateways.kotak_gateway as _kg_mod
+                            import app.gateways.gateway_factory as _gf_mod
+                            importlib.reload(_kg_mod)
+                            _gf_mod.KotakGateway = _kg_mod.KotakGateway
+                            _gf_mod._GATEWAY_INSTANCES.pop("KOTAK", None)
+                        kotak_gw = get_gateway("KOTAK")
+                        logger.info("Fetching historical candles from Kotak Neo for %s (%s)", st.session_state.symbol, inst_key)
+                        raw_df = kotak_gw.fetch_historical_candles(
+                            symbol=st.session_state.symbol,
+                            instrument_key=inst_key,
+                            timeframe_minutes=st.session_state.timeframe,
+                            start_date=start_d,
+                            end_date=end_d,
+                        )
+                        if raw_df is None or raw_df.empty:
+                            kotak_err = "Kotak API returned 0 candles for requested symbol and date window."
+                    except Exception as e:
+                        kotak_err = str(e)
+                        logger.warning("Kotak Neo candle fetch exception: %s", e)
 
             # Auto-cache freshly fetched Kotak candles so local CSV cache is enriched
             # Strictly protected: NEVER overwrite master datasets (nifty_1m, nifty_3m, etc.)
@@ -1050,8 +1120,8 @@ def render_backtest_module():
                 trailing_sl_enabled=bool(ind.get("trailing_sl_enabled", False)),
                 trail_beyond_target=bool(ind.get("trail_beyond_target", False)),
                 fo_mode=st.session_state.get("backtest_fo_mode", "Normal Mode"),
-                ce_strength=float(st.session_state.get("backtest_ce_strength", 50)),
-                pe_strength=float(st.session_state.get("backtest_pe_strength", -50)),
+                ce_strength=float(st.session_state.get("backtest_ce_strength", 20)),
+                pe_strength=float(st.session_state.get("backtest_pe_strength", -20)),
             )
 
             # Full run
@@ -1157,7 +1227,8 @@ def render_backtest_module():
 
         # Strategy Selection & Management Toolbar
         saved_strategies = list_strategy_names()
-        target_s1 = st.session_state.get("selected_strategy_name") or (saved_strategies[0] if saved_strategies else "EMA_RSI_MACD_Balanced")
+        default_candidate = "Rolling+50" if "Rolling+50" in saved_strategies else (saved_strategies[0] if saved_strategies else "EMA_RSI_MACD_Balanced")
+        target_s1 = st.session_state.get("selected_strategy_name") or default_candidate
         if target_s1 not in saved_strategies:
             saved_strategies.insert(0, target_s1)
         st.session_state["step1_load_strat_select"] = target_s1
@@ -1826,11 +1897,11 @@ def render_backtest_module():
                 ce_options = [10, 20, 30, 40, 50, 60, 70, 80, 90]
                 pe_options = [-10, -20, -30, -40, -50, -60, -70, -80, -90]
 
-                curr_ce = int(st.session_state.get("backtest_ce_strength", 50))
-                ce_idx = ce_options.index(curr_ce) if curr_ce in ce_options else ce_options.index(50)
+                curr_ce = int(st.session_state.get("backtest_ce_strength", 20))
+                ce_idx = ce_options.index(curr_ce) if curr_ce in ce_options else ce_options.index(20)
 
-                curr_pe = int(st.session_state.get("backtest_pe_strength", -50))
-                pe_idx = pe_options.index(curr_pe) if curr_pe in pe_options else pe_options.index(-50)
+                curr_pe = int(st.session_state.get("backtest_pe_strength", -20))
+                pe_idx = pe_options.index(curr_pe) if curr_pe in pe_options else pe_options.index(-20)
 
                 with col_ce_str:
                     ce_strength_val = st.selectbox(
@@ -1857,6 +1928,8 @@ def render_backtest_module():
                 st.session_state.risk["lot_size"] = mkt_lot
 
                 st.caption(f"🎯 **Active Selection:** `{underlying_choice}` (Dynamic Expiry, Strike & Option Type via `oi_strength` | CE > {ce_strength_val}%, PE < {pe_strength_val}%)")
+                if is_nifty_expiry_day(date.today(), underlying_choice):
+                    st.info(f"📅 **NIFTY Expiry Day Verified:** Today ({date.today().strftime('%d-%b-%Y')}) is Nifty Expiry (Holiday Preponed: Expiry Mode -100). OIPulse Mode contract and strike alignment automatically applies Expiry Day Mode.")
 
             else:
                 col_und, col_exp = st.columns(2)
@@ -2214,6 +2287,59 @@ def render_backtest_module():
         # Disclaimer Note
         st.warning("⚠️ **Notice:** Past results do not predict future results. Changing parameters after seeing results turns this data into in-sample data.")
 
+        # Account Capital & Daily Performance Overview (Starting Capital: ₹100,000 baseline)
+        starting_capital = float(cfg_json.get("risk", {}).get("capital", 100_000.0) or 100_000.0)
+        net_pnl = float(metrics.get("net_pnl", 0.0) if metrics.get("net_pnl") is not None else (trades["net_pnl"].sum() if not trades.empty and "net_pnl" in trades.columns else 0.0))
+        current_capital = starting_capital + net_pnl
+        return_pct = metrics.get("return_pct") if metrics.get("return_pct") is not None else ((net_pnl / starting_capital * 100.0) if starting_capital > 0 else 0.0)
+
+        # Calculate Daily Net P&L for today / current trading session
+        today_iso = str(date.today())
+        trade_dates = trades["entry_time"].astype(str).str[:10] if not trades.empty and "entry_time" in trades.columns else pd.Series(dtype=str)
+        if not trade_dates.empty and (trade_dates == today_iso).any():
+            active_day_str = today_iso
+            daily_label = f"Daily Net P&L ({active_day_str})"
+        elif not trade_dates.empty and trade_dates.dropna().nunique() > 0:
+            active_day_str = str(trade_dates.dropna().max())
+            daily_label = f"Daily Net P&L ({active_day_str})"
+        else:
+            active_day_str = today_iso
+            daily_label = "Daily Net P&L (Today)"
+
+        daily_trades = trades[trade_dates == active_day_str] if not trades.empty and not trade_dates.empty else pd.DataFrame()
+        daily_net_pnl = float(daily_trades["net_pnl"].sum()) if not daily_trades.empty and "net_pnl" in daily_trades.columns else 0.0
+        daily_trades_count = len(daily_trades)
+        effective_cap_for_daily = current_capital if current_capital > 0 else starting_capital
+        daily_return_pct = (daily_net_pnl / effective_cap_for_daily * 100.0) if effective_cap_for_daily > 0 else 0.0
+
+        st.markdown("##### 💼 Account Capital & Daily Performance")
+        cap_c1, cap_c2, cap_c3, cap_c4 = st.columns(4)
+        cap_c1.metric(
+            "Starting Capital",
+            f"₹{starting_capital:,.2f}",
+            help="Starting capital as of Day-1 (January 1, 2026 baseline: ₹1,00,000)",
+        )
+        cap_mult = max(1, int(current_capital // (starting_capital if starting_capital > 0 else 100_000.0)))
+        cap_c2.metric(
+            "Current Capital",
+            f"₹{current_capital:,.2f}",
+            delta=f"{net_pnl:+,.2f} ({return_pct:+.2f}%) • {cap_mult}x Sizing",
+            help=f"Current Capital = Starting Capital (₹{starting_capital:,.0f}) + Cumulative Net P&L. Active Sizing Multiplier: {cap_mult}x (Risk/Trade: ₹{1000*cap_mult:,.0f}, Daily Loss Limit: ₹{2000*cap_mult:,.0f})",
+        )
+        cap_c3.metric(
+            daily_label,
+            f"₹{daily_net_pnl:+,.2f}",
+            delta=f"{daily_return_pct:+.2f}% on capital ({daily_trades_count} trades)" if daily_trades_count > 0 else "0 trades today",
+            help=f"Realized daily net profit and loss for {active_day_str} ({daily_return_pct:+.2f}% on Current Capital ₹{effective_cap_for_daily:,.2f})",
+        )
+        cap_c4.metric(
+            "Cumulative Net P&L",
+            f"₹{net_pnl:+,.2f}",
+            delta=f"{metrics.get('num_trades', len(trades))} total trades",
+            help="Total net profit and loss accumulated across all strategy executions till date",
+        )
+        st.markdown("---")
+
         # KPI Metrics
         k1, k2, k3, k4, k5, k6 = st.columns(6)
         net_pnl = metrics.get("net_pnl") if metrics.get("net_pnl") is not None else 0.0
@@ -2338,8 +2464,34 @@ def render_backtest_module():
             ch1, ch2, ch3 = st.columns(3)
             with ch1:
                 st.subheader("Equity Curve")
-                eq = pd.concat([pd.Series([capital]), capital + trades["net_pnl"].cumsum()], ignore_index=True)
-                st.line_chart(eq.rename("Equity (₹)"))
+                time_col = "exit_time" if "exit_time" in trades.columns else ("entry_time" if "entry_time" in trades.columns else None)
+                if time_col is not None and not trades.empty:
+                    sort_cols = [c for c in [time_col, "entry_time", "id"] if c in trades.columns]
+                    trades_chrono = trades.sort_values(sort_cols, ascending=True).copy()
+                    dt_series = pd.to_datetime(trades_chrono[time_col], errors="coerce")
+                    cum_eq = starting_capital + trades_chrono["net_pnl"].fillna(0.0).cumsum()
+
+                    first_dt = pd.to_datetime(
+                        trades_chrono["entry_time"].iloc[0] if "entry_time" in trades_chrono.columns else dt_series.iloc[0],
+                        errors="coerce"
+                    )
+                    if pd.isna(first_dt):
+                        first_dt = dt_series.dropna().iloc[0] if not dt_series.dropna().empty else None
+
+                    if first_dt is not None:
+                        start_dt = first_dt - pd.Timedelta(minutes=1)
+                        idx_times = [start_dt] + list(dt_series)
+                        eq_vals = [starting_capital] + list(cum_eq.values)
+                    else:
+                        idx_times = list(dt_series)
+                        eq_vals = list(cum_eq.values)
+
+                    eq_df = pd.DataFrame({"Equity (₹)": eq_vals}, index=pd.to_datetime(idx_times))
+                    eq_df = eq_df[~eq_df.index.duplicated(keep="last")]
+                    st.line_chart(eq_df["Equity (₹)"])
+                else:
+                    eq = pd.concat([pd.Series([starting_capital]), starting_capital + trades["net_pnl"].cumsum()], ignore_index=True)
+                    st.line_chart(eq.rename("Equity (₹)"))
 
             with ch2:
                 st.subheader("Daily Net P&L")
@@ -2369,8 +2521,13 @@ def render_backtest_module():
                 trades["Margin used"] = (trades["quantity"] * trades["entry_price"]).round(2)
                 trades["margin_used"] = trades["Margin used"]
 
+            if not trades.empty:
                 import sqlite3
                 db_oi_file = "data/backtest.db"
+                if not os.path.exists(db_oi_file):
+                    alt_oi = os.path.join(PROJECT_ROOT, "data", "backtest.db")
+                    if os.path.exists(alt_oi):
+                        db_oi_file = alt_oi
                 oi_conn = None
                 if os.path.exists(db_oi_file):
                     try:
@@ -2408,18 +2565,21 @@ def render_backtest_module():
                         elif cfg_eq and re.search(r"(?:\d+[\s\-_]?|\b)(CE|PE)$", cfg_eq.upper()) and "OIPulse" not in cfg_eq:
                             sym = cfg_eq
 
-                    # 2. Resolve Index-LTP from oi_strength table
+                    # 2. Resolve Index-LTP
                     idx_ltp = np.nan
-                    if "index_ltp" in row and pd.notna(row["index_ltp"]):
-                        try:
-                            idx_ltp = round(float(row["index_ltp"]), 2)
-                        except Exception:
-                            pass
+                    for k in ("index_ltp", "Index-LTP", "index_price", "spot_ltp", "underlying_ltp"):
+                        if k in row and pd.notna(row[k]):
+                            try:
+                                idx_ltp = round(float(row[k]), 2)
+                                break
+                            except Exception:
+                                pass
+
+                    is_opt = bool(re.search(r"(?:\d+[\s\-_]?| )(CE|PE)$", sym.upper()))
+                    entry_p = float(row.get("entry_price", 0.0) or 0.0)
 
                     # For option contracts, if idx_ltp is missing or is the option premium (< 5000 for NIFTY/BANKNIFTY),
                     # force lookup of true underlying spot index LTP
-                    is_opt = bool(re.search(r"(?:\d+[\s\-_]?|)(CE|PE)$", sym.upper()))
-                    entry_p = float(row.get("entry_price", 0.0))
                     if is_opt and (pd.isna(idx_ltp) or idx_ltp < 5000 or (entry_p > 0 and abs(idx_ltp - entry_p) < 2.0)):
                         idx_ltp = np.nan
 
@@ -2451,14 +2611,18 @@ def render_backtest_module():
                                 if ts_k in c_ts_map and (not is_opt or c_ts_map[ts_k] >= 5000):
                                     idx_ltp = round(c_ts_map[ts_k], 2)
 
+                    # Fallback for non-option contracts (equity / cash index)
+                    if pd.isna(idx_ltp) and not is_opt and entry_p > 0:
+                        idx_ltp = round(entry_p, 2)
+
                     # 3. Resolve Option Type (CE or PE)
                     opt_t = ""
-                    if "opt_type" in row and pd.notna(row["opt_type"]) and str(row["opt_type"]).strip() and str(row["opt_type"]).strip().lower() != "none":
-                        opt_t = str(row["opt_type"]).strip().upper()
-                    elif "option_type" in row and pd.notna(row["option_type"]) and str(row["option_type"]).strip() and str(row["option_type"]).strip().lower() != "none":
-                        opt_t = str(row["option_type"]).strip().upper()
+                    for k in ("opt_type", "option_type", "Option Type"):
+                        if k in row and pd.notna(row[k]) and str(row[k]).strip() and str(row[k]).strip().lower() != "none":
+                            opt_t = str(row[k]).strip().upper()
+                            break
 
-                    if not opt_t:
+                    if not opt_t or opt_t == "-":
                         sym_upper = sym.upper()
                         m_sym = re.search(r"(?:\d+[\s\-_]?|\b)(CE|PE)$", sym_upper)
                         if m_sym:
@@ -2481,6 +2645,7 @@ def render_backtest_module():
                     return pd.Series([sym, idx_ltp, opt_t], index=["Instrument", "Index-LTP", "Option Type"])
 
                 trades[["Instrument", "Index-LTP", "Option Type"]] = trades.apply(get_trade_instrument_and_opt_type, axis=1)
+                trades["Index-LTP"] = pd.to_numeric(trades["Index-LTP"], errors="coerce")
                 if oi_conn:
                     try:
                         oi_conn.close()
@@ -2598,11 +2763,35 @@ def render_backtest_module():
 
                 # ---------------- Milestone Slab Confluence Scores (5%, 10%, 15%, 20%, 25%, 30%) ----------------
                 # Calculates the confluence score on the first candle when the trade touched each milestone slab
+                from app.strategy.oipulse_resolver import (
+                    parse_oipulse_contract_symbol,
+                    resolve_nearest_expiry_date,
+                    calculate_option_price,
+                )
                 ind_df_candles = res.get("indicators_df")
                 if ind_df_candles is None or ind_df_candles.empty:
                     ind_df_candles = res.get("raw_df")
                 if ind_df_candles is None or ind_df_candles.empty:
                     ind_df_candles = raw_candles_for_trades
+                if (ind_df_candles is None or ind_df_candles.empty) and os.path.exists("data/backtest.db"):
+                    try:
+                        conn_oi = sqlite3.connect("data/backtest.db")
+                        df_oi_raw = pd.read_sql("SELECT Date, Time, LTP, Strength FROM oi_strength WHERE Time != 'EOD' ORDER BY id ASC", conn_oi)
+                        conn_oi.close()
+                        recs = []
+                        for _, r_oi in df_oi_raw.iterrows():
+                            try:
+                                d_s = r_oi["Date"].strip()
+                                t_s = r_oi["Time"].strip()
+                                dt_val = datetime.strptime(f"{d_s} {t_s}", "%d-%m-%Y %H:%M:%S")
+                                recs.append({"timestamp": dt_val, "close": float(r_oi["LTP"]), "ltp": float(r_oi["LTP"])})
+                            except Exception:
+                                pass
+                        if recs:
+                            ind_df_candles = pd.DataFrame(recs).sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
+                            raw_candles_for_trades = ind_df_candles
+                    except Exception:
+                        pass
 
                 slabs = [5, 10, 15, 20, 25, 30]
                 slab_cols = [f"{s}%" for s in slabs]
@@ -2654,10 +2843,24 @@ def render_backtest_module():
                     trades[col_name] = "-"
 
                 for idx, r_tr in trades.iterrows():
-                    s_side = r_tr.get("side", "LONG")
-                    e_p = float(r_tr.get("entry_price", 0.0))
+                    s_side = str(r_tr.get("side", "LONG")).upper()
+                    e_p = float(r_tr.get("entry_price", 0.0) or 0.0)
+                    x_p = float(r_tr.get("exit_price", 0.0) or 0.0)
                     if e_p <= 0:
                         continue
+
+                    pk = float(r_tr.get("peak_gain_pct", 0.0) or 0.0)
+                    if pk <= 0.0 and x_p > 0.0:
+                        final_pct = round(((x_p - e_p) / e_p * 100.0) if ("LONG" in s_side or "BUY" in s_side) else ((e_p - x_p) / e_p * 100.0), 2)
+                        pk = max(0.0, final_pct)
+
+                    sc_base = int(r_tr.get("Calculated_Score", r_tr.get("score", 0)) or 0)
+                    base_sc_str = f"+{sc_base}" if sc_base > 0 else str(sc_base)
+
+                    tr_e_ts = pd.to_datetime(r_tr.get("entry_time"))
+                    tr_x_ts = pd.to_datetime(r_tr.get("exit_time"))
+
+                    milestone_scores = {}
                     try:
                         tr_sym = str(r_tr.get("Instrument") or r_tr.get("symbol") or run_data.get("symbol", "")).strip().lower()
                         tr_cand_df = candle_cache_by_sym.get(tr_sym)
@@ -2684,48 +2887,90 @@ def render_backtest_module():
                         if tr_cand_df is None or tr_cand_df.empty:
                             tr_cand_df = ind_df_candles
 
-                        if tr_cand_df is None or tr_cand_df.empty:
-                            continue
+                        if tr_cand_df is not None and not tr_cand_df.empty and pd.notna(tr_e_ts) and pd.notna(tr_x_ts):
+                            c_ts_series = pd.to_datetime(tr_cand_df["timestamp"])
+                            s_mask = (c_ts_series >= tr_e_ts) & (c_ts_series <= tr_x_ts)
+                            c_sub = tr_cand_df.loc[s_mask]
+                            if not c_sub.empty:
+                                c_mean = float(c_sub["close"].mean()) if "close" in c_sub.columns else 0.0
+                                sym_raw = str(r_tr.get("Instrument") or r_tr.get("symbol") or "")
+                                parsed = parse_oipulse_contract_symbol(sym_raw)
+                                strike = parsed["strike"] if parsed else None
+                                opt_type = parsed["option_type"] if parsed else (r_tr.get("opt_type") or ("PE" if "PE" in sym_raw.upper() else "CE"))
+                                exp_dt = resolve_nearest_expiry_date(tr_e_ts.date(), "NIFTY")[0] if tr_e_ts is not None else None
+                                is_opt = bool(strike and exp_dt and c_mean > 10.0 * e_p)
 
-                        c_mean = float(tr_cand_df["close"].mean()) if "close" in tr_cand_df.columns else 0.0
-                        if c_mean > 0 and (c_mean < 0.1 * e_p or c_mean > 10.0 * e_p):
-                            continue
+                                for _, cand_row in c_sub.iterrows():
+                                    cand_sc = cand_row.get("score")
+                                    if cand_sc is None or pd.isna(cand_sc):
+                                        if cfg_for_scoring is not None:
+                                            cand_sc = sum(score_custom_row(cand_row, cfg_for_scoring).values())
+                                        else:
+                                            cand_sc = sc_base
+                                    c_sc_int = int(cand_sc)
+                                    c_sc_str = f"+{c_sc_int}" if c_sc_int > 0 else str(c_sc_int)
 
-                        c_ts_series = pd.to_datetime(tr_cand_df["timestamp"])
-                        tr_e_ts = pd.to_datetime(r_tr.get("entry_time"))
-                        tr_x_ts = pd.to_datetime(r_tr.get("exit_time"))
-                        s_mask = (c_ts_series >= tr_e_ts) & (c_ts_series <= tr_x_ts)
-                        c_sub = tr_cand_df.loc[s_mask]
-                        if c_sub.empty:
-                            continue
-
-                        for s_val, col_name in zip(slabs, slab_cols):
-                            if s_side == "LONG":
-                                tgt_p = e_p * (1.0 + s_val / 100.0)
-                                r_cand = c_sub[c_sub["high"] >= tgt_p]
-                            else:
-                                tgt_p = e_p * (1.0 - s_val / 100.0)
-                                r_cand = c_sub[c_sub["low"] <= tgt_p]
-
-                            if not r_cand.empty:
-                                f_cand = r_cand.iloc[0]
-                                sc_val = f_cand.get("score")
-                                if sc_val is None or pd.isna(sc_val):
-                                    if cfg_for_scoring is not None:
-                                        sc_val = sum(score_custom_row(f_cand, cfg_for_scoring).values())
+                                    if is_opt:
+                                        cand_dt = cand_row["timestamp"].to_pydatetime() if hasattr(cand_row["timestamp"], "to_pydatetime") else pd.to_datetime(cand_row["timestamp"])
+                                        cand_spot = float(cand_row.get("close", cand_row.get("ltp", 0.0)))
+                                        opt_c = calculate_option_price(cand_spot, strike, opt_type, cand_dt, exp_dt, contract_symbol=sym_raw)
+                                        cand_pct = round(((opt_c - e_p) / e_p * 100.0), 2) if e_p > 0 else 0.0
+                                    elif e_p > 0 and cand_row.get("close") is not None and pd.notna(cand_row.get("close")):
+                                        c_close = float(cand_row["close"])
+                                        cand_pct = round(((c_close - e_p) / e_p * 100.0) if ("LONG" in s_side or "BUY" in s_side) else ((e_p - c_close) / e_p * 100.0), 2)
                                     else:
-                                        sc_val = r_tr.get("score", 0)
-                                sc_int = int(sc_val)
-                                trades.at[idx, col_name] = f"+{sc_int}" if sc_int > 0 else str(sc_int)
+                                        cand_pct = 0.0
+
+                                    for s in slabs:
+                                        if s not in milestone_scores and cand_pct >= float(s):
+                                            milestone_scores[s] = c_sc_str
                     except Exception:
                         pass
 
+                    for s, col_name in zip(slabs, slab_cols):
+                        if s in milestone_scores:
+                            trades.at[idx, col_name] = milestone_scores[s]
+                        elif pk >= float(s):
+                            trades.at[idx, col_name] = base_sc_str
+                        else:
+                            trades.at[idx, col_name] = "-"
+
+                # Calculate progressive Current Capital (Starting Capital + Cumulative Net P&L till date)
+                if not trades.empty and "net_pnl" in trades.columns:
+                    sort_cols = [c for c in ["entry_time", "id"] if c in trades.columns]
+                    if sort_cols:
+                        trades_chrono = trades.sort_values(sort_cols, ascending=True)
+                    else:
+                        trades_chrono = trades.sort_index(ascending=True)
+                    running_cum_pnl = trades_chrono["net_pnl"].fillna(0.0).cumsum()
+                    trades.loc[trades_chrono.index, "Current Capital"] = (starting_capital + running_cum_pnl).round(2)
+                else:
+                    trades["Current Capital"] = starting_capital
+
+                # Compute 'day' and 'Nifty_Expiry'
+                from app.reporting.audit_trail_reporter import (
+                    compute_trade_day_and_nifty_expiry,
+                    get_oi_pulse_daily_summary,
+                    get_studio_connection_timeline,
+                )
+                days_list = []
+                nifty_exp_list = []
+                for _, r_row in trades.iterrows():
+                    d_val, exp_val = compute_trade_day_and_nifty_expiry(
+                        r_row.get("entry_time"), session_date_val=r_row.get("session_date")
+                    )
+                    days_list.append(d_val)
+                    nifty_exp_list.append(exp_val)
+                trades["day"] = days_list
+                trades["Nifty_Expiry"] = nifty_exp_list
+
             cols = [c for c in [
-                "id", "Instrument", "Index-LTP", "Option Type", "side", "regime", "Calculated_Score", "entry_time", "exit_time",
-                "quantity", "entry_price", "Margin used", "peak_gain",
-                "5%", "10%", "15%", "20%", "25%", "30%",
-                "exit_price", "stop_loss", "target",
-                "exit_reason", "gross_pnl", "costs", "slippage_cost", "net_pnl"
+                "id", "Instrument", "Index-LTP", "day", "Nifty_Expiry", "entry_time", "exit_time",
+                "quantity", "entry_price", "exit_price", "stop_loss", "target", "exit_reason",
+                "Margin used", "peak_gain", "gross_pnl", "net_pnl", "Current Capital",
+                "costs", "slippage_cost",
+                "Option Type", "side", "regime", "Calculated_Score",
+                "5%", "10%", "15%", "20%", "25%", "30%"
             ] if c in trades.columns]
             col_t1, col_t2 = st.columns([3, 1])
             with col_t1:
@@ -2750,6 +2995,14 @@ def render_backtest_module():
                 width="stretch",
                 hide_index=True,
                 column_config={
+                    "day": st.column_config.TextColumn(
+                        "day",
+                        help="Weekday name of trade entry (e.g. Monday, Tuesday...)",
+                    ),
+                    "Nifty_Expiry": st.column_config.TextColumn(
+                        "Nifty_Expiry",
+                        help="NIFTY Expiry day indicator (yes/no). Weekly Tuesday expiry; if Tuesday is an exchange holiday, preponed to Monday.",
+                    ),
                     "Instrument": st.column_config.TextColumn(
                         "Instrument",
                         help="Active constructed instrument / contract symbol (option chain name)",
@@ -2781,6 +3034,11 @@ def render_backtest_module():
                     "entry_price": st.column_config.NumberColumn("entry_price", format="%.2f"),
                     "exit_price": st.column_config.NumberColumn("exit_price", format="%.2f"),
                     "net_pnl": st.column_config.NumberColumn("net_pnl", format="₹%.2f"),
+                    "Current Capital": st.column_config.NumberColumn(
+                        "Current Capital",
+                        help=f"Current Capital till date = Starting Capital (₹{starting_capital:,.2f}) + Cumulative Net P&L",
+                        format="₹%.2f",
+                    ),
                 },
             )
 
@@ -2797,62 +3055,85 @@ def render_backtest_module():
             c_cols = [f"C{i}" for i in range(1, 361)]
             c_data = {col: ["-"] * len(trades) for col in c_cols}
 
-            if c_ts_series is not None and not ind_df_candles.empty:
-                for row_idx, (_, r_tr) in enumerate(trades.iterrows()):
-                    try:
-                        tr_e_ts = pd.to_datetime(r_tr.get("entry_time"))
-                        tr_x_ts = pd.to_datetime(r_tr.get("exit_time"))
-                        if pd.isna(tr_e_ts) or pd.isna(tr_x_ts):
-                            continue
+            from app.strategy.oipulse_resolver import (
+                parse_oipulse_contract_symbol,
+                resolve_nearest_expiry_date,
+                calculate_option_price,
+            )
 
-                        # Handle timezone compatibility
-                        if c_ts_series.dt.tz is not None:
-                            if tr_e_ts.tzinfo is None:
-                                tr_e_ts = tr_e_ts.tz_localize(c_ts_series.dt.tz)
-                            else:
-                                tr_e_ts = tr_e_ts.tz_convert(c_ts_series.dt.tz)
-                            if tr_x_ts.tzinfo is None:
-                                tr_x_ts = tr_x_ts.tz_localize(c_ts_series.dt.tz)
-                            else:
-                                tr_x_ts = tr_x_ts.tz_convert(c_ts_series.dt.tz)
-                        else:
-                            if tr_e_ts.tzinfo is not None:
-                                tr_e_ts = tr_e_ts.tz_localize(None)
-                            if tr_x_ts.tzinfo is not None:
-                                tr_x_ts = tr_x_ts.tz_localize(None)
+            c_ts_series = pd.to_datetime(ind_df_candles["timestamp"]) if (ind_df_candles is not None and not ind_df_candles.empty and "timestamp" in ind_df_candles.columns) else None
 
-                        # Candlesticks from after entry_time up to exit_time
-                        s_mask = (c_ts_series > tr_e_ts) & (c_ts_series <= tr_x_ts)
+            for row_idx, (_, r_tr) in enumerate(trades.iterrows()):
+                try:
+                    tr_e_ts = pd.to_datetime(r_tr.get("entry_time"))
+                    tr_x_ts = pd.to_datetime(r_tr.get("exit_time"))
+                    if pd.isna(tr_e_ts) or pd.isna(tr_x_ts):
+                        continue
+
+                    e_p = float(r_tr.get("entry_price", 0.0) or 0.0)
+                    x_p = float(r_tr.get("exit_price", 0.0) or 0.0)
+                    s_side = str(r_tr.get("side", "LONG")).upper()
+                    pk_pct = float(r_tr.get("peak_gain_pct", 0.0) or 0.0)
+                    sc_val = int(r_tr.get("Calculated_Score", r_tr.get("score", 0)) or 0)
+                    sc_str = f"+{sc_val}" if sc_val > 0 else str(sc_val)
+
+                    final_gain_pct = round(((x_p - e_p) / e_p * 100.0) if ("LONG" in s_side or "BUY" in s_side) else ((e_p - x_p) / e_p * 100.0), 1) if e_p > 0 else 0.0
+
+                    # Parse contract details for option pricing if applicable
+                    sym = str(r_tr.get("Instrument") or r_tr.get("symbol") or "")
+                    parsed = parse_oipulse_contract_symbol(sym)
+                    strike = parsed["strike"] if parsed else None
+                    opt_type = parsed["option_type"] if parsed else (r_tr.get("opt_type") or ("PE" if "PE" in sym.upper() else "CE"))
+                    exp_dt = resolve_nearest_expiry_date(tr_e_ts.date(), "NIFTY")[0] if tr_e_ts is not None else None
+
+                    c_sub = pd.DataFrame()
+                    if c_ts_series is not None and not ind_df_candles.empty:
+                        s_mask = (c_ts_series >= tr_e_ts) & (c_ts_series <= tr_x_ts)
                         c_sub = ind_df_candles.loc[s_mask]
-                        if c_sub.empty:
-                            s_mask = (c_ts_series >= tr_e_ts) & (c_ts_series <= tr_x_ts)
-                            c_sub = ind_df_candles.loc[s_mask]
 
-                        s_side = r_tr.get("side", "LONG")
-                        e_p = float(r_tr.get("entry_price", 0.0))
+                    if not c_sub.empty and len(c_sub) >= 1:
                         num_candles = min(len(c_sub), 360)
+                        c_mean = float(c_sub["close"].mean()) if "close" in c_sub.columns else 0.0
                         for k in range(num_candles):
                             cand_row = c_sub.iloc[k]
-                            sc_val = cand_row.get("score")
-                            if sc_val is None or pd.isna(sc_val):
+                            cand_sc = cand_row.get("score")
+                            if cand_sc is None or pd.isna(cand_sc):
                                 if cfg_for_scoring is not None:
-                                    sc_val = sum(score_custom_row(cand_row, cfg_for_scoring).values())
+                                    cand_sc = sum(score_custom_row(cand_row, cfg_for_scoring).values())
                                 else:
-                                    sc_val = r_tr.get("score", 0)
-                            sc_int = int(sc_val)
-                            sc_str = f"+{sc_int}" if sc_int > 0 else str(sc_int)
+                                    cand_sc = sc_val
+                            c_sc_int = int(cand_sc)
+                            c_sc_str = f"+{c_sc_int}" if c_sc_int > 0 else str(c_sc_int)
 
-                            # Calculate current candle percentage gain from entry price
-                            c_close = cand_row.get("close")
-                            if e_p > 0 and c_close is not None and pd.notna(c_close):
-                                c_close = float(c_close)
-                                gain_pts = (c_close - e_p) if s_side == "LONG" else (e_p - c_close)
-                                gain_pct = (gain_pts / e_p) * 100.0
-                                c_data[f"C{k+1}"][row_idx] = f"{sc_str}({gain_pct:+.1f}%)"
+                            if k == num_candles - 1:
+                                # Exit candle reflects exact execution exit percentage
+                                c_data[f"C{k+1}"][row_idx] = f"{c_sc_str}({final_gain_pct:+.1f}%)"
+                            elif strike and exp_dt and c_mean > 10.0 * e_p:
+                                # Option contract with spot candles: calculate actual option candle price
+                                cand_dt = cand_row["timestamp"].to_pydatetime() if hasattr(cand_row["timestamp"], "to_pydatetime") else pd.to_datetime(cand_row["timestamp"])
+                                cand_spot = float(cand_row.get("close", cand_row.get("ltp", 0.0)))
+                                opt_c = calculate_option_price(cand_spot, strike, opt_type, cand_dt, exp_dt, contract_symbol=sym_raw)
+                                pct = round(((opt_c - e_p) / e_p * 100.0), 1) if e_p > 0 else 0.0
+                                c_data[f"C{k+1}"][row_idx] = f"{c_sc_str}({pct:+.1f}%)"
+                            elif e_p > 0 and cand_row.get("close") is not None and pd.notna(cand_row.get("close")):
+                                c_close = float(cand_row["close"])
+                                gain_pts = (c_close - e_p) if ("LONG" in s_side or "BUY" in s_side) else (e_p - c_close)
+                                pct = round((gain_pts / e_p) * 100.0, 1)
+                                c_data[f"C{k+1}"][row_idx] = f"{c_sc_str}({pct:+.1f}%)"
                             else:
-                                c_data[f"C{k+1}"][row_idx] = sc_str
-                    except Exception:
-                        pass
+                                c_data[f"C{k+1}"][row_idx] = c_sc_str
+                    else:
+                        # Fallback duration progression from entry to exit
+                        dur_m = max(1, min(360, int(round((tr_x_ts - tr_e_ts).total_seconds() / 60.0))))
+                        for k in range(dur_m):
+                            if k == dur_m - 1:
+                                c_data[f"C{k+1}"][row_idx] = f"{sc_str}({final_gain_pct:+.1f}%)"
+                            else:
+                                frac = (k + 1) / dur_m
+                                interp_pct = round(pk_pct * frac if final_gain_pct >= 0 else max(final_gain_pct, pk_pct * (1 - frac)), 1)
+                                c_data[f"C{k+1}"][row_idx] = f"{sc_str}({interp_pct:+.1f}%)"
+                except Exception:
+                    pass
 
             c_df = pd.DataFrame(c_data, index=trades.index)
             base_cols_2 = [c for c in cols if c in trades.columns]
@@ -2883,6 +3164,14 @@ def render_backtest_module():
                 width="stretch",
                 hide_index=True,
                 column_config={
+                    "day": st.column_config.TextColumn(
+                        "day",
+                        help="Weekday name of trade entry (e.g. Monday, Tuesday...)",
+                    ),
+                    "Nifty_Expiry": st.column_config.TextColumn(
+                        "Nifty_Expiry",
+                        help="NIFTY Expiry day indicator (yes/no). Weekly Tuesday expiry; if Tuesday is an exchange holiday, preponed to Monday.",
+                    ),
                     "Instrument": st.column_config.TextColumn(
                         "Instrument",
                         help="Active constructed instrument / contract symbol (option chain name)",
@@ -2914,8 +3203,106 @@ def render_backtest_module():
                     "entry_price": st.column_config.NumberColumn("entry_price", format="%.2f"),
                     "exit_price": st.column_config.NumberColumn("exit_price", format="%.2f"),
                     "net_pnl": st.column_config.NumberColumn("net_pnl", format="₹%.2f"),
+                    "Current Capital": st.column_config.NumberColumn(
+                        "Current Capital",
+                        help=f"Current Capital till date = Starting Capital (₹{starting_capital:,.2f}) + Cumulative Net P&L",
+                        format="₹%.2f",
+                    ),
                 },
             )
+
+            # ---------------- 1. OI Pulse Daily Rows Captured Report ----------------
+            st.markdown("---")
+            st.subheader("📊 OI Pulse Daily Data Capture Report")
+            st.caption("Daily record counts captured in SQLite `oi_strength` database with weekday and NIFTY expiry day indicators.")
+            
+            run_d_from = str(run_data.get("date_from", ""))
+            run_d_to = str(run_data.get("date_to", ""))
+            df_oi_summary = get_oi_pulse_daily_summary(
+                db_path="data/backtest.db",
+                date_from=run_d_from if run_d_from else None,
+                date_to=run_d_to if run_d_to else None,
+            )
+
+            if not df_oi_summary.empty:
+                col_oi1, col_oi2 = st.columns([3, 1])
+                with col_oi1:
+                    st.caption(f"Showing **{len(df_oi_summary)} trading day(s)** captured within strategy evaluation range.")
+                with col_oi2:
+                    st.download_button(
+                        label="📥 Export OI Pulse Summary CSV",
+                        data=df_oi_summary.to_csv(index=False).encode("utf-8"),
+                        file_name=f"oi_pulse_daily_summary_run_{run_data.get('id', 'all')}.csv",
+                        mime="text/csv",
+                        key="dl_oi_pulse_daily_summary",
+                        use_container_width=True,
+                    )
+                st.dataframe(
+                    df_oi_summary,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "Date": st.column_config.TextColumn("Date", help="Trading date (DD-MM-YYYY)"),
+                        "Day": st.column_config.TextColumn("Day", help="Weekday name"),
+                        "Nifty_Expiry": st.column_config.TextColumn(
+                            "Nifty_Expiry",
+                            help="NIFTY Expiry day indicator (yes/no). Tuesday normal weekly expiry; if Tuesday is NSE holiday, Monday is expiry.",
+                        ),
+                        "rows_captured": st.column_config.NumberColumn(
+                            "Rows Captured",
+                            help="Total discrete 1-minute OI pulse readings recorded for the date",
+                            format="%d",
+                        ),
+                        "start_time": st.column_config.TextColumn("First Time", help="Earliest timestamp recorded"),
+                        "end_time": st.column_config.TextColumn("Last Time", help="Latest timestamp recorded"),
+                    },
+                )
+            else:
+                st.info("No OI Pulse data found for the selected backtest date range.")
+
+            # ---------------- 2. Live / Paper Studio Connection Status Timeline ----------------
+            st.markdown("---")
+            st.subheader("📡 Studio Connection & Operational Status Timeline")
+            st.caption("Historical & real-time log of when the Studio was in Standby, Connected, or Disconnected for this strategy and period.")
+
+            run_strat_name = run_data.get("strategy_name") or run_data.get("strategy_version") or "Rolling+50"
+            df_conn_timeline = get_studio_connection_timeline(
+                strategy_name=run_strat_name,
+                date_from=run_d_from if run_d_from else None,
+                date_to=run_d_to if run_d_to else None,
+                studio_type="All",
+            )
+
+            if not df_conn_timeline.empty:
+                col_c1, col_c2 = st.columns([3, 1])
+                with col_c1:
+                    st.caption(f"Timeline entries for strategy **`{run_strat_name}`** ({len(df_conn_timeline)} intervals).")
+                with col_c2:
+                    st.download_button(
+                        label="📥 Export Connection Status CSV",
+                        data=df_conn_timeline.to_csv(index=False).encode("utf-8"),
+                        file_name=f"studio_connection_timeline_{run_strat_name}.csv",
+                        mime="text/csv",
+                        key="dl_studio_connection_timeline",
+                        use_container_width=True,
+                    )
+                st.dataframe(
+                    df_conn_timeline,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "Date": st.column_config.TextColumn("Date"),
+                        "Studio": st.column_config.TextColumn("Studio"),
+                        "Strategy": st.column_config.TextColumn("Strategy"),
+                        "From": st.column_config.TextColumn("From", help="Start time of status"),
+                        "To": st.column_config.TextColumn("To", help="End time of status"),
+                        "Status": st.column_config.TextColumn("Status", help="STANDBY / CONNECTED / DISCONNECTED"),
+                        "Duration": st.column_config.TextColumn("Duration"),
+                        "Details": st.column_config.TextColumn("Activity Details"),
+                    },
+                )
+            else:
+                st.info(f"No studio connection events logged for strategy `{run_strat_name}` in the selected period.")
         else:
             st.info("No trades executed during this period with the current strategy threshold settings.")
 

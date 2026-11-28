@@ -1,4 +1,4 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $env:PYTHONUTF8 = '1'
-& ".\.venv\Scripts\streamlit.exe" run ".\main_app.py"
+& ".\.venv\Scripts\python.exe" -m streamlit run ".\main_app.py"

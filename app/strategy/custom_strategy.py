@@ -4,10 +4,13 @@ import logging
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional
 
+_VOL_FIX_VERSION: str = "20261125_v7"
+
+import numpy as np
 import pandas as pd
 
 from app.indicators.adx import adx
-from app.indicators.atr import atr
+from app.indicators.atr import atr, true_range
 from app.indicators.bollinger import bollinger_bands
 from app.indicators.ema import ema
 from app.indicators.macd import macd
@@ -210,29 +213,99 @@ class CustomStrategyConfig:
 def calculate_custom_indicators(df: pd.DataFrame, cfg: CustomStrategyConfig) -> pd.DataFrame:
     """Computes all enabled indicators for the given CustomStrategyConfig."""
     out = df.copy().reset_index(drop=True)
+    if "timestamp" in out.columns and not pd.api.types.is_datetime64_any_dtype(out["timestamp"]):
+        try:
+            out["timestamp"] = pd.to_datetime(out["timestamp"])
+        except Exception:
+            pass
 
     if cfg.ema_enabled:
-        out["ema20"] = ema(out["close"], cfg.ema_fast)
-        out["ema50"] = ema(out["close"], cfg.ema_slow)
+        fast_p = max(1, int(cfg.ema_fast))
+        slow_p = max(1, int(cfg.ema_slow))
+        out["ema20"] = ema(out["close"], fast_p)
+        out["ema50"] = ema(out["close"], slow_p)
+        if out["ema20"].isna().any():
+            out["ema20"] = out["ema20"].fillna(out["close"].ewm(span=fast_p, adjust=False, min_periods=1).mean())
+        if out["ema50"].isna().any():
+            out["ema50"] = out["ema50"].fillna(out["close"].ewm(span=slow_p, adjust=False, min_periods=1).mean())
     if cfg.rsi_enabled:
-        out["rsi14"] = rsi(out["close"], cfg.rsi_period)
+        r_per = max(1, int(cfg.rsi_period))
+        r_series = rsi(out["close"], r_per)
+        if r_series.isna().any():
+            delta = out["close"].diff()
+            gain = delta.clip(lower=0)
+            loss = -delta.clip(upper=0)
+            avg_gain = gain.ewm(alpha=1 / r_per, adjust=False, min_periods=1).mean()
+            avg_loss = loss.ewm(alpha=1 / r_per, adjust=False, min_periods=1).mean()
+            warm_rsi = 100 - 100 / (1 + avg_gain / avg_loss)
+            warm_rsi = warm_rsi.where(avg_loss != 0, 100.0)
+            warm_rsi = warm_rsi.where(~((avg_loss == 0) & (avg_gain == 0)), 50.0)
+            r_series = r_series.fillna(warm_rsi).fillna(50.0)
+        out["rsi14"] = r_series
     if cfg.macd_enabled:
-        out = out.join(macd(out["close"], fast=cfg.macd_fast, slow=cfg.macd_slow, signal=cfg.macd_signal))
+        fast_p = max(1, int(cfg.macd_fast))
+        slow_p = max(1, int(cfg.macd_slow))
+        sig_p = max(1, int(cfg.macd_signal))
+        macd_df = macd(out["close"], fast=fast_p, slow=slow_p, signal=sig_p)
+        if macd_df.isna().any().any():
+            f_ema = out["close"].ewm(span=fast_p, adjust=False, min_periods=1).mean()
+            s_ema = out["close"].ewm(span=slow_p, adjust=False, min_periods=1).mean()
+            w_line = f_ema - s_ema
+            w_sig = w_line.ewm(span=sig_p, adjust=False, min_periods=1).mean()
+            w_hist = w_line - w_sig
+            macd_df["macd"] = macd_df["macd"].fillna(w_line)
+            macd_df["macd_signal"] = macd_df["macd_signal"].fillna(w_sig)
+            macd_df["macd_hist"] = macd_df["macd_hist"].fillna(w_hist)
+        for c in ["macd", "macd_signal", "macd_hist"]:
+            if c in out.columns:
+                out = out.drop(columns=[c])
+        out = out.join(macd_df)
     if cfg.vwap_enabled:
         out["vwap"] = vwap(out)
-    if cfg.atr_enabled:
-        out["atr14"] = atr(out, cfg.atr_period)
-    else:
-        # Fallback ATR for dynamic stop loss & position sizing in RiskEngine
-        period = getattr(cfg, "atr_period", 14)
-        out["atr14"] = atr(out, period if period > 1 else 14)
+    p_atr = max(1, int(getattr(cfg, "atr_period", 14) or 14))
+    atr_series = atr(out, p_atr)
+    if atr_series.isna().any():
+        tr = true_range(out)
+        warm_atr = tr.ewm(alpha=1 / p_atr, adjust=False, min_periods=1).mean().bfill().fillna(out["high"] - out["low"]).fillna(1.0)
+        atr_series = atr_series.fillna(warm_atr)
+    out["atr14"] = atr_series
     if cfg.adx_enabled:
-        out = out.join(adx(out, cfg.adx_period))
+        p_adx = max(1, int(cfg.adx_period))
+        adx_df = adx(out, p_adx)
+        if adx_df.isna().any().any():
+            up_move = out["high"].diff()
+            down_move = -out["low"].diff()
+            valid = up_move.notna()
+            plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0).where(valid).fillna(0.0)
+            minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0).where(valid).fillna(0.0)
+            alpha = 1 / p_adx
+            smooth_plus = plus_dm.ewm(alpha=alpha, adjust=False, min_periods=1).mean()
+            smooth_minus = minus_dm.ewm(alpha=alpha, adjust=False, min_periods=1).mean()
+            tr = true_range(out)
+            atr_val = tr.ewm(alpha=alpha, adjust=False, min_periods=1).mean().replace(0, np.nan).bfill().fillna(1.0)
+            p_di = 100 * smooth_plus / atr_val
+            m_di = 100 * smooth_minus / atr_val
+            di_sum = (p_di + m_di).replace(0, np.nan)
+            dx = 100 * (p_di - m_di).abs() / di_sum
+            adx_val = dx.ewm(alpha=alpha, adjust=False, min_periods=1).mean().fillna(0.0)
+            adx_df["plus_di"] = adx_df["plus_di"].fillna(p_di).fillna(0.0)
+            adx_df["minus_di"] = adx_df["minus_di"].fillna(m_di).fillna(0.0)
+            adx_df["adx"] = adx_df["adx"].fillna(adx_val).fillna(0.0)
+        for c in ["plus_di", "minus_di", "adx"]:
+            if c in out.columns:
+                out = out.drop(columns=[c])
+        out = out.join(adx_df)
     if cfg.volume_enabled:
         vol_cols = [c for c in ["volume_ma", "volume_ratio"] if c in out.columns]
         if vol_cols:
             out = out.drop(columns=vol_cols)
-        out = out.join(volume_features(out, cfg.volume_period))
+        vol_df = volume_features(out, cfg.volume_period)
+        if vol_df.isna().any().any():
+            warm_ma = out["volume"].rolling(cfg.volume_period, min_periods=1).mean()
+            warm_ratio = (out["volume"] / warm_ma.replace(0, np.nan)).fillna(1.0)
+            vol_df["volume_ma"] = vol_df["volume_ma"].fillna(warm_ma)
+            vol_df["volume_ratio"] = vol_df["volume_ratio"].fillna(warm_ratio)
+        out = out.join(vol_df)
         consec_k = int(getattr(cfg, "volume_consecutive", 3))
 
         # Reset consecutive period per trading day to prevent overnight bleed
@@ -351,35 +424,43 @@ def score_custom_row(row: pd.Series, cfg: CustomStrategyConfig) -> Dict[str, int
 
     # 1. EMA
     if cfg.ema_enabled:
-        if row.get("ema20") is not None and row.get("ema50") is not None:
-            if row["ema20"] > row["ema50"]:
+        e20 = row.get("ema20")
+        e50 = row.get("ema50")
+        if e20 is not None and e50 is not None and pd.notna(e20) and pd.notna(e50):
+            if e20 > e50:
                 components["ema"] = cfg.ema_weight
-            elif row["ema20"] < row["ema50"]:
+            elif e20 < e50:
                 components["ema"] = -cfg.ema_weight
             else:
                 components["ema"] = 0
+        else:
+            components["ema"] = 0
 
     # 2. RSI
     if cfg.rsi_enabled:
         rsi_val = row.get("rsi14")
-        if rsi_val is not None:
+        if rsi_val is not None and pd.notna(rsi_val):
             if cfg.rsi_bull_low <= rsi_val <= cfg.rsi_bull_high:
                 components["rsi"] = cfg.rsi_weight
             elif cfg.rsi_bear_low <= rsi_val <= cfg.rsi_bear_high:
                 components["rsi"] = -cfg.rsi_weight
             else:
                 components["rsi"] = 0
+        else:
+            components["rsi"] = 0
 
     # 3. MACD
     if cfg.macd_enabled:
         hist = row.get("macd_hist")
-        if hist is not None:
+        if hist is not None and pd.notna(hist):
             if hist > 0:
                 components["macd"] = cfg.macd_weight
             elif hist < 0:
                 components["macd"] = -cfg.macd_weight
             else:
                 components["macd"] = 0
+        else:
+            components["macd"] = 0
 
     # 4. VWAP
     if cfg.vwap_enabled:

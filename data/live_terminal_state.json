@@ -1,0 +1,7 @@
+{
+  "connection_state": "STANDBY",
+  "standby_start_time": "2026-11-27T15:15:03.799643",
+  "last_gateway": "ANGELONE",
+  "last_strategy": "Rolling+50",
+  "connected_start_time": null
+}

@@ -18,9 +18,11 @@ class PortfolioState:
     """What the risk engine needs to know. The portfolio module fills this in (Phase 7)."""
     open_positions: list = field(default_factory=list)
     daily_pnl: float = 0.0              # realized only for now; negative = loss
+    daily_loss: float = 0.0             # cumulative losses (positive value: sum of losses from losing trades today)
     consecutive_losses: int = 0
     available_cash: Optional[float] = None   # None = don't limit by cash (backtester)
     last_exit_time: Optional[object] = None  # timestamp of previous trade exit for snooze cooldown
+    current_capital: Optional[float] = None  # dynamic capital to scale sizing & risk
 
 
 @dataclass
@@ -39,13 +41,14 @@ class RiskDecision:
         return asdict(self)
 
 
-def validate_order(d: RiskDecision, cfg: RiskConfig) -> Optional[str]:
+def validate_order(d: RiskDecision, cfg: RiskConfig, capital_mult: int = 1) -> Optional[str]:
     """Last gate. Independent of the sizing code. Returns an error text, or None if OK."""
     if d.quantity <= 0:
         return "quantity must be positive"
     if d.quantity % cfg.lot_size != 0:
         return "quantity is not a multiple of lot size"
-    if d.quantity > cfg.max_quantity:
+    eff_max_qty = max(cfg.max_quantity, cfg.lot_size * capital_mult)
+    if d.quantity > eff_max_qty:
         return "quantity above max_quantity"
     if d.entry_price <= 0:
         return "entry price must be positive"
@@ -54,10 +57,11 @@ def validate_order(d: RiskDecision, cfg: RiskConfig) -> Optional[str]:
     if (d.side == "LONG" and d.target <= d.entry_price) or \
        (d.side == "SHORT" and d.target >= d.entry_price):
         return "target on the wrong side of entry"
-    is_fixed_derivative = (getattr(cfg, "fo_mode", "") == "OIPulse Mode" or cfg.lot_size > 1) and d.quantity <= cfg.lot_size
+    is_fixed_derivative = (getattr(cfg, "fo_mode", "") == "OIPulse Mode" or cfg.lot_size > 1) and d.quantity <= (cfg.lot_size * capital_mult)
     is_fixed_short = (d.side == "SHORT" and getattr(cfg, "short_lot_size", None) is not None
-                      and d.quantity <= cfg.lot_size * getattr(cfg, "short_lot_size", 1))
-    if not is_fixed_short and not is_fixed_derivative and d.risk_amount > cfg.capital * cfg.risk_per_trade_pct + 1e-6:
+                      and d.quantity <= cfg.lot_size * getattr(cfg, "short_lot_size", 1) * capital_mult)
+    eff_capital = cfg.capital * capital_mult
+    if not is_fixed_short and not is_fixed_derivative and d.risk_amount > eff_capital * cfg.risk_per_trade_pct + 1e-6:
         return "risk amount above per-trade limit"
     return None
 
@@ -97,13 +101,23 @@ class RiskEngine:
         if self.kill_switch:
             return self._reject(decision, f"kill switch active ({self.kill_reason})")
 
-        if state.daily_pnl <= -cfg.max_daily_loss:
+        base_capital = float(getattr(cfg, "capital", 100_000.0) or 100_000.0)
+        curr_cap = float(state.current_capital) if state.current_capital is not None else base_capital
+        capital_mult = max(1, int(curr_cap // base_capital))
+        eff_capital = base_capital * capital_mult
+        eff_max_daily_loss = cfg.max_daily_loss * capital_mult
+
+        # Check daily loss limit:
+        # Max daily loss must NOT be offset by cumulative daily profits.
+        # Trading is disabled once total daily losses from losing trades reach eff_max_daily_loss.
+        loss_val = state.daily_loss if state.daily_loss > 0 else (abs(state.daily_pnl) if state.daily_pnl < 0 else 0.0)
+        if loss_val >= eff_max_daily_loss:
             if self.trading_enabled:
-                logger.critical("Daily loss limit reached (pnl=%.2f)", state.daily_pnl)
+                logger.critical("Daily loss limit reached (daily_loss=%.2f, limit=%.2f)", loss_val, eff_max_daily_loss)
             self.trading_enabled = False
         if not self.trading_enabled:
             return self._reject(decision, f"trading disabled for the day "
-                                          f"(daily P&L {state.daily_pnl:.2f}, limit -{cfg.max_daily_loss:.2f})")
+                                          f"(daily loss {loss_val:.2f}, limit {eff_max_daily_loss:.2f})")
 
         if signal.signal not in ("LONG", "SHORT"):
             return self._reject(decision, "no trade signal (HOLD)")
@@ -162,21 +176,22 @@ class RiskEngine:
         if trade_side == "SHORT" and signal.signal == "LONG":
             return self._reject(decision, "LONG ignored (SHORT only selected)")
 
-        room = remaining_exposure(cfg.capital, cfg.max_exposure_pct, state.open_positions)
+        room = remaining_exposure(eff_capital, cfg.max_exposure_pct, state.open_positions)
         if state.available_cash is not None:
             room = min(room, state.available_cash * (1 - cfg.cash_buffer_pct))
 
+        eff_max_quantity = max(cfg.max_quantity, cfg.lot_size * capital_mult)
         if signal.signal == "SHORT" and getattr(cfg, "short_lot_size", None) is not None:
-            # For SHORT trades when short_lot_size is configured, strictly short_lot_size lots are taken
-            short_lots = cfg.short_lot_size
-            qty = min(short_lots * cfg.lot_size, cfg.max_quantity)
+            # For SHORT trades when short_lot_size is configured, strictly short_lot_size lots * capital_mult are taken
+            short_lots = cfg.short_lot_size * capital_mult
+            qty = min(short_lots * cfg.lot_size, eff_max_quantity)
         else:
-            qty = calculate_quantity(cfg.capital, cfg.risk_per_trade_pct, entry, stop,
+            qty = calculate_quantity(eff_capital, cfg.risk_per_trade_pct, entry, stop,
                                      cfg.lot_size, max_exposure_value=room,
-                                     max_quantity=cfg.max_quantity)
+                                     max_quantity=eff_max_quantity)
         if qty == 0 and (getattr(cfg, "fo_mode", "") == "OIPulse Mode" or cfg.lot_size > 1):
-            # In F&O / OIPulse Mode or derivative contracts with lot_size > 1, allocate standard 1 lot
-            qty = min(cfg.lot_size, cfg.max_quantity)
+            # In F&O / OIPulse Mode or derivative contracts with lot_size > 1, allocate standard 1 lot * capital_mult
+            qty = min(cfg.lot_size * capital_mult, eff_max_quantity)
         if qty == 0:
             return self._reject(decision, "quantity is 0 (stop too wide for risk budget, "
                                           "or no exposure room left)")
@@ -187,7 +202,7 @@ class RiskEngine:
         decision.target = target
         decision.risk_amount = round(qty * abs(entry - stop), 2)
 
-        error = validate_order(decision, cfg)
+        error = validate_order(decision, cfg, capital_mult=capital_mult)
         if error:
             return self._reject(decision, f"order validation failed: {error}")
 

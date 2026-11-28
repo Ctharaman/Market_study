@@ -41,7 +41,7 @@ try:
     import app.ui.live_trade_app as _lt_mod
     import app.ui.backtest_app as _bt_mod
     import app.ui.main_app as _main_ui_mod
-    _HOT_RELOAD_VERSION = "20261102_v10"
+    _HOT_RELOAD_VERSION = "20261123_v4"
     if getattr(_pt_mod, "_HOT_RELOAD_VERSION", None) != _HOT_RELOAD_VERSION:
         from dotenv import load_dotenv
         load_dotenv(override=True)
