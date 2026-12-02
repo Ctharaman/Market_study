@@ -354,12 +354,94 @@ def build_indicator_detail_texts(scored_candles: Optional[pd.DataFrame], ind_cfg
 
 def render_html_block(html_content: str):
     """
-    Renders raw HTML safely in Streamlit without triggering Markdown's 4-space indented code block parser.
-    Strips leading/trailing whitespace from each line and eliminates empty lines.
+    Renders raw HTML safely in Streamlit without triggering Markdown's code block parser
+    or stripping positioned progress-bar styles. Uses st.html() on Streamlit >= 1.33 with
+    safe fallback to st.markdown(..., unsafe_allow_html=True).
     """
     cleaned_lines = [line.strip() for line in html_content.strip().splitlines() if line.strip()]
     cleaned_html = "".join(cleaned_lines)
-    st.markdown(cleaned_html, unsafe_allow_html=True)
+    if hasattr(st, "html"):
+        st.html(cleaned_html)
+    else:
+        st.markdown(cleaned_html, unsafe_allow_html=True)
+
+
+def compute_cushion_ribbon_metrics(
+    e_side: str,
+    e_p: float,
+    live_ltp: float,
+    sl: float,
+    tgt: float,
+    trade_qty: int,
+    charges: float = 40.0,
+) -> Dict[str, Any]:
+    """Computes live HUD cushion ribbon progress, entry marker position, risk cushion, and P&L phase."""
+    side_u = str(e_side or "LONG").upper()
+    gross_pnl = (live_ltp - e_p) * trade_qty if side_u == "LONG" else (e_p - live_ltp) * trade_qty
+    pnl_pct = ((live_ltp - e_p) / e_p * 100.0) if (e_p > 0 and side_u == "LONG") else (((e_p - live_ltp) / e_p * 100.0) if e_p > 0 else 0.0)
+    net_pnl = gross_pnl - charges
+
+    if side_u == "LONG":
+        dist_tgt_pts = max(0.0, tgt - live_ltp) if tgt > 0 else 0.0
+        dist_sl_pts = max(0.0, live_ltp - sl) if sl > 0 else 0.0
+        span = (tgt - sl) if (tgt > sl and sl > 0) else 0.0
+        prog_pct = max(0.0, min(100.0, ((live_ltp - sl) / span) * 100.0)) if span > 0 else 50.0
+        entry_pct = max(0.0, min(100.0, ((e_p - sl) / span) * 100.0)) if span > 0 else 15.0
+        sl_locked_profit = sl > 0 and e_p > 0 and sl >= e_p
+        locked_pct = ((sl - e_p) / e_p * 100.0) if sl_locked_profit else 0.0
+    else:
+        dist_tgt_pts = max(0.0, live_ltp - tgt) if tgt > 0 else 0.0
+        dist_sl_pts = max(0.0, sl - live_ltp) if sl > 0 else 0.0
+        span = (sl - tgt) if (sl > tgt and tgt > 0) else 0.0
+        prog_pct = max(0.0, min(100.0, ((sl - live_ltp) / span) * 100.0)) if span > 0 else 50.0
+        entry_pct = max(0.0, min(100.0, ((sl - e_p) / span) * 100.0)) if span > 0 else 15.0
+        sl_locked_profit = sl > 0 and e_p > 0 and sl <= e_p
+        locked_pct = ((e_p - sl) / e_p * 100.0) if sl_locked_profit else 0.0
+
+    dist_tgt_pct = (dist_tgt_pts / live_ltp * 100.0) if live_ltp > 0 else 0.0
+    dist_sl_pct = (dist_sl_pts / live_ltp * 100.0) if live_ltp > 0 else 0.0
+    rr_ratio = abs(tgt - e_p) / abs(e_p - sl) if abs(e_p - sl) > 0.01 else 2.0
+
+    if net_pnl > 0:
+        phase_badge = "🟢 PROFIT RUNNING"
+        phase_color = "#00e676"
+        bar_grad = "linear-gradient(90deg, #0ea5e9 0%, #10b981 100%)" if not sl_locked_profit else "linear-gradient(90deg, #10b981 0%, #34d399 100%)"
+        dot_color = "#00e676"
+    elif gross_pnl > 0:
+        phase_badge = "🟡 COVERING CHARGES"
+        phase_color = "#fbbf24"
+        bar_grad = "linear-gradient(90deg, #f59e0b 0%, #38bdf8 100%)"
+        dot_color = "#fbbf24"
+    elif abs(gross_pnl) < 1.0:
+        phase_badge = "🟡 AT BREAKEVEN"
+        phase_color = "#ffd600"
+        bar_grad = "linear-gradient(90deg, #f59e0b 0%, #3b82f6 100%)"
+        dot_color = "#ffd600"
+    else:
+        phase_badge = "🔴 UNDER WATER"
+        phase_color = "#ff5252"
+        bar_grad = "linear-gradient(90deg, #dc2626 0%, #f97316 100%)"
+        dot_color = "#ff5252"
+
+    return {
+        "gross_pnl": gross_pnl,
+        "net_pnl": net_pnl,
+        "pnl_pct": pnl_pct,
+        "charges": charges,
+        "dist_tgt_pts": dist_tgt_pts,
+        "dist_tgt_pct": dist_tgt_pct,
+        "dist_sl_pts": dist_sl_pts,
+        "dist_sl_pct": dist_sl_pct,
+        "prog_pct": prog_pct,
+        "entry_pct": entry_pct,
+        "rr_ratio": rr_ratio,
+        "sl_locked_profit": sl_locked_profit,
+        "locked_pct": locked_pct,
+        "phase_badge": phase_badge,
+        "phase_color": phase_color,
+        "bar_grad": bar_grad,
+        "dot_color": dot_color,
+    }
 
 
 def build_score_details_html(
@@ -564,30 +646,44 @@ def render_paper_trade_hud_and_watchtower(
             except Exception:
                 pass
 
-        gross_pnl = (live_ltp - e_p) * trade_qty if e_side == "LONG" else (e_p - live_ltp) * trade_qty
-        pnl_pct = ((live_ltp - e_p) / e_p * 100.0) if e_p > 0 and e_side == "LONG" else ((e_p - live_ltp) / e_p * 100.0 if e_p > 0 else 0.0)
-        charges = 40.0
-        net_pnl = gross_pnl - charges
+        m = compute_cushion_ribbon_metrics(
+            e_side=e_side,
+            e_p=e_p,
+            live_ltp=live_ltp,
+            sl=sl,
+            tgt=tgt,
+            trade_qty=trade_qty,
+            charges=40.0,
+        )
+        gross_pnl = m["gross_pnl"]
+        pnl_pct = m["pnl_pct"]
+        charges = m["charges"]
+        net_pnl = m["net_pnl"]
         pnl_color = "#00e676" if net_pnl >= 0 else "#ff5252"
         pnl_bg = "rgba(0, 230, 118, 0.15)" if net_pnl >= 0 else "rgba(255, 82, 82, 0.15)"
         pnl_sign = "+" if net_pnl >= 0 else ""
 
-        if e_side == "LONG":
-            dist_tgt_pts = max(0.0, tgt - live_ltp) if tgt > 0 else 0.0
-            dist_tgt_pct = (dist_tgt_pts / live_ltp * 100.0) if live_ltp > 0 else 0.0
-            dist_sl_pts = max(0.0, live_ltp - sl) if sl > 0 else 0.0
-            dist_sl_pct = (dist_sl_pts / live_ltp * 100.0) if live_ltp > 0 else 0.0
-            prog_pct = max(0.0, min(100.0, ((live_ltp - sl) / (tgt - sl)) * 100.0)) if (tgt > sl and sl > 0) else 50.0
-        else:
-            dist_tgt_pts = max(0.0, live_ltp - tgt) if tgt > 0 else 0.0
-            dist_tgt_pct = (dist_tgt_pts / live_ltp * 100.0) if live_ltp > 0 else 0.0
-            dist_sl_pts = max(0.0, sl - live_ltp) if sl > 0 else 0.0
-            dist_sl_pct = (dist_sl_pts / live_ltp * 100.0) if live_ltp > 0 else 0.0
-            prog_pct = max(0.0, min(100.0, ((sl - live_ltp) / (sl - tgt)) * 100.0)) if (sl > tgt and tgt > 0) else 50.0
+        dist_tgt_pts = m["dist_tgt_pts"]
+        dist_tgt_pct = m["dist_tgt_pct"]
+        dist_sl_pts = m["dist_sl_pts"]
+        dist_sl_pct = m["dist_sl_pct"]
+        prog_pct = m["prog_pct"]
+        entry_pct = m["entry_pct"]
+        rr_ratio = m["rr_ratio"]
+        phase_badge = m["phase_badge"]
+        phase_color = m["phase_color"]
+        bar_grad = m["bar_grad"]
+        dot_color = m["dot_color"]
+        sl_locked_profit = m["sl_locked_profit"]
+        locked_pct = m["locked_pct"]
 
-        rr_ratio = abs(tgt - e_p) / abs(e_p - sl) if abs(e_p - sl) > 0.01 else 2.0
-        phase_badge = "🟢 PROFIT RUNNING" if gross_pnl > 0 else ("🟡 AT BREAKEVEN" if abs(gross_pnl) < 1.0 else "🔴 UNDER WATER")
-        phase_color = "#00e676" if gross_pnl > 0 else ("#ffd600" if abs(gross_pnl) < 1.0 else "#ff5252")
+        cushion_label = (
+            f"🔒 Profit Locked: <b style='color: #10b981;'>+{locked_pct:.1f}%</b> &bull; Cushion: <b style='color: #cbd5e1;'>{dist_sl_pct:.1f}%</b>"
+            if sl_locked_profit
+            else f"Risk Cushion: <b style='color: #cbd5e1;'>{dist_sl_pct:.1f}%</b> ({dist_sl_pts:.2f} pts)"
+        )
+        dot_left_pct = max(1.0, min(99.0, prog_pct))
+        fill_width_pct = max(2.0, min(100.0, prog_pct)) if prog_pct > 0 else 0.0
 
         # 1. Top HUD Ribbon
         render_html_block(f"""
@@ -614,17 +710,20 @@ def render_paper_trade_hud_and_watchtower(
                 </div>
             </div>
             <div style="background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 8px; padding: 10px 14px;">
-                <div style="display: flex; justify-content: space-between; font-size: 0.82rem; margin-bottom: 6px;">
+                <div style="display: flex; justify-content: space-between; font-size: 0.82rem; margin-bottom: 8px;">
                     <span style="color: #ef4444; font-weight: 600;">🛑 SL: ₹{sl:.2f} <span style="color: #94a3b8; font-weight: normal;">({dist_sl_pts:.2f} pts away)</span></span>
                     <span style="color: #38bdf8; font-weight: 600;">🔵 Entry: ₹{e_p:.2f} &nbsp;|&nbsp; Current LTP: <b style="color: #ffffff;">₹{live_ltp:.2f}</b></span>
                     <span style="color: #10b981; font-weight: 600;">🎯 Target: ₹{tgt:.2f} <span style="color: #94a3b8; font-weight: normal;">({dist_tgt_pts:.2f} pts away)</span></span>
                 </div>
-                <div style="height: 10px; width: 100%; background: #334155; border-radius: 5px; position: relative; overflow: hidden;">
-                    <div style="position: absolute; left: 0; top: 0; bottom: 0; width: {prog_pct:.1f}%; background: linear-gradient(90deg, #ef4444 0%, #3b82f6 50%, #10b981 100%); border-radius: 5px; transition: width 0.3s ease;"></div>
+                <div style="position: relative; height: 14px; width: 100%; background: #1e293b; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 999px; overflow: visible;">
+                    <div style="position: absolute; left: 0; top: 0; height: 100%; width: {entry_pct:.1f}%; background: rgba(239, 68, 68, 0.22); border-radius: 999px 0 0 999px;">&nbsp;</div>
+                    <div style="position: absolute; left: 0; top: 0; height: 100%; width: {fill_width_pct:.1f}%; background: {bar_grad}; border-radius: 999px; box-shadow: 0 0 10px {dot_color}; transition: width 0.3s ease;">&nbsp;</div>
+                    <div title="Entry ₹{e_p:.2f}" style="position: absolute; left: {entry_pct:.1f}%; top: -3px; height: 20px; width: 2px; background: #38bdf8; box-shadow: 0 0 6px #38bdf8; z-index: 2;">&nbsp;</div>
+                    <div title="LTP ₹{live_ltp:.2f} ({prog_pct:.1f}%)" style="position: absolute; left: calc({dot_left_pct:.1f}% - 7px); top: -1px; height: 14px; width: 14px; background: {dot_color}; border: 2px solid #ffffff; border-radius: 50%; box-shadow: 0 0 10px {dot_color}; z-index: 3;">&nbsp;</div>
                 </div>
-                <div style="display: flex; justify-content: space-between; font-size: 0.75rem; color: #94a3b8; margin-top: 5px;">
-                    <span>Risk Cushion: <b style="color: #cbd5e1;">{dist_sl_pct:.1f}%</b></span>
-                    <span style="color: {phase_color}; font-weight: 600;">{phase_badge}</span>
+                <div style="display: flex; justify-content: space-between; font-size: 0.76rem; color: #94a3b8; margin-top: 7px;">
+                    <span>{cushion_label}</span>
+                    <span style="color: {phase_color}; font-weight: 700;">{phase_badge} &nbsp;&bull;&nbsp; <span style="color: #94a3b8; font-weight: 500;">Track: {prog_pct:.1f}%</span></span>
                     <span>Distance to Target: <b style="color: #cbd5e1;">{dist_tgt_pct:.1f}%</b> remaining</span>
                 </div>
             </div>
@@ -1375,11 +1474,11 @@ def render_paper_trade_module():
     import app.strategy.oipulse_resolver as _oir_mod
     import app.gateways.kotak_gateway as _kg_mod
     import app.gateways.gateway_factory as _gf_mod
-    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261202_v8":
+    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261202_v9":
         importlib.reload(_vol_mod)
         importlib.reload(_hma_mod)
         importlib.reload(_cs_mod)
-        _cs_mod._VOL_FIX_VERSION = "20261202_v8"
+        _cs_mod._VOL_FIX_VERSION = "20261202_v9"
         importlib.reload(_oir_mod)
         importlib.reload(_kg_mod)
         _gf_mod.KotakGateway = _kg_mod.KotakGateway
@@ -1399,31 +1498,25 @@ def render_paper_trade_module():
         else str(active_instrument or "")
     )
 
-    # Fetch underlying intraday candles from selected gateway (or Angel One BSE fallback for SENSEX)
+    # Fetch underlying intraday candles from selected gateway (always prefer Angel One BSE/BFO feed for SENSEX)
     data_gateway = gateway
-    underlying_candles = gateway.fetch_historical_candles(
-        symbol=underlying_name,
-        instrument_key=inst_cfg.get("instrument_key", ""),
-        timeframe_minutes=timeframe_m,
-        start_date=today,
-        end_date=today,
-    )
-    if (underlying_candles is None or underlying_candles.empty) and underlying_name.upper() == "SENSEX" and broker_key != "ANGELONE":
+    if underlying_name.upper() == "SENSEX" and broker_key != "ANGELONE":
         try:
             angel_gw = get_gateway("ANGELONE")
             if not angel_gw.is_connected():
                 angel_gw.ensure_authenticated()
             if angel_gw.is_connected():
                 data_gateway = angel_gw
-                underlying_candles = angel_gw.fetch_historical_candles(
-                    symbol=underlying_name,
-                    instrument_key=inst_cfg.get("instrument_key", "BSE_INDEX|SENSEX"),
-                    timeframe_minutes=timeframe_m,
-                    start_date=today,
-                    end_date=today,
-                )
         except Exception as _s_err:
-            logger.debug("Angel One BSE SENSEX candle fallback note: %s", _s_err)
+            logger.debug("Angel One BSE SENSEX gateway fallback note: %s", _s_err)
+
+    underlying_candles = data_gateway.fetch_historical_candles(
+        symbol=underlying_name,
+        instrument_key=inst_cfg.get("instrument_key", ""),
+        timeframe_minutes=timeframe_m,
+        start_date=today,
+        end_date=today,
+    )
 
     if underlying_candles is None or underlying_candles.empty:
         fb_candidates = [
@@ -1677,7 +1770,9 @@ def render_paper_trade_module():
     if active_open_trade is not None:
         open_sym = str(active_open_trade.get("symbol") or "")
         open_ep = float(active_open_trade.get("entry_price", live_ltp))
-        opt_q = gateway.get_ltp(open_sym)
+        opt_q = data_gateway.get_ltp(open_sym)
+        if not (opt_q and float(opt_q) > 0) and data_gateway is not gateway:
+            opt_q = gateway.get_ltp(open_sym)
         if opt_q and float(opt_q) > 0:
             hud_trade_ltp = float(opt_q)
         elif open_sym == active_instrument and live_ltp > 0:
@@ -2368,7 +2463,7 @@ def render_paper_trade_module():
         side_act = active_open_trade.get("side", "LONG")
         box_class = "active-trade-box" if side_act == "LONG" else "active-trade-box-short"
         entry_p = float(active_open_trade.get("entry_price", 0.0))
-        cur_ltp = float(gateway.get_live_market_depth(active_instrument).get("ltp") or entry_p)
+        cur_ltp = float(data_gateway.get_ltp(active_instrument) or data_gateway.get_live_market_depth(active_instrument).get("ltp") or entry_p)
         qty = int(active_open_trade.get("quantity", 65))
         unrealized_pnl = (cur_ltp - entry_p) * qty if side_act == "LONG" else (entry_p - cur_ltp) * qty
         gain_pct = (unrealized_pnl / (entry_p * qty) * 100.0) if entry_p > 0 else 0.0

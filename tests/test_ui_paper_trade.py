@@ -1082,3 +1082,29 @@ def test_paper_trade_signals_evaluate_on_active_option_contract_candles():
     assert f"Close = {last_close:.2f}" in details.get("hma", "")
 
 
+def test_cushion_ribbon_metrics_dynamic_states():
+    """Verifies HUD cushion ribbon track %, entry marker, phase badge, and profit-locked state."""
+    from app.ui.paper_trade_app import compute_cushion_ribbon_metrics
+
+    # 1. Gross positive (+8) but net negative (-32 after 40 charges) -> COVERING CHARGES (not misleading PROFIT RUNNING)
+    m_cov = compute_cushion_ribbon_metrics("LONG", 399.15, 399.35, 379.19, 518.89, 40, charges=40.0)
+    assert m_cov["net_pnl"] == pytest.approx(-32.0, abs=0.01)
+    assert "COVERING CHARGES" in m_cov["phase_badge"]
+    assert 14.0 <= m_cov["prog_pct"] <= 15.0
+    assert 14.0 <= m_cov["entry_pct"] <= 15.0
+    assert m_cov["sl_locked_profit"] is False
+
+    # 2. Under water (below entry)
+    m_loss = compute_cushion_ribbon_metrics("LONG", 399.15, 389.15, 379.19, 518.89, 40, charges=40.0)
+    assert "UNDER WATER" in m_loss["phase_badge"]
+    assert m_loss["prog_pct"] < m_loss["entry_pct"]
+
+    # 3. Net profit running with trailed SL above entry (Profit Locked)
+    m_prof = compute_cushion_ribbon_metrics("LONG", 400.0, 460.0, 420.0, 520.0, 40, charges=40.0)
+    assert "PROFIT RUNNING" in m_prof["phase_badge"]
+    assert m_prof["sl_locked_profit"] is True
+    assert m_prof["locked_pct"] == pytest.approx(5.0, abs=0.01)
+    assert m_prof["prog_pct"] == pytest.approx(40.0, abs=0.1)
+
+
+

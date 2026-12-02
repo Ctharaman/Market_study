@@ -292,11 +292,11 @@ def render_live_trade_module():
     import app.gateways.angel_gateway as _ag_mod
     import app.gateways.gateway_factory as _gf_mod
     import app.ui.paper_trade_app as _pt_mod
-    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261202_v8":
+    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261202_v9":
         importlib.reload(_vol_mod)
         importlib.reload(_hma_mod)
         importlib.reload(_cs_mod)
-        _cs_mod._VOL_FIX_VERSION = "20261202_v8"
+        _cs_mod._VOL_FIX_VERSION = "20261202_v9"
         importlib.reload(_oir_mod)
         importlib.reload(_kg_mod)
         importlib.reload(_ag_mod)
@@ -1359,31 +1359,25 @@ def render_live_trade_module():
         else str(active_instrument or "")
     )
 
-    # Fetch underlying intraday candles from selected gateway (or Angel One BSE fallback for SENSEX)
+    # Fetch underlying intraday candles from selected gateway (always prefer Angel One BSE/BFO feed for SENSEX)
     data_gw = gw
-    underlying_candles = gw.fetch_historical_candles(
-        symbol=underlying_name,
-        instrument_key=inst_cfg.get("instrument_key", ""),
-        timeframe_minutes=timeframe_m,
-        start_date=today,
-        end_date=today,
-    )
-    if (underlying_candles is None or underlying_candles.empty) and underlying_name.upper() == "SENSEX" and broker_key != "ANGELONE":
+    if underlying_name.upper() == "SENSEX" and broker_key != "ANGELONE":
         try:
             angel_gw = get_gateway("ANGELONE")
             if not angel_gw.is_connected():
                 angel_gw.ensure_authenticated()
             if angel_gw.is_connected():
                 data_gw = angel_gw
-                underlying_candles = angel_gw.fetch_historical_candles(
-                    symbol=underlying_name,
-                    instrument_key=inst_cfg.get("instrument_key", "BSE_INDEX|SENSEX"),
-                    timeframe_minutes=timeframe_m,
-                    start_date=today,
-                    end_date=today,
-                )
         except Exception as _s_err:
-            logger.debug("Angel One BSE SENSEX live candle fallback note: %s", _s_err)
+            logger.debug("Angel One BSE SENSEX live gateway fallback note: %s", _s_err)
+
+    underlying_candles = data_gw.fetch_historical_candles(
+        symbol=underlying_name,
+        instrument_key=inst_cfg.get("instrument_key", ""),
+        timeframe_minutes=timeframe_m,
+        start_date=today,
+        end_date=today,
+    )
 
     if underlying_candles is None or underlying_candles.empty:
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1653,7 +1647,9 @@ def render_live_trade_module():
     if active_open_trade is not None:
         open_sym = str(active_open_trade.get("symbol") or "")
         open_ep = float(active_open_trade.get("entry_price", live_ltp))
-        opt_q = gw.get_ltp(open_sym) if hasattr(gw, "get_ltp") else None
+        opt_q = data_gw.get_ltp(open_sym) if hasattr(data_gw, "get_ltp") else None
+        if not (opt_q and float(opt_q) > 0) and data_gw is not gw and hasattr(gw, "get_ltp"):
+            opt_q = gw.get_ltp(open_sym)
         if opt_q and float(opt_q) > 0:
             hud_trade_ltp = float(opt_q)
         elif open_sym == active_instrument and live_ltp > 0:
@@ -1662,7 +1658,7 @@ def render_live_trade_module():
             hud_trade_ltp = open_ep
 
     # Render Hybrid Option 1 (HUD Ribbon) & Collapsible Option 2 (Trade Watchtower)
-    render_paper_trade_hud_and_watchtower(
+    _pt_mod.render_paper_trade_hud_and_watchtower(
         is_live_running=is_live_running,
         active_open_trade=active_open_trade,
         live_ltp=hud_trade_ltp,
@@ -2668,7 +2664,7 @@ def render_live_trade_module():
         side_act = active_open_trade.get("side", "LONG")
         box_class = "active-trade-box" if side_act == "LONG" else "active-trade-box-short"
         entry_p = float(active_open_trade.get("entry_price", 0.0))
-        cur_ltp = float(gw.get_live_market_depth(active_instrument).get("ltp") or entry_p)
+        cur_ltp = float(data_gw.get_ltp(active_instrument) or data_gw.get_live_market_depth(active_instrument).get("ltp") or entry_p)
         qty = int(active_open_trade.get("quantity", 65))
         unrealized_pnl = (cur_ltp - entry_p) * qty if side_act == "LONG" else (entry_p - cur_ltp) * qty
         gain_pct = (unrealized_pnl / (entry_p * qty) * 100.0) if entry_p > 0 else 0.0
