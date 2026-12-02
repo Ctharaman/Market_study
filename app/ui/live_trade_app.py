@@ -292,11 +292,11 @@ def render_live_trade_module():
     import app.gateways.angel_gateway as _ag_mod
     import app.gateways.gateway_factory as _gf_mod
     import app.ui.paper_trade_app as _pt_mod
-    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261125_v7":
+    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261202_v8":
         importlib.reload(_vol_mod)
         importlib.reload(_hma_mod)
         importlib.reload(_cs_mod)
-        _cs_mod._VOL_FIX_VERSION = "20261125_v7"
+        _cs_mod._VOL_FIX_VERSION = "20261202_v8"
         importlib.reload(_oir_mod)
         importlib.reload(_kg_mod)
         importlib.reload(_ag_mod)
@@ -831,6 +831,12 @@ def render_live_trade_module():
                 except Exception as _sync_err:
                     logger.debug("Live broker position sync note: %s", _sync_err)
 
+    # Current date and previous 1 month date window (strictly 30 days)
+    today = date.today()
+    today_str = str(today)
+    one_month_ago = today - timedelta(days=30)
+    one_month_ago_str = str(one_month_ago)
+
     # Resolve active instrument
     fo_mode = inst_cfg.get("fo_mode", "Normal Mode")
     underlying_name = str(inst_cfg.get("underlying") or "NIFTY").strip()
@@ -881,13 +887,6 @@ def render_live_trade_module():
             active_instrument, _, _ = resolve_sensex_atm_contract(cur_spot, option_type="CE", candle_date=today)
         else:
             active_instrument = raw_sym
-
-
-    # Current date and previous 1 month date window (strictly 30 days)
-    today = date.today()
-    today_str = str(today)
-    one_month_ago = today - timedelta(days=30)
-    one_month_ago_str = str(one_month_ago)
 
     # Strategy dates
     strat_from = str(inst_cfg.get("start_date") or inst_cfg.get("from_date") or inst_cfg.get("date_from") or today_str)
@@ -1132,7 +1131,11 @@ def render_live_trade_module():
                     unsafe_allow_html=True
                 )
             else:
-                inst_badge = f"*Standby* (Neutral OI Strength: `{oi_status.get('strength_str', '0%')}` &bull; Waiting for >{ce_strength:.0f}% or <{pe_strength:.0f}%){exp_badge}"
+                sv = float(oi_status.get("strength_val", 0.0) or 0.0)
+                if sv > ce_strength or sv < pe_strength:
+                    inst_badge = f"*Standby* (Contract Validation Pending &bull; OI Strength: `{oi_status.get('strength_str', '0%')}`){exp_badge}"
+                else:
+                    inst_badge = f"*Standby* (Neutral OI Strength: `{oi_status.get('strength_str', '0%')}` &bull; Waiting for >{ce_strength:.0f}% or <{pe_strength:.0f}%){exp_badge}"
                 st.markdown(f"**Underlying:** `{underlying_name}` &nbsp;|&nbsp; **Constructed Active Instrument:** {inst_badge} &nbsp;|&nbsp; **Mode:** `OIPulse Mode`", unsafe_allow_html=True)
         elif underlying_name == "SENSEX" or fo_mode == "ATM Mode":
             from app.strategy.oipulse_resolver import get_sensex_atm_strike
@@ -1356,7 +1359,8 @@ def render_live_trade_module():
         else str(active_instrument or "")
     )
 
-    # Fetch underlying intraday candles from Kotak gateway or local fallbacks
+    # Fetch underlying intraday candles from selected gateway (or Angel One BSE fallback for SENSEX)
+    data_gw = gw
     underlying_candles = gw.fetch_historical_candles(
         symbol=underlying_name,
         instrument_key=inst_cfg.get("instrument_key", ""),
@@ -1364,17 +1368,35 @@ def render_live_trade_module():
         start_date=today,
         end_date=today,
     )
+    if (underlying_candles is None or underlying_candles.empty) and underlying_name.upper() == "SENSEX" and broker_key != "ANGELONE":
+        try:
+            angel_gw = get_gateway("ANGELONE")
+            if not angel_gw.is_connected():
+                angel_gw.ensure_authenticated()
+            if angel_gw.is_connected():
+                data_gw = angel_gw
+                underlying_candles = angel_gw.fetch_historical_candles(
+                    symbol=underlying_name,
+                    instrument_key=inst_cfg.get("instrument_key", "BSE_INDEX|SENSEX"),
+                    timeframe_minutes=timeframe_m,
+                    start_date=today,
+                    end_date=today,
+                )
+        except Exception as _s_err:
+            logger.debug("Angel One BSE SENSEX live candle fallback note: %s", _s_err)
+
     if underlying_candles is None or underlying_candles.empty:
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        for fb in [
+        fb_list = [
             f"data/{underlying_name.lower()}_spot_{timeframe_m}m.csv",
             f"data/{underlying_name.lower()}_spot_1m.csv",
             f"data/{underlying_name.lower()}_{timeframe_m}m.csv",
             f"data/{underlying_name.lower()}_5m.csv",
-            "data/nifty_spot_1m.csv",
-            "data/nifty_5m.csv",
-            "data/nifty_1m.csv",
-        ]:
+        ]
+        # Never load NIFTY CSV caches when the underlying is not NIFTY (prevents ~22k NIFTY data polluting ~83k SENSEX!)
+        if underlying_name.upper() == "NIFTY":
+            fb_list.extend(["data/nifty_spot_1m.csv", "data/nifty_5m.csv", "data/nifty_1m.csv"])
+        for fb in fb_list:
             full_p = os.path.join(base_dir, fb) if not os.path.isabs(fb) else fb
             if os.path.exists(full_p):
                 try:
@@ -1393,21 +1415,25 @@ def render_live_trade_module():
             (underlying_candles["timestamp"].dt.time >= time(9, 15, 0)) &
             (underlying_candles["timestamp"].dt.time <= time(15, 30, 0))
         ].reset_index(drop=True)
+        if underlying_name.upper() == "SENSEX" and not underlying_candles.empty and "close" in underlying_candles.columns:
+            med_close = float(pd.to_numeric(underlying_candles["close"], errors="coerce").median() or 0.0)
+            if med_close < 40000.0:
+                underlying_candles = pd.DataFrame()
 
     underlying_ltp = float(oi_status.get("ltp") or 0.0)
     if underlying_ltp <= 0.0 and underlying_candles is not None and not underlying_candles.empty:
         underlying_ltp = float(underlying_candles.iloc[-1]["close"])
     if underlying_ltp <= 0.0:
-        q_und = gw.get_ltp(underlying_name)
+        q_und = data_gw.get_ltp(underlying_name)
         if q_und and float(q_und) > 0:
             underlying_ltp = float(q_und)
 
-    # Step 4: After finding Active Instrument is valid (or in active trade), fetch live candles from Kotak & display Active Instrument chart
+    # Step 4: After finding Active Instrument is valid (or in active trade), fetch live candles & display Active Instrument chart
     if active_instrument:
         opt_candles_df = _oir_mod.get_or_fetch_active_option_candles(
             contract_symbol=active_instrument,
             underlying_candles=underlying_candles,
-            gateway=gw,
+            gateway=data_gw,
             timeframe_minutes=timeframe_m,
             start_date=today,
             end_date=today,
@@ -1417,7 +1443,7 @@ def render_live_trade_module():
         has_real_opt_candles = opt_candles_df is not None and not opt_candles_df.empty
         candles_df = opt_candles_df if has_real_opt_candles else underlying_candles
 
-        opt_quote = gw.get_ltp(active_instrument, active_inst_key)
+        opt_quote = data_gw.get_ltp(active_instrument, active_inst_key)
         if opt_quote and float(opt_quote) > 0:
             live_ltp = float(opt_quote)
         elif has_real_opt_candles:
@@ -1457,7 +1483,9 @@ def render_live_trade_module():
         ].reset_index(drop=True)
 
     # Display Live Ticker & Order Book metrics
-    quote_ohlc = gw.get_quote_ohlc(active_instrument, active_inst_key) if (active_instrument and hasattr(gw, "get_quote_ohlc")) else {}
+    quote_target_sym = active_instrument or underlying_name
+    quote_target_key = active_inst_key if active_instrument else inst_cfg.get("instrument_key", "")
+    quote_ohlc = data_gw.get_quote_ohlc(quote_target_sym, quote_target_key) if (quote_target_sym and hasattr(data_gw, "get_quote_ohlc")) else {}
     q_high = float(quote_ohlc.get("high") or 0.0)
     q_low = float(quote_ohlc.get("low") or 0.0)
 

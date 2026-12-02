@@ -22,6 +22,18 @@ WEEKDAY_ADJUSTMENTS = {
     "Expiry": -100,
 }
 
+# SENSEX has weekly Thursday expiry and 100-point strike intervals (BSE BFO).
+# Adjustments are aligned to 100-point multiples and days-to-Thursday-expiry:
+# Fri (+300), Mon (+200), Tue (+100), Wed (0 = ATM day before expiry), Thu/Expiry (-100 = ITM).
+SENSEX_WEEKDAY_ADJUSTMENTS = {
+    "Friday": 300,
+    "Monday": 200,
+    "Tuesday": 100,
+    "Wednesday": 0,
+    "Thursday": -100,
+    "Expiry": -100,
+}
+
 
 def is_nifty_expiry_day(
     check_date: Union[date, datetime, str],
@@ -84,8 +96,9 @@ def is_nifty_expiry_day(
     except Exception:
         pass
 
-    # 4. Standard Tuesday weekly expiry (if not a holiday)
-    if check_date.weekday() == 1:
+    # 4. Standard weekly expiry (Thursday for SENSEX, Tuesday for NIFTY/FINNIFTY) if not a holiday
+    target_exp_weekday = 3 if und == "SENSEX" else 1
+    if check_date.weekday() == target_exp_weekday:
         try:
             from app.data.instrument_loader import NSE_HOLIDAYS_2026
             if check_date.strftime("%Y-%m-%d") not in NSE_HOLIDAYS_2026 and check_date not in NSE_HOLIDAYS_2026:
@@ -131,7 +144,7 @@ def calculate_oipulse_strike_and_type(
 
     # Step 1: Calculate lower bound
     und = underlying.strip().upper()
-    step = 100 if und == "BANKNIFTY" else (25 if und == "MIDCPNIFTY" else 50)
+    step = 100 if und in ("BANKNIFTY", "SENSEX") else (25 if und == "MIDCPNIFTY" else 50)
     previous_bound = ((int(float(ltp)) - 1) // step) * step + 1
 
     # Step 2 & 3: Determine optionTypeResult
@@ -143,19 +156,23 @@ def calculate_oipulse_strike_and_type(
         option_type = "No Signal"
 
     # Step 4: Determine adjustment based on Expiry Day or Weekday
-    if is_expiry or day_clean in ("Expiry", "Tuesday"):
+    adj_table = SENSEX_WEEKDAY_ADJUSTMENTS if und == "SENSEX" else WEEKDAY_ADJUSTMENTS
+    default_exp_day = "Thursday" if und == "SENSEX" else "Tuesday"
+    if is_expiry or day_clean in ("Expiry", default_exp_day):
         adjustment = -100
-    elif day_clean in WEEKDAY_ADJUSTMENTS:
-        adjustment = WEEKDAY_ADJUSTMENTS[day_clean]
+    elif day_clean in adj_table:
+        adjustment = adj_table[day_clean]
     else:
         logger.debug("Day '%s' not in Monday-Friday adjustments", current_day)
         return None, "No Signal"
 
-    # Step 5: Calculate strike
+    # Step 5: Calculate strike and ensure valid strike step multiple (e.g. 100 for SENSEX/BANKNIFTY)
     if option_type == "CE":
-        strike = int(previous_bound + adjustment - 1)
+        raw_strike = int(previous_bound + adjustment - 1)
+        strike = int(round(raw_strike / step) * step) if (raw_strike % step != 0) else raw_strike
     elif option_type == "PE":
-        strike = int(previous_bound - adjustment - 1)
+        raw_strike = int(previous_bound - adjustment - 1)
+        strike = int(round(raw_strike / step) * step) if (raw_strike % step != 0) else raw_strike
     else:
         strike = None
 
@@ -220,15 +237,13 @@ def resolve_nearest_expiry_date(
             else:
                 return best_dt, parse_expiry_info(best_str)
 
-    # 2. Weekly Tuesday expiry calculation:
-    # Every week Tuesday (weekday 1) is expiry day.
-    # Mon(0), Tue(1) -> this week Tuesday (days_ahead = 1 - weekday)
-    # Wed(2), Thu(3), Fri(4), Sat(5), Sun(6) -> next week Tuesday (days_ahead = 8 - weekday)
+    # 2. Weekly expiry calculation (Thursday for SENSEX, Tuesday for NIFTY/FINNIFTY):
     weekday = candle_date.weekday()
-    if weekday <= 1:
-        days_ahead = 1 - weekday
+    target_exp_weekday = 3 if str(underlying).strip().upper() == "SENSEX" else 1
+    if weekday <= target_exp_weekday:
+        days_ahead = target_exp_weekday - weekday
     else:
-        days_ahead = 8 - weekday
+        days_ahead = 7 + target_exp_weekday - weekday
 
     exp_dt = candle_date + timedelta(days=days_ahead)
 
@@ -244,6 +259,64 @@ def resolve_nearest_expiry_date(
 
     exp_str = exp_dt.strftime("%d-%b-%Y").upper()
     return exp_dt, parse_expiry_info(exp_str)
+
+
+def get_sensex_atm_strike(spot_price: float) -> int:
+    """Calculates ATM strike for SENSEX using 100 strike interval."""
+    if not spot_price or spot_price <= 0:
+        return 80000
+    return int(round(float(spot_price) / 100.0) * 100)
+
+
+def fetch_sensex_rolling_expiries(candle_date: Optional[Union[date, datetime]] = None, count: int = 6) -> List[str]:
+    """Generates rolling weekly Thursday expiries for SENSEX."""
+    if not candle_date:
+        candle_date = date.today()
+    elif isinstance(candle_date, datetime):
+        candle_date = candle_date.date()
+
+    thursdays = []
+    curr = candle_date
+    while len(thursdays) < count:
+        days_to_thu = (3 - curr.weekday()) % 7
+        thu = curr + timedelta(days=days_to_thu)
+        try:
+            from app.data.instrument_loader import NSE_HOLIDAYS_2026
+            if thu.strftime("%Y-%m-%d") in NSE_HOLIDAYS_2026 or thu in NSE_HOLIDAYS_2026:
+                preponed = thu - timedelta(days=1)
+                if preponed >= candle_date:
+                    thu = preponed
+        except Exception:
+            pass
+        exp_str = thu.strftime("%d-%b-%Y").upper()
+        if exp_str not in thursdays:
+            thursdays.append(exp_str)
+        curr = thu + timedelta(days=1)
+    return thursdays
+
+
+def resolve_sensex_atm_contract(
+    spot_price: float,
+    option_type: str = "CE",
+    candle_date: Optional[Union[date, datetime]] = None,
+) -> Tuple[Optional[str], int, str]:
+    """
+    Constructs active SENSEX ATM option contract symbol.
+    Returns (contract_symbol, strike, expiry_display), e.g. ("SENSEX26D0379800CE", 79800, "03-DEC-2026").
+    """
+    if not candle_date:
+        candle_date = date.today()
+    elif isinstance(candle_date, datetime):
+        candle_date = candle_date.date()
+
+    strike = get_sensex_atm_strike(spot_price)
+    opt = str(option_type).strip().upper()
+    if opt not in ("CE", "PE"):
+        opt = "CE"
+
+    exp_dt, (exp_display, exp_code) = resolve_nearest_expiry_date(candle_date, underlying="SENSEX")
+    symbol = f"SENSEX{exp_code}{strike}{opt}"
+    return symbol, strike, exp_display
 
 
 def validate_oipulse_contract_symbol(
@@ -269,19 +342,25 @@ def validate_oipulse_contract_symbol(
     if not (sym.endswith("CE") or sym.endswith("PE")):
         return False, f"Symbol '{sym}' must end with 'CE' or 'PE'"
 
-    rem = sym[len(und):-2]  # e.g., '26S0124000' or '26SEP22900'
+    rem = sym[len(und):-2]  # e.g., '26S0124000', '26D0383600', or '26SEP22900'
 
-    match = re.search(r"(\d{4,6})$", rem)
-    if not match:
-        return False, f"Unable to extract strike price from symbol '{sym}'"
+    # Standard compact NSE/BSE expiry code is 5 characters (e.g. 26OCT, 26S01, 26D03).
+    # Parse expiry prefix first so weekly day digits (like '03' in '26D03') are never merged into strike!
+    if len(rem) > 5 and rem[:5].isalnum() and rem[5:].isdigit():
+        expiry_code = rem[:5]
+        strike_str = rem[5:]
+    else:
+        match = re.search(r"(\d{4,6})$", rem)
+        if not match:
+            return False, f"Unable to extract strike price from symbol '{sym}'"
+        strike_str = match.group(1)
+        expiry_code = rem[:-len(strike_str)]
 
-    strike_str = match.group(1)
     strike = int(strike_str)
-    step = 100 if und == "BANKNIFTY" else (25 if und == "MIDCPNIFTY" else 50)
-    if strike % step != 0:
+    step = 100 if und in ("BANKNIFTY", "SENSEX") else (25 if und == "MIDCPNIFTY" else 50)
+    if strike <= 0 or strike % step != 0:
         return False, f"Strike {strike} is not a valid multiple of {step} for {und}"
 
-    expiry_code = rem[:-len(strike_str)]
     if len(expiry_code) < 4:
         return False, f"Invalid expiry code '{expiry_code}' in symbol '{sym}'"
 
@@ -300,7 +379,7 @@ def parse_oipulse_contract_symbol(
     und = underlying.strip().upper()
     sym = symbol.strip().upper()
     if not sym.startswith(und):
-        for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+        for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
             if sym.startswith(idx):
                 und = idx
                 break
@@ -310,7 +389,7 @@ def parse_oipulse_contract_symbol(
         return None
     opt_type = sym[-2:]
     rem = sym[len(und):-2]
-    step = 100 if und == "BANKNIFTY" else (25 if und == "MIDCPNIFTY" else 50)
+    step = 100 if und in ("BANKNIFTY", "SENSEX") else (25 if und == "MIDCPNIFTY" else 50)
 
     # Standard compact NSE expiry code is 5 characters (e.g. 26OCT, 26S01, 26O19)
     if len(rem) > 5 and rem[:5].isalnum() and rem[5:].isdigit() and (int(rem[5:]) % step == 0):
@@ -866,20 +945,47 @@ def get_live_oipulse_status(
         project_root = Path(__file__).resolve().parent.parent.parent
         db_p = project_root / db_path
 
-    row = get_latest_oipulse_row(db_p, prefer_memory=True)
+    und = underlying.strip().upper()
+    row = None
+    if und == "SENSEX":
+        sensex_cache = db_p.parent / "oipulse_sensex_live_cache.json"
+        if sensex_cache.exists():
+            try:
+                with open(sensex_cache, "r", encoding="utf-8") as sf:
+                    row = json.load(sf)
+            except Exception:
+                pass
+        if not row:
+            try:
+                conn_s = sqlite3.connect(db_p, timeout=2.0)
+                cs = conn_s.cursor()
+                cs.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='oi_strength_sensex'")
+                if cs.fetchone():
+                    cs.execute("SELECT id, Date, Time, LTP, Strength, Trigger_Time, Trigger_Count FROM oi_strength_sensex ORDER BY id DESC LIMIT 1")
+                    s_row = cs.fetchone()
+                    if s_row:
+                        row = {"id": s_row[0], "Date": s_row[1], "Time": s_row[2], "LTP": float(s_row[3]), "Strength": s_row[4], "Trigger_Time": s_row[5], "Trigger_Count": s_row[6] if len(s_row) > 6 else 1}
+                conn_s.close()
+            except Exception:
+                pass
+
+    if not row:
+        row = get_latest_oipulse_row(db_p, prefer_memory=True)
+
     if not row:
         now = datetime.now()
         day_name = now.strftime("%A")
         if day_name in ("Saturday", "Sunday"):
             day_name = "Friday"
         is_exp = is_nifty_expiry_day(now.date(), underlying=underlying)
+        default_ltp = 80000.0 if und == "SENSEX" else 22600.0
         return {
             "has_data": False,
             "trigger_no": 1,
             "trigger_time": now.strftime("%Y-%m-%d %H:%M:%S"),
             "date": now.strftime("%d-%m-%Y"),
             "time": now.strftime("%H:%M"),
-            "ltp": 22600.0,
+            "ltp": default_ltp,
             "strength_str": "0%",
             "strength_val": 0.0,
             "ce_strength": ce_strength,
@@ -893,7 +999,7 @@ def get_live_oipulse_status(
             "active_instrument": None,
             "weekday": day_name,
             "is_expiry_day": is_exp,
-            "expiry_tag": "🔥 Expiry Day (Holiday Preponed)" if (is_exp and day_name != "Tuesday") else ("🔥 Expiry Day" if is_exp else "Non-Expiry"),
+            "expiry_tag": "🔥 Expiry Day (Holiday Preponed)" if (is_exp and ((day_name != "Tuesday" and und != "SENSEX") or (day_name != "Thursday" and und == "SENSEX"))) else ("🔥 Expiry Day" if is_exp else "Non-Expiry"),
             "adjustment": -100 if is_exp else WEEKDAY_ADJUSTMENTS.get(day_name, 0),
         }
 
@@ -909,6 +1015,17 @@ def get_live_oipulse_status(
     date_str = str(row.get("Date") or "").strip()
     time_str = str(row.get("Time") or "").strip()
     ltp = float(row.get("LTP") or 0.0)
+    if und == "SENSEX" and ltp < 50000.0:
+        try:
+            from app.gateways.gateway_factory import get_gateway
+            gw_bse = get_gateway("ANGELONE")
+            spot_q = gw_bse.get_ltp("SENSEX")
+            if spot_q and float(spot_q) > 50000:
+                ltp = float(spot_q)
+            else:
+                ltp = 80000.0
+        except Exception:
+            ltp = 80000.0
     strength_str = str(row.get("Strength") or "0%").strip()
     strength_val = parse_strength_value(strength_str)
     if strength_val is None:
@@ -968,6 +1085,8 @@ def get_live_oipulse_status(
             active_inst = None
             has_active = False
 
+    adj_table = SENSEX_WEEKDAY_ADJUSTMENTS if und == "SENSEX" else WEEKDAY_ADJUSTMENTS
+    normal_exp_day = "Thursday" if und == "SENSEX" else "Tuesday"
     return {
         "has_data": True,
         "trigger_no": trigger_no,
@@ -989,7 +1108,7 @@ def get_live_oipulse_status(
         "active_instrument": active_inst,
         "weekday": current_day,
         "is_expiry_day": is_exp,
-        "expiry_tag": "🔥 Expiry Day (Holiday Preponed)" if (is_exp and current_day != "Tuesday") else ("🔥 Expiry Day" if is_exp else "Non-Expiry"),
-        "adjustment": -100 if is_exp else WEEKDAY_ADJUSTMENTS.get(current_day, 0),
+        "expiry_tag": "🔥 Expiry Day (Holiday Preponed)" if (is_exp and current_day != normal_exp_day) else ("🔥 Expiry Day" if is_exp else "Non-Expiry"),
+        "adjustment": -100 if is_exp else adj_table.get(current_day, 0),
     }
 

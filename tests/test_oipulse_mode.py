@@ -308,3 +308,49 @@ def test_resolve_oipulse_option_holiday_expiry_symbol():
     assert res_pe["expiry_code"] == "26NOV"
     assert res_pe["resolved_symbol"] == "NIFTY26NOV25500PE"
 
+
+def test_sensex_oipulse_wednesday_and_expiry_contract_validation():
+    """
+    Verifies SENSEX OIPulse Mode resolves valid 100-multiple BSE strikes across all weekdays
+    and that 5-char weekly expiry codes (e.g. 26D03) never merge day digits into strike.
+    """
+    # Wednesday 2026-12-02 (1 day before Thu expiry 03-DEC-2026): adjustment = 0 (ATM)
+    res_wed_pe = resolve_oipulse_option(
+        "SENSEX",
+        datetime(2026, 12, 2, 9, 27, 0),
+        live_ltp=83649.52,
+        live_strength=-80.0,
+        ce_strength=20.0,
+        pe_strength=-20.0,
+    )
+    assert res_wed_pe["option_type"] == "PE"
+    assert res_wed_pe["strike"] == 83600
+    assert res_wed_pe["strike"] % 100 == 0
+    assert res_wed_pe["is_valid_symbol"] is True
+    assert res_wed_pe["has_signal"] is True
+    assert res_wed_pe["resolved_symbol"] == "SENSEX26D0383600PE"
+
+    # Explicit validator check for 5-char expiry code followed by 5-digit strike
+    ok, msg = validate_oipulse_contract_symbol("SENSEX26D0383600PE", underlying="SENSEX")
+    assert ok, f"Expected valid SENSEX contract, got: {msg}"
+
+    # Invalid 50-multiple strike for SENSEX must still fail cleanly with exact strike 83250 (not 383250)
+    ok_bad, msg_bad = validate_oipulse_contract_symbol("SENSEX26D0383250PE", underlying="SENSEX")
+    assert not ok_bad
+    assert "83250" in msg_bad and "383250" not in msg_bad
+
+    # Thursday 2026-12-03 (SENSEX Expiry Day): adjustment = -100 (ITM)
+    res_thu_pe = resolve_oipulse_option(
+        "SENSEX",
+        datetime(2026, 12, 3, 10, 0, 0),
+        live_ltp=83649.52,
+        live_strength=-80.0,
+        ce_strength=20.0,
+        pe_strength=-20.0,
+    )
+    assert res_thu_pe["is_expiry_day"] is True
+    assert res_thu_pe["strike"] == 83700
+    assert res_thu_pe["is_valid_symbol"] is True
+    assert res_thu_pe["resolved_symbol"] == "SENSEX26D0383700PE"
+
+
