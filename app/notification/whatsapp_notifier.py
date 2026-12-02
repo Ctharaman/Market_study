@@ -268,6 +268,18 @@ def send_whatsapp_message(
         return {"success": True, "status": "dispatched_async", "phone": target_phone, "provider": active_provider}
 
 
+def _format_gateway_name(gateway: str) -> str:
+    """Formats gateway identifier into a clear, human-readable broker label."""
+    gw_u = str(gateway or "").strip().upper()
+    if "ANGEL" in gw_u:
+        return "Angel One SmartAPI"
+    if "KOTAK" in gw_u:
+        return "Kotak Neo Live API"
+    if "UPSTOX" in gw_u:
+        return "Upstox Pro v2"
+    return str(gateway or "LIVE BROKER").strip().upper()
+
+
 def send_trade_entry_alert(
     gateway: str,
     strategy: str,
@@ -287,7 +299,7 @@ def send_trade_entry_alert(
 ) -> None:
     """Dispatches a formatted WhatsApp alert when a live trade entry executes."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    gw_name = _format_gateway_name(gateway)
     oid_text = f"🆔 *Order ID:* `{order_id}`\n" if order_id else ""
     idx_text = f"📊 *Index LTP:* {index_ltp:,.2f}\n" if index_ltp else ""
     prod_text = f"🏷️ *Product:* {product}\n" if product else ""
@@ -335,7 +347,7 @@ def send_trade_exit_alert(
 ) -> None:
     """Dispatches a formatted WhatsApp alert when a live trade exits."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    gw_name = _format_gateway_name(gateway)
     
     pnl_emoji = "🎉 🟢" if net_pnl >= 0 else "🔻 🔴"
     pnl_sign = "+" if net_pnl >= 0 else ""
@@ -370,10 +382,11 @@ def send_emergency_square_off_alert(
 ) -> None:
     """Dispatches an emergency alert when positions are squared off."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    gw_name = _format_gateway_name(gateway)
     msg = (
         f"🚨 *EMERGENCY SQUARE OFF ALERT*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🏦 *Broker:* {gateway.upper()}\n"
+        f"🏦 *Broker:* {gw_name}\n"
         f"📈 *Strategy:* {strategy}\n"
         f"⚠️ *Status:* All open live positions closed immediately\n"
         f"📝 *Details:* {details}\n"
@@ -397,7 +410,7 @@ def send_live_trade_connected_alert(
 ) -> Dict[str, Any]:
     """Dispatches a notification when the Live Trading Terminal connects & starts live order routing."""
     now_str = connected_time or datetime.now().strftime("%H:%M:%S")
-    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    gw_name = _format_gateway_name(gateway)
 
     standby_block = ""
     if standby_from and standby_to:
@@ -434,7 +447,7 @@ def send_live_trade_disconnected_alert(
 ) -> Dict[str, Any]:
     """Dispatches a notification when the Live Trading Terminal disconnects & enters standby mode."""
     now_str = disconnected_time or datetime.now().strftime("%H:%M:%S")
-    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    gw_name = _format_gateway_name(gateway)
 
     session_block = ""
     if session_from and session_to:
@@ -467,34 +480,111 @@ def send_trade_modification_alert(
     new_target: Optional[float] = None,
     current_ltp: Optional[float] = None,
     reason: Optional[str] = None,
+    old_sl: Optional[float] = None,
+    old_target: Optional[float] = None,
+    trade_id: Optional[Any] = None,
+    entry_price: Optional[float] = None,
+    side: Optional[str] = None,
+    quantity: Optional[int] = None,
+    peak_gain_pct: Optional[float] = None,
+    order_mode: Optional[str] = None,
+    broker_synced: Optional[bool] = None,
     phone: Optional[str] = None,
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
-) -> None:
-    """Dispatches a WhatsApp alert when a live ROBO bracket order's SL or Target is dynamically modified."""
+    sync: bool = False,
+) -> Dict[str, Any]:
+    """
+    Dispatches a WhatsApp alert whenever a live trade's Stop Loss (SL) and/or Target
+    is dynamically updated (works for Angel One ROBO/OCO/CF, Kotak Neo, and Upstox).
+    """
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    gw_name = _format_gateway_name(gateway)
 
-    sl_text = f"🛑 *Modified Stop Loss:* ₹{new_sl:.2f}\n" if new_sl else ""
-    tgt_text = f"🎯 *Modified Target:* ₹{new_target:.2f}\n" if new_target else ""
-    ltp_text = f"📊 *Current LTP:* ₹{current_ltp:.2f}\n" if current_ltp else ""
+    sl_updated = new_sl is not None and (old_sl is None or abs(float(new_sl) - float(old_sl)) >= 0.01)
+    tgt_updated = new_target is not None and (old_target is None or abs(float(new_target) - float(old_target)) >= 0.01)
+
+    if order_mode and str(order_mode).upper() not in ("BO", "ROBO"):
+        if sl_updated and tgt_updated:
+            header = "⚡ *SL & TARGET UPDATED*"
+        elif sl_updated:
+            header = "🛡️ *STOP LOSS UPDATED*"
+        elif tgt_updated:
+            header = "🎯 *TARGET UPDATED*"
+        else:
+            header = "⚡ *TRADE LEVELS UPDATED*"
+    else:
+        if sl_updated and tgt_updated:
+            header = "⚡ *SL & TARGET UPDATED (ROBO BRACKET ORDER MODIFIED)*"
+        elif sl_updated:
+            header = "🛡️ *STOP LOSS UPDATED (ROBO BRACKET ORDER MODIFIED)*"
+        elif tgt_updated:
+            header = "🎯 *TARGET UPDATED (ROBO BRACKET ORDER MODIFIED)*"
+        else:
+            header = "⚡ *ROBO BRACKET ORDER MODIFIED*"
+
+    trade_id_text = f"🆔 *Trade:* #{trade_id}\n" if trade_id is not None else ""
+    side_qty_bits = []
+    if side:
+        side_qty_bits.append(str(side).upper())
+    if quantity:
+        side_qty_bits.append(f"{int(quantity)} qty")
+    pos_suffix = f" ({' • '.join(side_qty_bits)})" if side_qty_bits else ""
+    entry_text = f"💵 *Entry Price:* ₹{float(entry_price):.2f}\n" if entry_price and float(entry_price) > 0 else ""
+
+    def _pct_tag(val: float) -> str:
+        if entry_price and float(entry_price) > 0:
+            ep = float(entry_price)
+            s_u = str(side or "LONG").upper()
+            pct = ((val - ep) / ep * 100.0) if s_u in ("LONG", "BUY") else ((ep - val) / ep * 100.0)
+            sign = "+" if pct >= 0 else ""
+            return f" ({sign}{pct:.1f}%)"
+        return ""
+
+    if new_sl is not None:
+        if old_sl is not None and abs(float(new_sl) - float(old_sl)) >= 0.01:
+            sl_text = f"🛑 *Modified Stop Loss:* ₹{float(old_sl):.2f} ➔ ₹{float(new_sl):.2f}{_pct_tag(float(new_sl))}\n"
+        else:
+            sl_text = f"🛑 *Modified Stop Loss:* ₹{float(new_sl):.2f}{_pct_tag(float(new_sl))}\n"
+    else:
+        sl_text = ""
+
+    if new_target is not None:
+        if old_target is not None and abs(float(new_target) - float(old_target)) >= 0.01:
+            tgt_text = f"🎯 *Modified Target:* ₹{float(old_target):.2f} ➔ ₹{float(new_target):.2f}{_pct_tag(float(new_target))}\n"
+        else:
+            tgt_text = f"🎯 *Modified Target:* ₹{float(new_target):.2f}{_pct_tag(float(new_target))}\n"
+    else:
+        tgt_text = ""
+
+    ltp_text = f"📊 *Current LTP:* ₹{float(current_ltp):.2f}\n" if current_ltp else ""
+    peak_text = f"📈 *Peak Gain:* +{float(peak_gain_pct):.1f}%\n" if peak_gain_pct is not None and float(peak_gain_pct) > 0 else ""
     reason_text = f"🏆 *Trigger:* {reason}\n" if reason else ""
+    sync_text = ""
+    if broker_synced is True:
+        sync_text = "✅ *Broker Order:* Synced\n"
+    elif broker_synced is False:
+        sync_text = "⚠️ *Broker Order:* Local level updated (broker sync pending)\n"
 
     msg = (
-        f"⚡ *ROBO BRACKET ORDER MODIFIED*\n"
+        f"{header}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name}\n"
         f"📈 *Strategy:* {strategy}\n"
-        f"🎯 *Symbol:* {symbol}\n"
+        f"{trade_id_text}"
+        f"🎯 *Symbol:* {symbol}{pos_suffix}\n"
+        f"{entry_text}"
         f"{sl_text}"
         f"{tgt_text}"
         f"{ltp_text}"
+        f"{peak_text}"
         f"{reason_text}"
+        f"{sync_text}"
         f"⏰ *Time:* {now_str} IST\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=False)
+    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
 
 
 def send_active_trade_periodic_update(
@@ -520,7 +610,7 @@ def send_active_trade_periodic_update(
     """
     now_dt = datetime.now()
     now_str = now_dt.strftime("%H:%M:%S")
-    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    gw_name = _format_gateway_name(gateway)
 
     side_u = str(side).upper()
     side_emoji = "🟢" if side_u in ("LONG", "BUY") else "🔴"
@@ -583,7 +673,7 @@ def send_standby_summary_alert(
     sync: bool = True,
 ) -> Dict[str, Any]:
     """Sends an on-demand summary of the engine standby mode interval."""
-    gw_name = "Angel One SmartAPI" if "ANGEL" in str(gateway).upper() else str(gateway).upper()
+    gw_name = _format_gateway_name(gateway)
     msg = (
         f"💤 *LIVE TERMINAL STANDBY REPORT*\n"
         f"━━━━━━━━━━━━━━━━━━\n"

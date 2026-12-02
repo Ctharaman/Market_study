@@ -8,6 +8,12 @@ from app.config.cost_config import CostConfig
 from app.database.live_database import get_live_db
 from app.execution.streaming_strategy_engine import StreamingSignal, StreamingStrategyEngine
 from app.gateways.base_gateway import BaseBrokerGateway
+from app.notification.whatsapp_notifier import (
+    send_emergency_square_off_alert,
+    send_trade_entry_alert,
+    send_trade_exit_alert,
+    send_trade_modification_alert,
+)
 from app.strategy.strategy_store import get_strategy
 
 logger = logging.getLogger(__name__)
@@ -232,6 +238,22 @@ class LiveTradeEngine:
         })
 
         self._log("INFO", f"Triggered {side} {qty} qty at Market. Fill: ₹{fill_price:.2f} @ {fill_time} | SL: {sl_price} | TP: {tp_price}")
+        try:
+            send_trade_entry_alert(
+                gateway=self.gateway.gateway_name,
+                strategy=self.strategy_name,
+                symbol=self.symbol,
+                side=side,
+                quantity=qty,
+                entry_price=fill_price,
+                stop_loss=sl_price,
+                target=tp_price,
+                score=signal.score,
+                order_id=order.order_id,
+                product=getattr(self.gateway, "default_product", None),
+            )
+        except Exception as wa_err:
+            logger.debug("WhatsApp entry alert note (%s): %s", self.gateway.gateway_name, wa_err)
 
     def _evaluate_exits(self, candle: pd.Series, close_p: float, high_p: float, low_p: float, now_time: time, sq_t: time) -> None:
         pos = self.open_position
@@ -252,6 +274,10 @@ class LiveTradeEngine:
             exit_reason = "SQUARE_OFF"
 
         # B. Check Stop Loss & Target
+        prev_sl_p = sl_p
+        prev_tp_p = tp_p
+        mod_reason = None
+        peak_gain_pct = 0.0
         if not exit_triggered:
             if side == "LONG":
                 pos["peak_price"] = max(pos.get("peak_price", entry_p), high_p)
@@ -271,18 +297,43 @@ class LiveTradeEngine:
                         pos["stop_loss"] = trailed_sl
                         sl_p = trailed_sl
                         pos["trailing_active"] = True
+                    mod_reason = f"Milestone +{25 + n * 15}% Profit (Target ➔ +{new_tgt_pct:.0f}%, SL ➔ +{new_sl_pct:.0f}%)"
                 elif gain_val >= 15.0:
                     trailed_5pct = round(entry_p * 1.05, 2)
                     if trailed_5pct > sl_p:
                         pos["stop_loss"] = trailed_5pct
                         sl_p = trailed_5pct
                         pos["trailing_active"] = True
+                        mod_reason = "Milestone +15% Profit (SL Trailed to Lock +5%)"
                 elif gain_val >= 10.0:
                     trailed_0pct = round(entry_p * 1.0, 2)
                     if trailed_0pct > sl_p:
                         pos["stop_loss"] = trailed_0pct
                         sl_p = trailed_0pct
                         pos["trailing_active"] = True
+                        mod_reason = "Milestone +10% Profit (SL Trailed to Breakeven 0%)"
+
+                if abs(sl_p - prev_sl_p) >= 0.05 or abs(tp_p - prev_tp_p) >= 0.05:
+                    try:
+                        send_trade_modification_alert(
+                            gateway=self.gateway.gateway_name,
+                            strategy=self.strategy_name,
+                            symbol=self.symbol,
+                            new_sl=sl_p if abs(sl_p - prev_sl_p) >= 0.05 else None,
+                            new_target=tp_p if abs(tp_p - prev_tp_p) >= 0.05 else None,
+                            old_sl=prev_sl_p if abs(sl_p - prev_sl_p) >= 0.05 else None,
+                            old_target=prev_tp_p if abs(tp_p - prev_tp_p) >= 0.05 else None,
+                            current_ltp=close_p,
+                            reason=mod_reason or "Dynamic SL / Target Update",
+                            trade_id=pos.get("trade_id"),
+                            entry_price=entry_p,
+                            side=side,
+                            quantity=qty,
+                            peak_gain_pct=round(peak_gain_pct, 2),
+                            order_mode=getattr(self.gateway, "default_product", "NRML"),
+                        )
+                    except Exception as wa_err:
+                        logger.debug("WhatsApp SL/Target alert note (%s): %s", self.gateway.gateway_name, wa_err)
 
                 if low_p <= sl_p:
                     exit_triggered = True
@@ -291,7 +342,29 @@ class LiveTradeEngine:
                 elif high_p >= tp_p:
                     if self.trailing_sl_enabled and self.trail_beyond_target:
                         pos["target_reached"] = True
-                        pos["stop_loss"] = max(pos["stop_loss"], round(high_p * (1.0 - 0.01), 2))
+                        new_runner_sl = max(pos["stop_loss"], round(high_p * (1.0 - 0.01), 2))
+                        if abs(new_runner_sl - pos["stop_loss"]) >= 0.05:
+                            old_r_sl = pos["stop_loss"]
+                            pos["stop_loss"] = new_runner_sl
+                            sl_p = new_runner_sl
+                            try:
+                                send_trade_modification_alert(
+                                    gateway=self.gateway.gateway_name,
+                                    strategy=self.strategy_name,
+                                    symbol=self.symbol,
+                                    new_sl=new_runner_sl,
+                                    old_sl=old_r_sl,
+                                    current_ltp=close_p,
+                                    reason="Runner Trailing SL Beyond Target",
+                                    trade_id=pos.get("trade_id"),
+                                    entry_price=entry_p,
+                                    side=side,
+                                    quantity=qty,
+                                    peak_gain_pct=round(peak_gain_pct, 2),
+                                    order_mode=getattr(self.gateway, "default_product", "NRML"),
+                                )
+                            except Exception:
+                                pass
                     else:
                         exit_triggered = True
                         exit_price = tp_p
@@ -314,18 +387,43 @@ class LiveTradeEngine:
                         pos["stop_loss"] = trailed_sl
                         sl_p = trailed_sl
                         pos["trailing_active"] = True
+                    mod_reason = f"Milestone +{25 + n * 15}% Profit (Target ➔ +{new_tgt_pct:.0f}%, SL ➔ +{new_sl_pct:.0f}%)"
                 elif gain_val >= 15.0:
                     trailed_5pct = round(entry_p * 0.95, 2)
                     if trailed_5pct < sl_p:
                         pos["stop_loss"] = trailed_5pct
                         sl_p = trailed_5pct
                         pos["trailing_active"] = True
+                        mod_reason = "Milestone +15% Profit (SL Trailed to Lock +5%)"
                 elif gain_val >= 10.0:
                     trailed_0pct = round(entry_p * 1.0, 2)
                     if trailed_0pct < sl_p:
                         pos["stop_loss"] = trailed_0pct
                         sl_p = trailed_0pct
                         pos["trailing_active"] = True
+                        mod_reason = "Milestone +10% Profit (SL Trailed to Breakeven 0%)"
+
+                if abs(sl_p - prev_sl_p) >= 0.05 or abs(tp_p - prev_tp_p) >= 0.05:
+                    try:
+                        send_trade_modification_alert(
+                            gateway=self.gateway.gateway_name,
+                            strategy=self.strategy_name,
+                            symbol=self.symbol,
+                            new_sl=sl_p if abs(sl_p - prev_sl_p) >= 0.05 else None,
+                            new_target=tp_p if abs(tp_p - prev_tp_p) >= 0.05 else None,
+                            old_sl=prev_sl_p if abs(sl_p - prev_sl_p) >= 0.05 else None,
+                            old_target=prev_tp_p if abs(tp_p - prev_tp_p) >= 0.05 else None,
+                            current_ltp=close_p,
+                            reason=mod_reason or "Dynamic SL / Target Update",
+                            trade_id=pos.get("trade_id"),
+                            entry_price=entry_p,
+                            side=side,
+                            quantity=qty,
+                            peak_gain_pct=round(peak_gain_pct, 2),
+                            order_mode=getattr(self.gateway, "default_product", "NRML"),
+                        )
+                    except Exception as wa_err:
+                        logger.debug("WhatsApp SL/Target alert note (%s): %s", self.gateway.gateway_name, wa_err)
 
                 if high_p >= sl_p:
                     exit_triggered = True
@@ -334,7 +432,29 @@ class LiveTradeEngine:
                 elif low_p <= tp_p:
                     if self.trailing_sl_enabled and self.trail_beyond_target:
                         pos["target_reached"] = True
-                        pos["stop_loss"] = min(pos["stop_loss"], round(low_p * (1.0 + 0.01), 2))
+                        new_runner_sl = min(pos["stop_loss"], round(low_p * (1.0 + 0.01), 2))
+                        if abs(new_runner_sl - pos["stop_loss"]) >= 0.05:
+                            old_r_sl = pos["stop_loss"]
+                            pos["stop_loss"] = new_runner_sl
+                            sl_p = new_runner_sl
+                            try:
+                                send_trade_modification_alert(
+                                    gateway=self.gateway.gateway_name,
+                                    strategy=self.strategy_name,
+                                    symbol=self.symbol,
+                                    new_sl=new_runner_sl,
+                                    old_sl=old_r_sl,
+                                    current_ltp=close_p,
+                                    reason="Runner Trailing SL Beyond Target",
+                                    trade_id=pos.get("trade_id"),
+                                    entry_price=entry_p,
+                                    side=side,
+                                    quantity=qty,
+                                    peak_gain_pct=round(peak_gain_pct, 2),
+                                    order_mode=getattr(self.gateway, "default_product", "NRML"),
+                                )
+                            except Exception:
+                                pass
                     else:
                         exit_triggered = True
                         exit_price = tp_p
@@ -400,6 +520,21 @@ class LiveTradeEngine:
             })
 
             self._log("INFO", f"Closed {side} trade ({exit_reason}) at ₹{fill_exit_p:.2f} | Net P&L: ₹{net_pnl:+,.2f}")
+            try:
+                send_trade_exit_alert(
+                    gateway=self.gateway.gateway_name,
+                    strategy=self.strategy_name,
+                    symbol=self.symbol,
+                    side=side,
+                    quantity=qty,
+                    entry_price=entry_p,
+                    exit_price=fill_exit_p,
+                    net_pnl=net_pnl,
+                    exit_reason=exit_reason,
+                    peak_gain_pct=round(peak_gain_pct, 2),
+                )
+            except Exception as wa_err:
+                logger.debug("WhatsApp exit alert note (%s): %s", self.gateway.gateway_name, wa_err)
             self.open_position = None
             self.db.update_session_status(self.session_id, "ACTIVE", self.total_trades, self.daily_pnl)
 
@@ -448,6 +583,14 @@ class LiveTradeEngine:
             })
             self.open_position = None
             self._log("CRITICAL", f"EMERGENCY KILL SWITCH: Position squared off at ₹{exit_p:.2f}")
+            try:
+                send_emergency_square_off_alert(
+                    gateway=self.gateway.gateway_name,
+                    strategy=self.strategy_name,
+                    details=f"Kill switch closed {side} {qty} {self.symbol} @ ₹{exit_p:.2f} (Net P&L: ₹{net_pnl:+,.2f})",
+                )
+            except Exception as wa_err:
+                logger.debug("WhatsApp emergency alert note (%s): %s", self.gateway.gateway_name, wa_err)
 
         self.is_active = False
         self.db.update_session_status(self.session_id, "EMERGENCY_HALT", self.total_trades, self.daily_pnl)

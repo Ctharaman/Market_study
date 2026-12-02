@@ -280,7 +280,10 @@ def test_angel_gateway_live_order_routing():
 def test_angel_regular_order_with_sl_target_workflow():
     from app.gateways.angel_gateway import AngelOneGateway
     gw = AngelOneGateway()
+    gw.copy_enabled = False
     mock_api = MagicMock()
+    # Force fallback to individual SL/Target orders for this 3-order workflow test
+    mock_api.gttCreateRule.return_value = None
     # Mock orderid returning sequentially
     mock_api.placeOrder.side_effect = [
         {"status": True, "data": {"orderid": "261125_ENTRY_01"}},
@@ -385,6 +388,7 @@ def test_angel_modify_order_trailing_sl_and_target():
 def test_angel_single_robo_bracket_order():
     from app.gateways.angel_gateway import AngelOneGateway
     gw = AngelOneGateway()
+    gw.copy_enabled = False
     mock_api = MagicMock()
     mock_api.placeOrder.return_value = {"status": True, "data": {"orderid": "261125_ROBO_SINGLE_01"}}
     gw._smart_api = mock_api
@@ -423,6 +427,7 @@ def test_angel_single_robo_bracket_order():
 def test_angel_robo_order_modification():
     from app.gateways.angel_gateway import AngelOneGateway
     gw = AngelOneGateway()
+    gw.copy_enabled = False
     mock_api = MagicMock()
     mock_api.modifyOrder.return_value = {"status": True, "message": "SUCCESS"}
     mock_api.orderBook.return_value = {
@@ -489,6 +494,55 @@ def test_angel_robo_order_modification():
     assert params_tgt["ordertype"] == "LIMIT"
     assert params_tgt["producttype"] == "BO"
     assert float(params_tgt["price"]) == 160.0
+
+
+def test_angel_child_copy_trading_rejects_ag7002_and_copies_bo():
+    from app.gateways.angel_gateway import AngelOneGateway
+    gw = AngelOneGateway()
+    gw.copy_enabled = True
+    gw.live_order_routing = True
+    gw.is_connected = MagicMock(return_value=True)
+    gw.ensure_authenticated = MagicMock(return_value=True)
+    gw.is_child_connected = MagicMock(return_value=True)
+
+    master_api = MagicMock()
+    master_api.placeOrder.return_value = {"status": True, "data": {"orderid": "M_ROBO_01"}}
+    child_api = MagicMock()
+    gw._smart_api = master_api
+    gw._child_smart_api = child_api
+
+    # 1. Child AG7002 rejection must return None, store _last_child_error, and NOT create OCO
+    child_api.placeOrder.return_value = {
+        "success": False,
+        "message": "49.206.98.86 is not a registered IP, please check your registered IP.",
+        "errorCode": "AG7002",
+        "data": "",
+    }
+    child_ord = gw.place_child_market_order("NIFTY01DEC2626000PE", "BUY", 65, product="BO")
+    assert child_ord is None
+    assert "AG7002" in (gw._last_child_error or "")
+    # Verify BO mapped to CARRYFORWARD for NORMAL market order
+    c_params = child_api.placeOrder.call_args[0][0]
+    assert c_params["producttype"] == "CARRYFORWARD"
+
+    # 2. BO (ROBO) mode must mirror to Child Account 2 when child accepts order
+    child_api.placeOrder.return_value = {"status": True, "data": {"orderid": "C_ROBO_01"}}
+    res_bo = gw.place_regular_order_with_sl_target(
+        symbol="NIFTY01DEC2626000PE",
+        side="BUY",
+        quantity=65,
+        stoploss_price=95.0,
+        target_price=130.0,
+        reference_price=100.0,
+        product="BO",
+    )
+    assert res_bo["status"] == "SUCCESS"
+    assert res_bo["child_robo_order_id"] == "ANGEL-CHILD-LIVE-ROBO-C_ROBO_01"
+    assert res_bo["child_quantity"] == 65
+    assert res_bo["child_error"] is None
+    bo_child_params = child_api.placeOrder.call_args[0][0]
+    assert bo_child_params["variety"] == "ROBO"
+    assert bo_child_params["producttype"] == "BO"
 
 
 
