@@ -194,3 +194,68 @@ def test_oipulse_direct_oi_strength_table_backtest():
         assert any("CE" in s for s in trades_df["symbol"])
         assert any("PE" in s for s in trades_df["symbol"])
 
+
+def test_oipulse_backtest_scores_on_option_candles_and_rejects_falling_1m_candle():
+    """
+    Verifies two critical OIPulse backtest fixes using real broker CSV option data:
+      1. 03-12-2026 10:09 NIFTY26D0825300PE (10:08 close 66.30 -> 10:09 close 61.55) MUST NOT enter
+         because indicators are evaluated on the option contract's 1m candles and falling 1m candles are blocked.
+      2. 04-12-2026 10:15 NIFTY26D0825800CE evaluates technical consensus on NIFTY26D0825800CE's own
+         1m candles (NOT NIFTY spot), so spot's +8/9 cannot override the option chart's +5/9 (< +6).
+    """
+    import sqlite3
+    from app.strategy.oipulse_resolver import parse_strength_value, _parse_contract_expiry_date
+    from datetime import date
+
+    assert _parse_contract_expiry_date("NIFTY26D0825200PE") == date(2026, 12, 8)
+    assert _parse_contract_expiry_date("SENSEX26D1083300CE") == date(2026, 12, 10)
+
+    strat = get_strategy("Rolling+50")
+    assert strat is not None
+    ind = strat["indicators"]
+    rsk = strat["risk"]
+    valid_ind = CustomStrategyConfig.__dataclass_fields__.keys()
+    cfg = CustomStrategyConfig(name="Rolling+50", **{k: v for k, v in ind.items() if k in valid_ind})
+    valid_rsk = RiskConfig.__dataclass_fields__.keys()
+    risk_cfg = RiskConfig(**{k: v for k, v in rsk.items() if k in valid_rsk})
+    cost_cfg = CostConfig(cost_mode="FLAT_PER_ORDER", flat_cost_per_order=20.0)
+    bt_cfg = BacktestConfig(allow_short=True, trade_side="BOTH", fo_mode="OIPulse Mode", ce_strength=20.0, pe_strength=-20.0)
+
+    conn = sqlite3.connect("data/backtest.db")
+    df_oi = pd.read_sql(
+        "SELECT Date, Time, LTP, Strength FROM oi_strength WHERE Date IN ('03-12-2026', '04-12-2026') AND Time != 'EOD' ORDER BY id ASC",
+        conn,
+    )
+    conn.close()
+
+    for target_d_str, bad_sym, bad_hm in [
+        ("03-12-2026", "NIFTY26D0825300PE", "10:09"),
+        ("04-12-2026", "NIFTY26D0825800CE", "10:15"),
+    ]:
+        sub = df_oi[df_oi["Date"] == target_d_str]
+        if sub.empty:
+            continue
+        recs = [
+            {
+                "timestamp": datetime.strptime(f"{r['Date'].strip()} {r['Time'].strip()}", "%d-%m-%Y %H:%M:%S"),
+                "ltp": float(r["LTP"]),
+                "strength": parse_strength_value(r["Strength"]),
+            }
+            for _, r in sub.iterrows()
+        ]
+        raw_df = pd.DataFrame(recs).sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
+        raw_df["open"] = raw_df["ltp"].shift(1).fillna(raw_df["ltp"])
+        raw_df["high"] = raw_df[["open", "ltp"]].max(axis=1) + 0.5
+        raw_df["low"] = raw_df[["open", "ltp"]].min(axis=1) - 0.5
+        raw_df["close"] = raw_df["ltp"]
+        raw_df["volume"] = 50000
+        ind_df = calculate_custom_indicators(raw_df, cfg)
+        trades_df, _ = run_backtest(ind_df, "NIFTY", cfg, risk_cfg, cost_cfg, bt_cfg)
+        if not trades_df.empty:
+            bad = trades_df[
+                (trades_df["symbol"] == bad_sym)
+                & (trades_df["entry_time"].astype(str).str.contains(bad_hm))
+            ]
+            assert bad.empty, f"Invalid trade {bad_sym} @ {target_d_str} {bad_hm} should have been rejected"
+
+

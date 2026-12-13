@@ -208,3 +208,39 @@ def get_user(username: str) -> Optional[Dict[str, Any]]:
         return dict(row) if row else None
     finally:
         conn.close()
+
+
+def auto_login_as_user(username: str = "admin") -> Optional[Dict[str, Any]]:
+    """
+    Directly authenticates a user by username for automated terminal reconnects and bookmark launches.
+    Updates last_login timestamp and returns user session dictionary.
+    """
+    init_user_db()
+    u = (username or "").strip()
+    if not u:
+        return None
+    conn = get_db_connection()
+    try:
+        cursor = conn.execute(
+            "SELECT id, username, full_name, email, role FROM users WHERE username = ?",
+            (u,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        now = datetime.now().isoformat()
+        with conn:
+            conn.execute("UPDATE users SET last_login = ? WHERE id = ?", (now, row["id"]))
+        return {
+            "id": row["id"],
+            "username": row["username"],
+            "full_name": row["full_name"] or row["username"],
+            "email": row["email"] or "",
+            "role": row["role"],
+        }
+    except Exception as e:
+        logger.exception("Failed in auto_login_as_user for '%s': %s", u, e)
+        return None
+    finally:
+        conn.close()
+

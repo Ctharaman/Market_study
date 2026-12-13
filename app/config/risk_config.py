@@ -79,6 +79,12 @@ class RiskConfig:
     # Enforced: nothing. Must be >= 1 (0 blocks every trade).
     # Suggested: 2 to 5.
 
+    max_trades_per_day: int = 10
+    # Maximum number of trades allowed per trading day. Enforced: >= 1.
+
+    max_daily_targets: int = 8
+    # Maximum number of TARGET-hit trades allowed per trading day before pausing new entries. Enforced: >= 1.
+
     # ---- Position limits ----
     max_open_positions: int = 3
     # Max simultaneous open positions.
@@ -161,8 +167,8 @@ class RiskConfig:
             raise ValueError("atr_stop_multiplier and reward_risk_ratio must be positive")
         if self.fixed_target_pct is not None and not (1 <= self.fixed_target_pct <= 50):
             raise ValueError("fixed_target_pct must be between 1 and 50")
-        if self.fixed_stoploss_pct is not None and not (1 <= self.fixed_stoploss_pct <= 10):
-            raise ValueError("fixed_stoploss_pct must be between 1 and 10")
+        if self.fixed_stoploss_pct is not None and not (1 <= self.fixed_stoploss_pct <= 25):
+            raise ValueError("fixed_stoploss_pct must be between 1 and 25")
         if self.trade_side not in ("LONG", "SHORT", "BOTH"):
             raise ValueError("trade_side must be one of 'LONG', 'SHORT', 'BOTH'")
         if self.short_lot_size is not None and self.short_lot_size < 1:
@@ -171,6 +177,10 @@ class RiskConfig:
             raise ValueError("snooze_minutes must be >= 0")
         if self.max_consecutive_losses < 1:
             raise ValueError("max_consecutive_losses must be >= 1")
+        if self.max_trades_per_day < 1:
+            raise ValueError("max_trades_per_day must be >= 1")
+        if self.max_daily_targets < 1:
+            raise ValueError("max_daily_targets must be >= 1")
         if not (0 <= self.cash_buffer_pct < 1):
             raise ValueError("cash_buffer_pct must be in [0, 1)")
 

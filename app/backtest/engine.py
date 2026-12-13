@@ -11,6 +11,7 @@ from app.config.risk_config import RiskConfig
 from app.config.strategy_config import StrategyConfig
 from app.indicators.regime import detect_regime_row
 from app.risk.risk_engine import PortfolioState, RiskEngine
+from app.risk.position_sizing import calculate_nifty_or_pct_sl_target
 from app.risk.stop_loss import calculate_fixed_pct_levels, round_to_tick
 from app.strategy.signal_engine import generate_signal
 
@@ -116,11 +117,71 @@ class Backtester:
         self.daily_pnl = 0.0
         self.daily_loss = 0.0
         self.consecutive_losses = 0
+        self.trades_today = 0
+        self.daily_targets_hit = 0
         self.current_day = None
         self.last_exit_time = None
         self.current_capital = float(getattr(risk_cfg, "capital", 100_000.0) or 100_000.0)
         self.signal_counts = Counter()
         self.rejections = Counter()
+        self._option_scored_cache = {}  # (contract_symbol, date) -> (scored_df, {ts: pos})
+
+    def _get_option_signal_row(self, contract_symbol: str, dt_val):
+        """
+        Loads & scores the real 1-minute broker/CSV option candles for `contract_symbol` on `dt_val.date()`.
+        Returns (opt_row, prev_opt_row) at `dt_val`, or (None, None) if no real option candles exist.
+        Caches indicator calculations per (contract_symbol, date) for fast backtesting.
+        """
+        if not contract_symbol or dt_val is None or not hasattr(dt_val, "date"):
+            return None, None
+        from datetime import time as _dtime
+        from app.strategy.oipulse_resolver import get_option_market_dataframe
+
+        target_d = dt_val.date()
+        cache_key = (str(contract_symbol).strip().upper(), target_d)
+        if cache_key not in self._option_scored_cache:
+            opt_df = get_option_market_dataframe(
+                contract_symbol=contract_symbol,
+                target_date=target_d,
+                timeframe_minutes=1,
+                auto_fetch_broker=True,
+            )
+            if opt_df is None or opt_df.empty:
+                self._option_scored_cache[cache_key] = (None, {})
+            else:
+                day_df = opt_df[
+                    (opt_df["timestamp"].dt.date == target_d)
+                    & (opt_df["timestamp"].dt.time >= _dtime(9, 15, 0))
+                    & (opt_df["timestamp"].dt.time <= _dtime(15, 30, 0))
+                ].sort_values("timestamp").reset_index(drop=True)
+                if day_df.empty:
+                    self._option_scored_cache[cache_key] = (None, {})
+                else:
+                    if getattr(self.strategy_cfg, "is_custom", False):
+                        from app.strategy.custom_strategy import calculate_custom_indicators
+                        scored_df = calculate_custom_indicators(day_df, self.strategy_cfg)
+                    else:
+                        from app.indicators.indicator_engine import calculate_all
+                        scored_df = calculate_all(day_df)
+                    ts_map = {}
+                    for pos, ts_item in enumerate(scored_df["timestamp"]):
+                        ts_py = ts_item.to_pydatetime() if hasattr(ts_item, "to_pydatetime") else ts_item
+                        if hasattr(ts_py, "tzinfo") and ts_py.tzinfo is not None:
+                            ts_py = ts_py.replace(tzinfo=None)
+                        ts_map[ts_py.replace(second=0, microsecond=0)] = pos
+                    self._option_scored_cache[cache_key] = (scored_df, ts_map)
+
+        scored_df, ts_map = self._option_scored_cache[cache_key]
+        if scored_df is None or not ts_map:
+            return None, None
+
+        norm_dt = dt_val.replace(tzinfo=None, second=0, microsecond=0) if getattr(dt_val, "tzinfo", None) is not None else dt_val.replace(second=0, microsecond=0)
+        pos = ts_map.get(norm_dt)
+        if pos is None:
+            return None, None
+        opt_row = scored_df.iloc[pos]
+        prev_opt_row = scored_df.iloc[pos - 1] if pos > 0 else None
+        return opt_row, prev_opt_row
 
     # ---------- main loop ----------
     def run(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -164,6 +225,8 @@ class Backtester:
         self.daily_pnl = 0.0
         self.daily_loss = 0.0
         self.consecutive_losses = 0
+        self.trades_today = 0
+        self.daily_targets_hit = 0
         self.last_exit_time = None
         self.risk.reset_for_new_day()
         self.current_day = ts.date()
@@ -227,7 +290,7 @@ class Backtester:
 
             if strength is None:
                 from app.strategy.oipulse_resolver import get_oipulse_record_from_db
-                db_ltp, db_strength = get_oipulse_record_from_db(dt_val)
+                db_ltp, db_strength = get_oipulse_record_from_db(dt_val, underlying=self.symbol)
                 strength = db_strength
                 if ltp is None:
                     ltp = db_ltp
@@ -253,28 +316,60 @@ class Backtester:
             strike = oi_res["strike"]
             exp_date = oi_res["expiry_date"]
 
-            # Calculate realistic option premium price (matches real market candle for appropriate strike if available)
-            opt_price = calculate_option_price(ltp, strike, opt_type, dt_val, exp_date, contract_symbol=resolved_contract_symbol)
+            # 2. Evaluate technical indicator consensus ON THE ACTIVE OPTION CONTRACT'S 1-MINUTE CANDLES
+            #    (matching Live Studio behavior — NOT on NIFTY spot / 3-minute stepped OI Pulse LTP).
+            opt_row, prev_opt_row = self._get_option_signal_row(resolved_contract_symbol, dt_val)
+            signal_source_row = row
 
-            # 2. Watchlist of strategy: apply technical indicators & validation gates
-            sig_obj = generate_signal(row, self.symbol, self.strategy_cfg)
-            score = sig_obj.score
+            if opt_row is not None and float(opt_row.get("close", 0.0) or 0.0) > 0:
+                opt_price = round(float(opt_row["close"]), 2)
+                sig_obj = generate_signal(opt_row, resolved_contract_symbol, self.strategy_cfg)
+                score = sig_obj.score
+                signal_source_row = opt_row
 
-            if opt_type == "CE":
-                if sig_obj.signal != "LONG":
+                # Option buying (both CE and PE) requires a bullish LONG signal on the option's own 1m chart
+                max_sc = int(getattr(self.strategy_cfg, "max_score", 1) or 1)
+                cfg_long_th = int(getattr(self.strategy_cfg, "long_threshold", 1) or 1)
+                min_opt_long_score = max(cfg_long_th, 6) if max_sc >= 6 else cfg_long_th
+
+                if sig_obj.signal != "LONG" or score < min_opt_long_score:
                     self.signal_counts["HOLD"] += 1
-                    rej_msg = "; ".join(sig_obj.reasons) if sig_obj.reasons else f"signal {sig_obj.signal} != LONG"
-                    self.rejections[f"CE: {rej_msg}"] += 1
+                    rej_msg = (
+                        f"signal {sig_obj.signal} (score {score:+d} < +{min_opt_long_score}) on {resolved_contract_symbol}"
+                    )
+                    self.rejections[f"{opt_type} Option Chart: {rej_msg}"] += 1
                     return
+
+                # Reject falling 1-minute option candles (e.g. 10:09 close <= 10:08 close)
+                if prev_opt_row is not None:
+                    prev_opt_close = float(prev_opt_row.get("close", 0.0) or 0.0)
+                    if prev_opt_close > 0 and opt_price <= prev_opt_close:
+                        self.signal_counts["HOLD"] += 1
+                        self.rejections[f"{opt_type} Option Chart: 1m close <= prev 1m close (falling candle)"] += 1
+                        return
+
                 signal_side = "LONG"
-            else:  # "PE"
-                if sig_obj.signal != "SHORT":
-                    self.signal_counts["HOLD"] += 1
-                    rej_msg = "; ".join(sig_obj.reasons) if sig_obj.reasons else f"signal {sig_obj.signal} != SHORT"
-                    self.rejections[f"PE: {rej_msg}"] += 1
-                    return
-                # Option Buying: buying a PE contract is entered as a LONG position in that option
-                signal_side = "LONG"
+            else:
+                # Fallback for already-expired historical months where real option 1m CSV/broker data is unavailable
+                opt_price = calculate_option_price(ltp, strike, opt_type, dt_val, exp_date, contract_symbol=resolved_contract_symbol)
+                sig_obj = generate_signal(row, self.symbol, self.strategy_cfg)
+                score = sig_obj.score
+
+                if opt_type == "CE":
+                    if sig_obj.signal != "LONG":
+                        self.signal_counts["HOLD"] += 1
+                        rej_msg = "; ".join(sig_obj.reasons) if sig_obj.reasons else f"signal {sig_obj.signal} != LONG"
+                        self.rejections[f"CE: {rej_msg}"] += 1
+                        return
+                    signal_side = "LONG"
+                else:  # "PE"
+                    if sig_obj.signal != "SHORT":
+                        self.signal_counts["HOLD"] += 1
+                        rej_msg = "; ".join(sig_obj.reasons) if sig_obj.reasons else f"signal {sig_obj.signal} != SHORT"
+                        self.rejections[f"PE: {rej_msg}"] += 1
+                        return
+                    # Option Buying: buying a PE contract is entered as a LONG position in that option
+                    signal_side = "LONG"
 
             self.signal_counts[signal_side] += 1
 
@@ -287,9 +382,10 @@ class Backtester:
                 return
 
             from app.strategy.signal_engine import Signal
-            ind_dict = row.to_dict() if hasattr(row, "to_dict") else dict(row)
+            ind_dict = signal_source_row.to_dict() if hasattr(signal_source_row, "to_dict") else dict(signal_source_row)
             ind_dict["option_price"] = opt_price
             ind_dict["underlying_ltp"] = ltp
+            ind_dict["scored_on_option_candles"] = bool(opt_row is not None)
 
             signal = Signal(
                 symbol=resolved_contract_symbol,
@@ -305,6 +401,7 @@ class Backtester:
             )
             opt_meta = (strike, opt_type, exp_date, opt_price)
         else:
+            signal_source_row = row
             signal = generate_signal(row, self.symbol, self.strategy_cfg)
             self.signal_counts[signal.signal] += 1
             if signal.signal == "HOLD":
@@ -328,11 +425,13 @@ class Backtester:
         state = PortfolioState(open_positions=[], daily_pnl=self.daily_pnl,
                                daily_loss=self.daily_loss,
                                consecutive_losses=self.consecutive_losses,
+                               trades_today=self.trades_today,
+                               daily_targets_hit=self.daily_targets_hit,
                                last_exit_time=self.last_exit_time,
                                current_capital=self.current_capital)
         decision = self.risk.evaluate(signal, state)
         if decision.approved:
-            regime = row.get("regime", "") or detect_regime_row(row)
+            regime = signal_source_row.get("regime", "") or detect_regime_row(signal_source_row)
             if getattr(self.bt_cfg, "execution_mode", "SIGNAL_BAR_CLOSE") == "NEXT_BAR_OPEN":
                 self.pending = (decision, signal, regime, resolved_contract_symbol, *opt_meta)
             else:
@@ -357,6 +456,17 @@ class Backtester:
                     pass
 
         is_option_sym = bool(re.search(r"(?:\d+[\s\-_]?|)(CE|PE)$", (symbol or "").upper()))
+        sym_u = (symbol or self.symbol or "").strip().upper()
+        is_sensex_sym = sym_u.startswith("SENSEX") or str(self.symbol or "").strip().upper() == "SENSEX"
+        und_name = "SENSEX" if is_sensex_sym else ("NIFTY" if (sym_u.startswith("NIFTY") or str(self.symbol or "").strip().upper() == "NIFTY") else str(self.symbol or "NIFTY").strip().upper())
+
+        # Reject cross-index spot LTP pollution (e.g. SENSEX ~83k LTP on a NIFTY trade or NIFTY ~25k LTP on a SENSEX trade)
+        if calc_idx_ltp is not None:
+            if und_name == "NIFTY" and (calc_idx_ltp > 45000.0 or calc_idx_ltp < 10000.0):
+                calc_idx_ltp = None
+            elif und_name == "SENSEX" and calc_idx_ltp < 50000.0:
+                calc_idx_ltp = None
+
         if is_option_sym:
             if calc_idx_ltp is None or calc_idx_ltp < 1000:
                 try:
@@ -367,7 +477,7 @@ class Backtester:
                     elif isinstance(ts_val, str):
                         from datetime import datetime as _dt
                         ts_val = _dt.fromisoformat(ts_val.replace("Z", "+00:00"))
-                    db_spot, _ = get_oipulse_record_from_db(ts_val)
+                    db_spot, _ = get_oipulse_record_from_db(ts_val, underlying=und_name)
                     if db_spot is not None:
                         calc_idx_ltp = float(db_spot)
                 except Exception:
@@ -386,17 +496,22 @@ class Backtester:
         fill = apply_slippage(reference, leg, self.cost_cfg.slippage_pct,
                               cfg=self.cost_cfg, quantity=decision.quantity)
 
+        active_sym = contract_symbol or self.symbol
         stop_loss = decision.stop_loss
         target = decision.target
         if getattr(self.risk.cfg, "fixed_target_pct", None) is not None and getattr(self.risk.cfg, "fixed_stoploss_pct", None) is not None:
-            stop_loss, target = calculate_fixed_pct_levels(
-                decision.side, fill,
-                float(self.risk.cfg.fixed_target_pct),
-                float(self.risk.cfg.fixed_stoploss_pct),
-                float(self.risk.cfg.tick_size)
+            stop_loss, target = calculate_nifty_or_pct_sl_target(
+                side=decision.side,
+                entry_price=fill,
+                target_pct=float(self.risk.cfg.fixed_target_pct),
+                stoploss_pct=float(self.risk.cfg.fixed_stoploss_pct),
+                symbol=active_sym,
+                underlying=self.symbol,
+                quantity=decision.quantity,
+                current_capital=self.current_capital,
+                tick_size=float(self.risk.cfg.tick_size),
             )
 
-        active_sym = contract_symbol or self.symbol
         resolved_ltp = self._resolve_index_ltp(row, active_sym)
 
         self.position = OpenTrade(
@@ -438,17 +553,22 @@ class Backtester:
         fill = apply_slippage(reference, leg, self.cost_cfg.slippage_pct,
                               cfg=self.cost_cfg, quantity=decision.quantity)
 
+        active_sym = contract_sym or self.symbol
         stop_loss = decision.stop_loss
         target = decision.target
         if getattr(self.risk.cfg, "fixed_target_pct", None) is not None and getattr(self.risk.cfg, "fixed_stoploss_pct", None) is not None:
-            stop_loss, target = calculate_fixed_pct_levels(
-                decision.side, fill,
-                float(self.risk.cfg.fixed_target_pct),
-                float(self.risk.cfg.fixed_stoploss_pct),
-                float(self.risk.cfg.tick_size)
+            stop_loss, target = calculate_nifty_or_pct_sl_target(
+                side=decision.side,
+                entry_price=fill,
+                target_pct=float(self.risk.cfg.fixed_target_pct),
+                stoploss_pct=float(self.risk.cfg.fixed_stoploss_pct),
+                symbol=active_sym,
+                underlying=self.symbol,
+                quantity=decision.quantity,
+                current_capital=self.current_capital,
+                tick_size=float(self.risk.cfg.tick_size),
             )
 
-        active_sym = contract_sym or self.symbol
         resolved_ltp = self._resolve_index_ltp(row, active_sym)
 
         self.position = OpenTrade(
@@ -679,6 +799,9 @@ class Backtester:
         if net < 0:
             self.daily_loss += abs(net)
         self.consecutive_losses = self.consecutive_losses + 1 if net < 0 else 0
+        self.trades_today += 1
+        if str(reason or "").strip().upper() == "TARGET":
+            self.daily_targets_hit += 1
         self.last_exit_time = ts
         self.position = None
         logger.info("CLOSED %s %s qty=%d in=%.2f out=%.2f %s net=%.2f",

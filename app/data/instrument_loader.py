@@ -88,6 +88,13 @@ DEFAULT_INDEX_EXPIRIES = {
         "2026-11-23",
         "2026-12-29",
     ],
+    "SENSEX": [
+        "2026-12-03",
+        "2026-12-10",
+        "2026-12-17",
+        "2026-12-24",
+        "2026-12-31",
+    ],
 }
 
 NSE_HOLIDAYS_2026 = {
@@ -114,6 +121,7 @@ INDEX_LOT_SIZES = {
     "BANKNIFTY": 15,
     "FINNIFTY": 40,
     "MIDCPNIFTY": 75,
+    "SENSEX": 20,
 }
 
 

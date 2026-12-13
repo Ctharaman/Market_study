@@ -10,6 +10,7 @@ from app.notification.whatsapp_notifier import (
     send_trade_exit_alert,
     send_trade_modification_alert,
     send_active_trade_periodic_update,
+    send_oi_rolling_option_periodic_update,
     send_emergency_square_off_alert,
     send_test_whatsapp_alert,
     send_live_trade_connected_alert,
@@ -378,4 +379,162 @@ def test_send_active_trade_periodic_update(mock_send):
     assert "20.5%" in msg
     assert "115.00" in msg
     assert "145.00" in msg
+
+
+@pytest.mark.parametrize(
+    "gateway_arg,expected_top",
+    [
+        ("ANGELONE - Seetha", "🏦 *ANGELONE - Seetha*"),
+        ("ANGELONE_SEETHA", "🏦 *ANGELONE - Seetha*"),
+        ("ANGELONE - DEVILAKSHMI", "🏦 *ANGELONE - DEVILAKSHMI*"),
+        ("ANGELONE_DEVILAKSHMI", "🏦 *ANGELONE - DEVILAKSHMI*"),
+        ("KOTAK - SEETHA", "🏦 *KOTAK - SEETHA*"),
+        ("KOTAK_SEETHA", "🏦 *KOTAK - SEETHA*"),
+    ],
+)
+@patch("app.notification.whatsapp_notifier.send_whatsapp_message")
+def test_all_whatsapp_alerts_include_broker_account_at_top(mock_send, gateway_arg, expected_top):
+    mock_send.return_value = {"success": True}
+
+    send_trade_entry_alert(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+        symbol="NIFTY26D0125800CE",
+        side="LONG",
+        quantity=65,
+        entry_price=100.0,
+        stop_loss=95.0,
+        target=130.0,
+        score=7,
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_trade_exit_alert(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+        symbol="NIFTY26D0125800CE",
+        side="LONG",
+        quantity=65,
+        entry_price=100.0,
+        exit_price=130.0,
+        net_pnl=1930.0,
+        exit_reason="TARGET",
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_trade_modification_alert(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+        symbol="NIFTY26D0125800CE",
+        new_sl=105.0,
+        old_sl=95.0,
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_active_trade_periodic_update(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+        symbol="NIFTY26D0125800CE",
+        side="LONG",
+        quantity=65,
+        entry_price=100.0,
+        current_ltp=112.0,
+        stop_loss=100.0,
+        target=130.0,
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_emergency_square_off_alert(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_live_trade_connected_alert(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_live_trade_disconnected_alert(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_standby_summary_alert(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+        standby_from="09:15:00",
+        standby_to="09:30:00",
+        duration_str="15m 00s",
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_test_whatsapp_alert(gateway=gateway_arg)
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+    send_oi_rolling_option_periodic_update(
+        gateway=gateway_arg,
+        strategy="Rolling+50",
+        underlying="NIFTY",
+        underlying_ltp=25920.0,
+        oi_strength_str="+42%",
+        ce_symbol="NIFTY26D1525900CE",
+        ce_strike=25900,
+        ce_ltp=145.5,
+        ce_signal="LONG",
+        ce_score=6,
+        pe_symbol="NIFTY26D1525900PE",
+        pe_strike=25900,
+        pe_ltp=112.25,
+        pe_signal="HOLD",
+        pe_score=-1,
+    )
+    assert mock_send.call_args[0][0].splitlines()[0] == expected_top
+
+
+@patch("app.notification.whatsapp_notifier.send_whatsapp_message")
+def test_send_oi_rolling_option_periodic_update(mock_send):
+    mock_send.return_value = {"success": True}
+    res = send_oi_rolling_option_periodic_update(
+        gateway="ANGELONE_SEETHA",
+        strategy="Rolling+50",
+        underlying="NIFTY",
+        underlying_ltp=25921.8,
+        oi_strength_str="+101%",
+        ce_symbol="NIFTY26D1525900CE",
+        ce_strike=25900,
+        ce_ltp=168.5,
+        ce_signal="LONG",
+        ce_score=7,
+        pe_symbol="NIFTY26D1525900PE",
+        pe_strike=25900,
+        pe_ltp=98.2,
+        pe_signal="SHORT",
+        pe_score=-4,
+        active_oi_symbol="NIFTY26D1525900CE",
+        active_oi_option_type="CE",
+        expiry_display="15 Dec 2026",
+        weekday_adj_label="+50 pts",
+        session_status="🟢 LIVE ACTIVE",
+        direction_mode="BOTH",
+        active_trade_symbol="NIFTY26D1525900CE",
+        interval_minutes=2,
+        phone="+919884123987",
+        sync=True,
+    )
+    assert res.get("success") is True
+    assert mock_send.called
+    msg = mock_send.call_args[0][0]
+    assert msg.splitlines()[0] == "🏦 *ANGELONE - Seetha*"
+    assert "OI ROLLING OPTION UPDATE (EVERY 2 MINS)" in msg
+    assert "NIFTY Spot:* ₹25,921.80 | *OI Strength:* +101%" in msg
+    assert "NIFTY26D1525900CE" in msg
+    assert "⚡[OPEN TRADE]" in msg
+    assert "NIFTY26D1525900PE" in msg
+    assert "LTP: ₹168.50 | Sig: LONG | Score: +7" in msg
+    assert "LTP: ₹98.20 | Sig: SHORT | Score: -4" in msg
+    assert "OI Active Instrument:* `NIFTY26D1525900CE` (CE)" in msg
+
 

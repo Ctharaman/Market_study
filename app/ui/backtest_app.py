@@ -30,6 +30,7 @@ from app.backtest.metrics import compute_metrics
 from app.backtest.runner import split_by_days, trading_days
 from app.config.cost_config import CostConfig
 from app.config.risk_config import RiskConfig
+from app.risk.position_sizing import get_default_stoploss_pct
 from app.data.historical_data import load_csv
 from app.data.instrument_loader import (
     DEFAULT_INDEX_EXPIRIES,
@@ -193,6 +194,17 @@ def render_backtest_module():
             pass
         if "indicators" in strat:
             st.session_state.indicators = dict(strat["indicators"])
+            inst_for_sl = strat.get("instrument") if isinstance(strat.get("instrument"), dict) else {}
+            is_sensex_strat = (
+                "sensex" in str(strat_name or "").lower()
+                or str(inst_for_sl.get("underlying", "")).strip().upper() == "SENSEX"
+                or "sensex" in str(inst_for_sl.get("market_segment", "")).lower()
+            )
+            default_sl_for_strat = 10 if is_sensex_strat else 5
+            if "fixed_stoploss_pct" not in st.session_state.indicators or st.session_state.indicators.get("fixed_stoploss_pct") is None:
+                st.session_state.indicators["fixed_stoploss_pct"] = (
+                    (strat.get("risk") or {}).get("fixed_stoploss_pct") or default_sl_for_strat
+                )
             for ik, wk in IND_TOGGLE_KEYS:
                 try:
                     st.session_state[wk] = st.session_state.indicators.get(ik, True)
@@ -204,6 +216,19 @@ def render_backtest_module():
                 )
             except Exception:
                 pass
+            # Sync Fixed Target, Fixed Stoploss, Trailing SL, and Snooze widget keys on strategy switch
+            for ind_k, w_k, cast_fn in (
+                ("fixed_target_pct", "sb_fixed_target_pct", int),
+                ("fixed_stoploss_pct", "sb_fixed_stoploss_pct", int),
+                ("trailing_sl_enabled", "cb_trailing_sl_enabled", bool),
+                ("trail_beyond_target", "cb_trail_beyond_target", bool),
+                ("snooze_period_str", "ti_snooze_period", str),
+            ):
+                if ind_k in st.session_state.indicators and st.session_state.indicators[ind_k] is not None:
+                    try:
+                        st.session_state[w_k] = cast_fn(st.session_state.indicators[ind_k])
+                    except Exception:
+                        pass
         if "risk" in strat:
             r = dict(strat["risk"])
             for k in ["entry_start", "entry_end", "square_off_time"]:
@@ -791,16 +816,29 @@ def render_backtest_module():
             kotak_err = None
             upstox_err = None
 
-            # 0. Primary for OIPulse Mode: directly query oi_strength table from data/backtest.db
+            # 0. Primary for OIPulse Mode: directly query index-specific OI table from data/backtest.db
+            #    SENSEX -> `oi_strength_sensex` (LTP >= 50000), NIFTY -> `oi_strength` (10000 <= LTP <= 45000)
             fo_mode_active = st.session_state.get("backtest_fo_mode", "Normal Mode") == "OIPulse Mode"
             if fo_mode_active:
                 import sqlite3
                 from app.strategy.oipulse_resolver import parse_strength_value
                 db_file = "data/backtest.db"
+                bt_sym_u = str(st.session_state.get("symbol") or "NIFTY").strip().upper()
+                is_sensex_bt = (bt_sym_u == "SENSEX") or ("SENSEX" in str(st.session_state.get("market_segment", "")).upper())
+                oi_tbl = "oi_strength_sensex" if is_sensex_bt else "oi_strength"
+                ltp_cond = "CAST(LTP AS REAL) >= 50000.0" if is_sensex_bt else "CAST(LTP AS REAL) >= 10000.0 AND CAST(LTP AS REAL) <= 45000.0"
                 if os.path.exists(db_file):
                     try:
                         conn = sqlite3.connect(db_file)
-                        df_oi = pd.read_sql("SELECT Date, Time, LTP, Strength FROM oi_strength WHERE Time != 'EOD' ORDER BY id ASC", conn)
+                        cur_chk = conn.cursor()
+                        cur_chk.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (oi_tbl,))
+                        if cur_chk.fetchone():
+                            df_oi = pd.read_sql(
+                                f"SELECT Date, Time, LTP, Strength FROM {oi_tbl} WHERE Time != 'EOD' AND {ltp_cond} ORDER BY id ASC",
+                                conn,
+                            )
+                        else:
+                            df_oi = pd.DataFrame()
                         conn.close()
                         records = []
                         for _, row_oi in df_oi.iterrows():
@@ -1066,7 +1104,18 @@ def render_backtest_module():
                 supertrend_mult_complex=float(ind.get("supertrend_mult_complex", 4.0)),
                 supertrend_weight=int(ind.get("supertrend_weight", 1)),
                 long_threshold=ind["long_threshold"], short_threshold=ind["short_threshold"],
-                fixed_target_pct=float(ind.get("fixed_target_pct", 3)), fixed_stoploss_pct=float(ind.get("fixed_stoploss_pct", 2)),
+                fixed_target_pct=float(ind.get("fixed_target_pct", 3)),
+                fixed_stoploss_pct=float(
+                    ind.get(
+                        "fixed_stoploss_pct",
+                        get_default_stoploss_pct(
+                            symbol=st.session_state.get("symbol"),
+                            underlying=st.session_state.get("backtest_underlying_choice"),
+                            strategy_name=st.session_state.get("selected_strategy_name"),
+                            default_non_sensex=2.0,
+                        ),
+                    )
+                ),
                 trailing_sl_enabled=bool(ind.get("trailing_sl_enabled", False)),
                 trail_beyond_target=bool(ind.get("trail_beyond_target", False)),
             )
@@ -1088,6 +1137,8 @@ def render_backtest_module():
                 max_exposure_pct=float(risk_inp["max_exposure_pct"]),
                 max_quantity=int(risk_inp["max_quantity"]),
                 max_consecutive_losses=int(risk_inp["max_consecutive_losses"]),
+                max_trades_per_day=int(risk_inp.get("max_trades_per_day", 10) or 10),
+                max_daily_targets=int(risk_inp.get("max_daily_targets", 8) or 8),
                 lot_size=int(risk_inp["lot_size"]),
                 tick_size=float(risk_inp["tick_size"]),
                 trade_side=trade_side,
@@ -1096,7 +1147,17 @@ def render_backtest_module():
                 atr_stop_multiplier=float(risk_inp["atr_stop_multiplier"]),
                 reward_risk_ratio=float(risk_inp["reward_risk_ratio"]),
                 fixed_target_pct=float(ind.get("fixed_target_pct", 3)),
-                fixed_stoploss_pct=float(ind.get("fixed_stoploss_pct", 2)),
+                fixed_stoploss_pct=float(
+                    ind.get(
+                        "fixed_stoploss_pct",
+                        get_default_stoploss_pct(
+                            symbol=st.session_state.get("symbol"),
+                            underlying=st.session_state.get("backtest_underlying_choice"),
+                            strategy_name=st.session_state.get("selected_strategy_name"),
+                            default_non_sensex=2.0,
+                        ),
+                    )
+                ),
                 trailing_sl_enabled=bool(ind.get("trailing_sl_enabled", False)),
                 trail_beyond_target=bool(ind.get("trail_beyond_target", False)),
                 entry_start=risk_inp["entry_start"],
@@ -1656,8 +1717,13 @@ def render_backtest_module():
             )
             risk["fixed_target_pct"] = ind["fixed_target_pct"]
 
-            current_sl = int(ind.get("fixed_stoploss_pct", 2))
-            current_sl_idx = stoploss_options.index(current_sl) if current_sl in stoploss_options else 1
+            _is_sx_ui = (
+                "SENSEX" in str(st.session_state.get("symbol", "")).upper()
+                or "SENSEX" in str(st.session_state.get("market_segment", "")).upper()
+                or "SENSEX" in str(st.session_state.get("selected_strategy_name", "")).upper()
+            )
+            current_sl = int(ind.get("fixed_stoploss_pct", 10 if _is_sx_ui else 2))
+            current_sl_idx = stoploss_options.index(current_sl) if current_sl in stoploss_options else (9 if _is_sx_ui else 1)
 
             ind["fixed_stoploss_pct"] = pct_col2.selectbox(
                 "Fixed Stoploss Percentage",
@@ -1808,7 +1874,20 @@ def render_backtest_module():
             risk["tick_size"] = rk9.number_input("Tick Size (₹)", min_value=0.01, max_value=1.0, value=float(risk["tick_size"]), step=0.05)
 
             st.markdown("##### ATR Stop-Loss & Target Sizing (from RiskConfig)")
-            st.info(f"🎯 **Fixed Levels Active:** Fixed Target = **{ind.get('fixed_target_pct', 3)}%** | Fixed Stoploss = **{ind.get('fixed_stoploss_pct', 2)}%** (configured under Technical Indicators tab)")
+            from app.risk.position_sizing import compute_slab_risk_profile
+            _bt_prof = compute_slab_risk_profile(
+                float(risk["capital"]),
+                base_daily_loss=float(risk["max_daily_loss"]),
+                max_consecutive_losses=int(risk["max_consecutive_losses"]),
+            )
+            st.info(
+                f"🎯 **Fixed Levels & Capital Slab Risk Active ({_bt_prof['slab_multiplier']}X Slab):** "
+                f"Margin/Trade (20%): **₹{_bt_prof['trade_margin_budget']:,.0f}** | "
+                f"Max Risk/Trade: **₹{_bt_prof['max_risk_per_trade']:,.0f}** | "
+                f"Max Daily Loss: **₹{_bt_prof['max_daily_loss']:,.0f}** | "
+                f"Consecutive Loss Halt: **{_bt_prof['max_consecutive_losses']} losses/day** | "
+                f"NIFTY Initial SL: **10 pts (₹650/lot)** &bull; Non-NIFTY SL: **{ind.get('fixed_stoploss_pct', get_default_stoploss_pct(symbol=st.session_state.get('symbol'), underlying=st.session_state.get('backtest_underlying_choice'), strategy_name=st.session_state.get('selected_strategy_name'), default_non_sensex=2.0))}%** &bull; Target: **{ind.get('fixed_target_pct', 3)}%**"
+            )
             atr_r1, atr_r2 = st.columns(2)
             risk["atr_stop_multiplier"] = atr_r1.number_input(
                 "ATR Stop Multiplier (Stop distance = multiplier × ATR)",
@@ -1859,16 +1938,39 @@ def render_backtest_module():
         st.markdown("---")
         st.markdown("#### 🏢 Instrument Configuration")
 
+        seg_options = [
+            "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]",
+            "🎯 Sensex F&O (BSE Options)",
+            "🏢 NSE Cash Equity"
+        ]
+        curr_seg = st.session_state.get("market_segment", "🎯 NSE F&O (Options & Futures) [Kotak Live Priority]")
+        if "Sensex" in curr_seg or "BSE" in curr_seg:
+            seg_def_idx = 1
+        elif "Equity" in curr_seg or "Cash" in curr_seg:
+            seg_def_idx = 2
+        else:
+            seg_def_idx = 0
+
         seg_choice = st.radio(
             "Market Segment",
-            ["🎯 NSE F&O (Options & Futures) [Kotak Live Priority]", "🏢 NSE Cash Equity"],
-            index=0 if "F&O" in st.session_state.get("market_segment", "F&O") else 1,
+            seg_options,
+            index=seg_def_idx,
             horizontal=True,
             key="backtest_market_segment_radio",
-            help="NSE F&O dynamically queries live rolling contracts, weekly/monthly expiries, and strikes directly from Kotak Neo endpoints."
+            help="Select F&O segment: NSE F&O for Nifty/BankNifty, Sensex F&O for BSE Sensex contracts, or NSE Cash Equity."
         )
+        prev_seg_was_sensex = "Sensex" in curr_seg or "BSE" in curr_seg
         st.session_state.market_segment = seg_choice
         is_fo = "F&O" in seg_choice
+        is_sensex = "Sensex" in seg_choice or "BSE" in seg_choice
+        if is_sensex and not prev_seg_was_sensex:
+            # Default Sensex F&O Stoploss to 10% whenever user switches into Sensex segment
+            st.session_state.indicators["fixed_stoploss_pct"] = 10
+            st.session_state.risk["fixed_stoploss_pct"] = 10
+            try:
+                st.session_state["sb_fixed_stoploss_pct"] = 10
+            except Exception:
+                pass
         is_valid_isin = True
 
         if is_fo:
@@ -1882,8 +1984,12 @@ def render_backtest_module():
             )
 
             if fo_mode == "OIPulse Mode":
-                underlying_options = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
-                curr_und = st.session_state.get("backtest_underlying_choice", "NIFTY")
+                underlying_options = ["SENSEX"] if is_sensex else ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
+                curr_und = st.session_state.get("backtest_underlying_choice", "SENSEX" if is_sensex else "NIFTY")
+                if is_sensex:
+                    curr_und = "SENSEX"
+                elif curr_und == "SENSEX":
+                    curr_und = "NIFTY"
                 idx = underlying_options.index(curr_und) if curr_und in underlying_options else 0
                 underlying_choice = st.selectbox(
                     "Underlying Index / Stock",
@@ -1920,35 +2026,56 @@ def render_backtest_module():
                         help="Threshold for PE (Put) option resolution. When OI Strength < this value, optionTypeResult = PE."
                     )
 
-                mkt_lot = int(INDEX_LOT_SIZES.get(underlying_choice, 65))
+                mkt_lot = int(INDEX_LOT_SIZES.get(underlying_choice, 20 if is_sensex else 65))
                 st.session_state.symbol = underlying_choice
-                st.session_state.isin = "INF204KB14I2" if underlying_choice == "NIFTY" else f"NSE_INDEX|{underlying_choice}"
-                st.session_state.instrument_key = f"NSE_INDEX|{underlying_choice}"
+                st.session_state.isin = "BSE_INDEX|SENSEX" if is_sensex else ("INF204KB14I2" if underlying_choice == "NIFTY" else f"NSE_INDEX|{underlying_choice}")
+                st.session_state.instrument_key = "BSE_INDEX|SENSEX" if is_sensex else f"NSE_INDEX|{underlying_choice}"
                 st.session_state.equity_name = f"{underlying_choice} (OIPulse Mode)"
                 st.session_state.risk["lot_size"] = mkt_lot
 
                 st.caption(f"🎯 **Active Selection:** `{underlying_choice}` (Dynamic Expiry, Strike & Option Type via `oi_strength` | CE > {ce_strength_val}%, PE < {pe_strength_val}%)")
                 if is_nifty_expiry_day(date.today(), underlying_choice):
-                    st.info(f"📅 **NIFTY Expiry Day Verified:** Today ({date.today().strftime('%d-%b-%Y')}) is Nifty Expiry (Holiday Preponed: Expiry Mode -100). OIPulse Mode contract and strike alignment automatically applies Expiry Day Mode.")
+                    if underlying_choice.upper() == "SENSEX":
+                        st.info(f"📅 **{underlying_choice} Expiry Day Verified:** Today ({date.today().strftime('%d-%b-%Y')}) is {underlying_choice} Expiry. SENSEX OIPulse Mode always uses Rolling ATM Strike (no day-based offset).")
+                    else:
+                        st.info(f"📅 **{underlying_choice} Expiry Day Verified:** Today ({date.today().strftime('%d-%b-%Y')}) is {underlying_choice} Expiry. OIPulse Mode contract and strike alignment automatically applies Expiry Day Mode (-100 adjustment).")
 
             else:
                 col_und, col_exp = st.columns(2)
                 with col_und:
+                    underlying_options = ["SENSEX"] if is_sensex else ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
+                    curr_und = st.session_state.get("backtest_underlying_choice", "SENSEX" if is_sensex else "NIFTY")
+                    if is_sensex:
+                        curr_und = "SENSEX"
+                    elif curr_und == "SENSEX":
+                        curr_und = "NIFTY"
+                    idx = underlying_options.index(curr_und) if curr_und in underlying_options else 0
                     underlying_choice = st.selectbox(
                         "Underlying Index / Stock",
-                        ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"],
-                        index=0,
+                        underlying_options,
+                        index=idx,
                         key="backtest_underlying_choice"
                     )
                 with col_exp:
-                    live_expiries = fetch_kotak_expiries(underlying_choice)
-                    sel_expiry = st.selectbox(
-                        "Rolling Expiry Date (Kotak Live)",
-                        live_expiries,
-                        index=0,
-                        help="Live weekly and monthly rolling expiries from Kotak Neo.",
-                        key=f"backtest_sel_expiry_{underlying_choice}"
-                    )
+                    if underlying_choice == "SENSEX":
+                        from app.strategy.oipulse_resolver import fetch_sensex_rolling_expiries
+                        live_expiries = fetch_sensex_rolling_expiries(candle_date=date.today())
+                        sel_expiry = st.selectbox(
+                            "Rolling Expiry Date (Thursday Expiry)",
+                            live_expiries,
+                            index=0,
+                            help="Weekly Thursday rolling expiries for SENSEX.",
+                            key=f"backtest_sel_expiry_{underlying_choice}"
+                        )
+                    else:
+                        live_expiries = fetch_kotak_expiries(underlying_choice)
+                        sel_expiry = st.selectbox(
+                            "Rolling Expiry Date (Kotak Live)",
+                            live_expiries,
+                            index=0,
+                            help="Live weekly and monthly rolling expiries from Kotak Neo.",
+                            key=f"backtest_sel_expiry_{underlying_choice}"
+                        )
 
                 col_typ, col_strk = st.columns(2)
                 with col_typ:
@@ -1956,135 +2083,173 @@ def render_backtest_module():
                     clean_opt_type = "PE" if "PE" in opt_type_choice else "CE"
 
                 with col_strk:
-                    oc_data = fetch_kotak_option_chain(underlying_choice, expiry=sel_expiry, count=250) if sel_expiry else {}
-                    spot_val = oc_data.get("spot", {}).get("ltp") or oc_data.get("future", {}).get("ltp") or "Live"
-                    mkt_lot = int(oc_data.get("common_data", {}).get("mktLot", INDEX_LOT_SIZES.get(underlying_choice, 65)))
-
-                    # Collect all available strikes from both Call and Put chains
-                    all_strikes = set()
-                    for item in oc_data.get("call", []):
-                        s = item.get("inst", {}).get("strkPrc")
-                        if s:
-                            all_strikes.add(s)
-                    for item in oc_data.get("put", []):
-                        s = item.get("inst", {}).get("strkPrc")
-                        if s:
-                            all_strikes.add(s)
-
-                    oc_chain = oc_data.get("put" if clean_opt_type == "PE" else "call", [])
-                    strike_to_inst = {}
-                    for item in oc_chain:
-                        inst = item.get("inst", {})
-                        strk = inst.get("strkPrc")
-                        if strk:
-                            strike_to_inst[strk] = inst
-
-                    strikes = list(all_strikes) if all_strikes else list(strike_to_inst.keys())
-
-                    if not strikes:
-                        if underlying_choice == "BANKNIFTY":
-                            strikes = [str(x) for x in range(40000, 68100, 100)]
-                            spot_val = "50500"
-                        elif underlying_choice == "FINNIFTY":
-                            strikes = [str(x) for x in range(17000, 32050, 50)]
-                            spot_val = "23500"
-                        elif underlying_choice == "MIDCPNIFTY":
-                            strikes = [str(x) for x in range(8500, 18050, 50)]
-                            spot_val = "12500"
-                        else:  # NIFTY
-                            strikes = [str(x) for x in range(17000, 30050, 50)]
-                            spot_val = "22500"
-
-                    try:
-                        strikes = sorted(list(set(strikes)), key=lambda x: float(x))
-                    except Exception:
-                        strikes = sorted(list(set(strikes)))
-
-                    default_idx = len(strikes) // 2
-                    try:
-                        s_num = float(spot_val)
-                        closest_strike = min(strikes, key=lambda x: abs(float(x) - s_num))
-                        default_idx = strikes.index(closest_strike)
-                    except Exception:
-                        default_strike = "50500" if underlying_choice == "BANKNIFTY" else ("23500" if underlying_choice == "FINNIFTY" else ("12500" if underlying_choice == "MIDCPNIFTY" else "22500"))
-                        if default_strike in strikes:
-                            default_idx = strikes.index(default_strike)
-
-                    strike_key = f"backtest_chosen_strike_{underlying_choice}"
-                    if strike_key in st.session_state and st.session_state[strike_key] not in strikes:
-                        st.session_state[strike_key] = strikes[default_idx]
-
-                    chosen_strike = st.selectbox(
-                        f"Strike Price (Spot: ~{spot_val})",
-                        strikes,
-                        index=default_idx,
-                        key=strike_key
-                    )
-                    selected_inst = strike_to_inst.get(chosen_strike, {})
-                    display_dt, sym_code = parse_expiry_info(sel_expiry)
-
-                    if not selected_inst:
+                    if underlying_choice == "SENSEX":
+                        mkt_lot = 20
+                        spot_val = "80000"
                         try:
-                            gw = get_gateway("KOTAK")
-                            target_sym = f"{underlying_choice}{sym_code}{chosen_strike}{clean_opt_type}"
-                            if hasattr(gw, "smart_search_instruments"):
-                                scrips = gw.smart_search_instruments(target_sym)
-                                for sc in scrips:
-                                    p_tok = str(sc.get("pSymbol") or "")
-                                    if p_tok:
-                                        selected_inst = {
-                                            "symbol": sc.get("tradingsymbol", target_sym),
-                                            "neoSymbol": f"nse_fo|{p_tok}",
-                                            "optType": clean_opt_type,
-                                            "strkPrc": chosen_strike,
-                                        }
-                                        break
-                            if not selected_inst and hasattr(gw, "search_scrip"):
-                                scrip_res = gw.search_scrip(
-                                    symbol=underlying_choice,
-                                    expiry=sel_expiry,
-                                    option_type=clean_opt_type,
-                                    strike_price=chosen_strike,
-                                )
-                                if scrip_res and isinstance(scrip_res, list) and len(scrip_res) > 0:
-                                    scrip_item = scrip_res[0]
-                                    p_tok = str(scrip_item.get("pSymbol") or scrip_item.get("token") or "")
-                                    p_sym = str(scrip_item.get("pTrdSymbol") or scrip_item.get("tradingSymbol") or "")
-                                    if p_sym or p_tok:
-                                        selected_inst = {
-                                            "symbol": p_sym or f"{underlying_choice}{sym_code}{chosen_strike}{clean_opt_type}",
-                                            "neoSymbol": f"nse_fo|{p_tok}" if p_tok else f"nse_fo|{chosen_strike}",
-                                            "optType": clean_opt_type,
-                                            "strkPrc": chosen_strike,
-                                        }
-                        except Exception as e:
-                            logger.debug("Scrip search fallback error: %s", e)
+                            gw = get_gateway("ANGELONE")
+                            sp = gw.get_ltp("SENSEX")
+                            if sp and float(sp) > 50000:
+                                spot_val = str(int(float(sp)))
+                        except Exception:
+                            pass
+                        atm_num = int(round(float(spot_val) / 100.0) * 100)
+                        strikes = [str(x) for x in range(atm_num - 2000, atm_num + 2000 + 100, 100)]
+                        default_idx = strikes.index(str(atm_num)) if str(atm_num) in strikes else len(strikes) // 2
 
-                    if selected_inst:
-                        st.session_state.symbol = selected_inst.get("symbol", f"{underlying_choice}{sym_code}{chosen_strike}{clean_opt_type}")
-                        st.session_state.isin = selected_inst.get("neoSymbol", "").split("|")[-1]
-                        st.session_state.instrument_key = selected_inst.get("neoSymbol", f"NSE_FO|{chosen_strike}")
-                        st.session_state.equity_name = f"{underlying_choice} {display_dt} {chosen_strike} {clean_opt_type}"
-                        st.session_state.risk["lot_size"] = mkt_lot
+                        strike_key = f"backtest_chosen_strike_{underlying_choice}"
+                        if strike_key in st.session_state and st.session_state[strike_key] not in strikes:
+                            st.session_state[strike_key] = strikes[default_idx]
+
+                        chosen_strike = st.selectbox(
+                            f"Strike Price (Spot: ~{spot_val})",
+                            strikes,
+                            index=default_idx,
+                            key=strike_key
+                        )
+                        display_dt, sym_code = parse_expiry_info(sel_expiry)
+                        target_sym = f"SENSEX{sym_code}{chosen_strike}{clean_opt_type}"
+                        selected_inst = {
+                            "symbol": target_sym,
+                            "optType": clean_opt_type,
+                            "strkPrc": chosen_strike,
+                            "mktLot": 20,
+                        }
+                        st.session_state.symbol = target_sym
+                        st.session_state.equity_name = f"SENSEX {sel_expiry} {chosen_strike} {clean_opt_type}"
+                        st.session_state.instrument_key = f"BSE_FO|{target_sym}"
+                        st.session_state.isin = f"BSE_{target_sym}"
+                        st.session_state.risk["lot_size"] = 20
                     else:
-                        target_symbol = f"{underlying_choice}{sym_code}{chosen_strike}{clean_opt_type}"
-                        found_std = None
-                        for s_inst in NIFTY_STANDARD_INSTRUMENTS:
-                            if s_inst["tradingsymbol"] == target_symbol:
-                                found_std = s_inst
-                                break
-                        if found_std:
-                            st.session_state.symbol = found_std["tradingsymbol"]
-                            st.session_state.isin = found_std["isin"]
-                            st.session_state.instrument_key = found_std["instrument_key"]
-                            st.session_state.equity_name = found_std["name"]
-                            st.session_state.risk["lot_size"] = int(found_std.get("lot_size", mkt_lot))
-                        else:
-                            st.session_state.symbol = target_symbol
-                            st.session_state.isin = f"INF00{chosen_strike}1"
-                            st.session_state.instrument_key = f"NSE_FO|{chosen_strike}"
+                        oc_data = fetch_kotak_option_chain(underlying_choice, expiry=sel_expiry, count=250) if sel_expiry else {}
+                        spot_val = oc_data.get("spot", {}).get("ltp") or oc_data.get("future", {}).get("ltp") or "Live"
+                        mkt_lot = int(oc_data.get("common_data", {}).get("mktLot", INDEX_LOT_SIZES.get(underlying_choice, 65)))
+
+                        # Collect all available strikes from both Call and Put chains
+                        all_strikes = set()
+                        for item in oc_data.get("call", []):
+                            s = item.get("inst", {}).get("strkPrc")
+                            if s:
+                                all_strikes.add(s)
+                        for item in oc_data.get("put", []):
+                            s = item.get("inst", {}).get("strkPrc")
+                            if s:
+                                all_strikes.add(s)
+
+                        oc_chain = oc_data.get("put" if clean_opt_type == "PE" else "call", [])
+                        strike_to_inst = {}
+                        for item in oc_chain:
+                            inst = item.get("inst", {})
+                            strk = inst.get("strkPrc")
+                            if strk:
+                                strike_to_inst[strk] = inst
+
+                        strikes = list(all_strikes) if all_strikes else list(strike_to_inst.keys())
+
+                        if not strikes:
+                            if underlying_choice == "BANKNIFTY":
+                                strikes = [str(x) for x in range(40000, 68100, 100)]
+                                spot_val = "50500"
+                            elif underlying_choice == "FINNIFTY":
+                                strikes = [str(x) for x in range(17000, 32050, 50)]
+                                spot_val = "23500"
+                            elif underlying_choice == "MIDCPNIFTY":
+                                strikes = [str(x) for x in range(8500, 18050, 50)]
+                                spot_val = "12500"
+                            else:  # NIFTY
+                                strikes = [str(x) for x in range(17000, 30050, 50)]
+                                spot_val = "22500"
+
+                        try:
+                            strikes = sorted(list(set(strikes)), key=lambda x: float(x))
+                        except Exception:
+                            strikes = sorted(list(set(strikes)))
+
+                        default_idx = len(strikes) // 2
+                        try:
+                            s_num = float(spot_val)
+                            closest_strike = min(strikes, key=lambda x: abs(float(x) - s_num))
+                            default_idx = strikes.index(closest_strike)
+                        except Exception:
+                            default_strike = "50500" if underlying_choice == "BANKNIFTY" else ("23500" if underlying_choice == "FINNIFTY" else ("12500" if underlying_choice == "MIDCPNIFTY" else "22500"))
+                            if default_strike in strikes:
+                                default_idx = strikes.index(default_strike)
+
+                        strike_key = f"backtest_chosen_strike_{underlying_choice}"
+                        if strike_key in st.session_state and st.session_state[strike_key] not in strikes:
+                            st.session_state[strike_key] = strikes[default_idx]
+
+                        chosen_strike = st.selectbox(
+                            f"Strike Price (Spot: ~{spot_val})",
+                            strikes,
+                            index=default_idx,
+                            key=strike_key
+                        )
+                        selected_inst = strike_to_inst.get(chosen_strike, {})
+                        display_dt, sym_code = parse_expiry_info(sel_expiry)
+
+                        if not selected_inst:
+                            try:
+                                gw = get_gateway("KOTAK")
+                                target_sym = f"{underlying_choice}{sym_code}{chosen_strike}{clean_opt_type}"
+                                if hasattr(gw, "smart_search_instruments"):
+                                    scrips = gw.smart_search_instruments(target_sym)
+                                    for sc in scrips:
+                                        p_tok = str(sc.get("pSymbol") or "")
+                                        if p_tok:
+                                            selected_inst = {
+                                                "symbol": sc.get("tradingsymbol", target_sym),
+                                                "neoSymbol": f"nse_fo|{p_tok}",
+                                                "optType": clean_opt_type,
+                                                "strkPrc": chosen_strike,
+                                            }
+                                            break
+                                if not selected_inst and hasattr(gw, "search_scrip"):
+                                    scrip_res = gw.search_scrip(
+                                        symbol=underlying_choice,
+                                        expiry=sel_expiry,
+                                        option_type=clean_opt_type,
+                                        strike_price=chosen_strike,
+                                    )
+                                    if scrip_res and isinstance(scrip_res, list) and len(scrip_res) > 0:
+                                        scrip_item = scrip_res[0]
+                                        p_tok = str(scrip_item.get("pSymbol") or scrip_item.get("token") or "")
+                                        p_sym = str(scrip_item.get("pTrdSymbol") or scrip_item.get("tradingSymbol") or "")
+                                        if p_sym or p_tok:
+                                            selected_inst = {
+                                                "symbol": p_sym or f"{underlying_choice}{sym_code}{chosen_strike}{clean_opt_type}",
+                                                "neoSymbol": f"nse_fo|{p_tok}" if p_tok else f"nse_fo|{chosen_strike}",
+                                                "optType": clean_opt_type,
+                                                "strkPrc": chosen_strike,
+                                            }
+                            except Exception as e:
+                                logger.debug("Scrip search fallback error: %s", e)
+
+                        if selected_inst:
+                            st.session_state.symbol = selected_inst.get("symbol", f"{underlying_choice}{sym_code}{chosen_strike}{clean_opt_type}")
+                            st.session_state.isin = selected_inst.get("neoSymbol", "").split("|")[-1]
+                            st.session_state.instrument_key = selected_inst.get("neoSymbol", f"NSE_FO|{chosen_strike}")
                             st.session_state.equity_name = f"{underlying_choice} {display_dt} {chosen_strike} {clean_opt_type}"
                             st.session_state.risk["lot_size"] = mkt_lot
+                        else:
+                            target_symbol = f"{underlying_choice}{sym_code}{chosen_strike}{clean_opt_type}"
+                            found_std = None
+                            for s_inst in NIFTY_STANDARD_INSTRUMENTS:
+                                if s_inst["tradingsymbol"] == target_symbol:
+                                    found_std = s_inst
+                                    break
+                            if found_std:
+                                st.session_state.symbol = found_std["tradingsymbol"]
+                                st.session_state.isin = found_std["isin"]
+                                st.session_state.instrument_key = found_std["instrument_key"]
+                                st.session_state.equity_name = found_std["name"]
+                                st.session_state.risk["lot_size"] = int(found_std.get("lot_size", mkt_lot))
+                            else:
+                                st.session_state.symbol = target_symbol
+                                st.session_state.isin = f"INF00{chosen_strike}1"
+                                st.session_state.instrument_key = f"NSE_FO|{chosen_strike}"
+                                st.session_state.equity_name = f"{underlying_choice} {display_dt} {chosen_strike} {clean_opt_type}"
+                                st.session_state.risk["lot_size"] = mkt_lot
 
                 st.caption(f"🎯 **Active Selection:** `{st.session_state.symbol}` | Expiry: `{display_dt}` | Key: `{st.session_state.instrument_key}` | Lot: `{st.session_state.risk.get('lot_size', mkt_lot)}`")
 
@@ -2406,7 +2571,14 @@ def render_backtest_module():
         cs4.metric("Avg Trade Score", f"{avg_score:+.2f} pts" if not trades.empty else "N/A", help="Average Calculated_Score at entry across executed trades.")
 
         tgt_val = ind_cfg.get("fixed_target_pct", 3)
-        sl_val = ind_cfg.get("fixed_stoploss_pct", 2)
+        sl_val = ind_cfg.get(
+            "fixed_stoploss_pct",
+            get_default_stoploss_pct(
+                symbol=run_data.get("symbol") if isinstance(run_data, dict) else None,
+                strategy_name=st.session_state.get("selected_strategy_name"),
+                default_non_sensex=2.0,
+            ),
+        )
         side_val = ind_cfg.get("trade_side", "BOTH")
         snooze_val = ind_cfg.get("snooze_minutes", 0)
         tsl_flag = ind_cfg.get("trailing_sl_enabled", False)
@@ -2577,10 +2749,17 @@ def render_backtest_module():
 
                     is_opt = bool(re.search(r"(?:\d+[\s\-_]?| )(CE|PE)$", sym.upper()))
                     entry_p = float(row.get("entry_price", 0.0) or 0.0)
+                    run_sym_u = str(run_data.get("symbol") or st.session_state.get("symbol") or "NIFTY").strip().upper()
+                    row_is_sensex = sym.upper().startswith("SENSEX") or (not sym.upper().startswith("NIFTY") and run_sym_u == "SENSEX")
+                    row_is_nifty = sym.upper().startswith("NIFTY") or (not row_is_sensex and run_sym_u == "NIFTY")
 
-                    # For option contracts, if idx_ltp is missing or is the option premium (< 5000 for NIFTY/BANKNIFTY),
-                    # force lookup of true underlying spot index LTP
-                    if is_opt and (pd.isna(idx_ltp) or idx_ltp < 5000 or (entry_p > 0 and abs(idx_ltp - entry_p) < 2.0)):
+                    # For option contracts, reject missing, option-premium (< 5000), or cross-index spot LTP
+                    # (e.g. SENSEX ~83k LTP on a NIFTY trade, or NIFTY ~25k LTP on a SENSEX trade)
+                    bad_cross_ltp = (
+                        (row_is_nifty and pd.notna(idx_ltp) and (idx_ltp > 45000.0 or idx_ltp < 10000.0))
+                        or (row_is_sensex and pd.notna(idx_ltp) and idx_ltp < 50000.0)
+                    )
+                    if is_opt and (pd.isna(idx_ltp) or idx_ltp < 5000 or bad_cross_ltp or (entry_p > 0 and abs(idx_ltp - entry_p) < 2.0)):
                         idx_ltp = np.nan
 
                     if pd.isna(idx_ltp):
@@ -2593,23 +2772,39 @@ def render_backtest_module():
                                 t_str = dt.strftime("%H:%M:%S")
 
                                 if oi_cur:
-                                    oi_cur.execute("SELECT LTP FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time = ? LIMIT 1", (d_str1, d_str2, t_str))
-                                    r_ltp = oi_cur.fetchone()
-                                    if not r_ltp:
-                                        oi_cur.execute("SELECT LTP FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time <= ? ORDER BY Time DESC LIMIT 1", (d_str1, d_str2, t_str))
+                                    q_tbl = "oi_strength_sensex" if row_is_sensex else "oi_strength"
+                                    q_ltp_filter = (
+                                        "CAST(LTP AS REAL) >= 50000.0"
+                                        if row_is_sensex
+                                        else ("CAST(LTP AS REAL) >= 10000.0 AND CAST(LTP AS REAL) <= 45000.0" if row_is_nifty else "CAST(LTP AS REAL) > 0")
+                                    )
+                                    oi_cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (q_tbl,))
+                                    if oi_cur.fetchone():
+                                        oi_cur.execute(f"SELECT LTP FROM {q_tbl} WHERE (Date = ? OR Date = ?) AND Time = ? AND {q_ltp_filter} LIMIT 1", (d_str1, d_str2, t_str))
                                         r_ltp = oi_cur.fetchone()
-                                    if not r_ltp:
-                                        oi_cur.execute("SELECT LTP FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time >= ? ORDER BY Time ASC LIMIT 1", (d_str1, d_str2, t_str))
-                                        r_ltp = oi_cur.fetchone()
-                                    if r_ltp and r_ltp[0] is not None:
-                                        idx_ltp = round(float(r_ltp[0]), 2)
+                                        if not r_ltp:
+                                            oi_cur.execute(f"SELECT LTP FROM {q_tbl} WHERE (Date = ? OR Date = ?) AND Time <= ? AND {q_ltp_filter} ORDER BY Time DESC LIMIT 1", (d_str1, d_str2, t_str))
+                                            r_ltp = oi_cur.fetchone()
+                                        if not r_ltp:
+                                            oi_cur.execute(f"SELECT LTP FROM {q_tbl} WHERE (Date = ? OR Date = ?) AND {q_ltp_filter} ORDER BY Time ASC LIMIT 1", (d_str1, d_str2))
+                                            r_ltp = oi_cur.fetchone()
+                                        if r_ltp and r_ltp[0] is not None:
+                                            idx_ltp = round(float(r_ltp[0]), 2)
                             except Exception:
                                 pass
 
                             if pd.isna(idx_ltp):
                                 ts_k = str(e_ts)[:19]
-                                if ts_k in c_ts_map and (not is_opt or c_ts_map[ts_k] >= 5000):
-                                    idx_ltp = round(c_ts_map[ts_k], 2)
+                                if ts_k in c_ts_map:
+                                    c_val = float(c_ts_map[ts_k])
+                                    c_ok = (
+                                        (not is_opt)
+                                        or (row_is_sensex and c_val >= 50000.0)
+                                        or (row_is_nifty and 10000.0 <= c_val <= 45000.0)
+                                        or (not row_is_sensex and not row_is_nifty and c_val >= 5000.0)
+                                    )
+                                    if c_ok:
+                                        idx_ltp = round(c_val, 2)
 
                     # Fallback for non-option contracts (equity / cash index)
                     if pd.isna(idx_ltp) and not is_opt and entry_p > 0:
@@ -2775,8 +2970,11 @@ def render_backtest_module():
                     ind_df_candles = raw_candles_for_trades
                 if (ind_df_candles is None or ind_df_candles.empty) and os.path.exists("data/backtest.db"):
                     try:
+                        run_und_fb = "SENSEX" if str(run_data.get("symbol") or "").strip().upper() == "SENSEX" else "NIFTY"
+                        fb_tbl = "oi_strength_sensex" if run_und_fb == "SENSEX" else "oi_strength"
+                        fb_ltp_c = "CAST(LTP AS REAL) >= 50000.0" if run_und_fb == "SENSEX" else "CAST(LTP AS REAL) >= 10000.0 AND CAST(LTP AS REAL) <= 45000.0"
                         conn_oi = sqlite3.connect("data/backtest.db")
-                        df_oi_raw = pd.read_sql("SELECT Date, Time, LTP, Strength FROM oi_strength WHERE Time != 'EOD' ORDER BY id ASC", conn_oi)
+                        df_oi_raw = pd.read_sql(f"SELECT Date, Time, LTP, Strength FROM {fb_tbl} WHERE Time != 'EOD' AND {fb_ltp_c} ORDER BY id ASC", conn_oi)
                         conn_oi.close()
                         recs = []
                         for _, r_oi in df_oi_raw.iterrows():
@@ -3218,10 +3416,12 @@ def render_backtest_module():
             
             run_d_from = str(run_data.get("date_from", ""))
             run_d_to = str(run_data.get("date_to", ""))
+            run_und_oi = "SENSEX" if str(run_data.get("symbol") or "").strip().upper() == "SENSEX" else "NIFTY"
             df_oi_summary = get_oi_pulse_daily_summary(
                 db_path="data/backtest.db",
                 date_from=run_d_from if run_d_from else None,
                 date_to=run_d_to if run_d_to else None,
+                underlying=run_und_oi,
             )
 
             if not df_oi_summary.empty:

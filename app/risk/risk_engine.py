@@ -6,7 +6,19 @@ import pandas as pd
 
 from app.config.risk_config import RiskConfig
 from app.risk.exposure import remaining_exposure
-from app.risk.position_sizing import calculate_quantity
+from app.risk.position_sizing import (
+    BASE_CAPITAL_SLAB,
+    BASE_RISK_PER_TRADE,
+    BASE_TRADE_MARGIN_PCT,
+    NIFTY_DEFAULT_SL_POINTS,
+    calculate_nifty_or_pct_sl_target,
+    calculate_quantity,
+    calculate_slab_quantity,
+    compute_slab_risk_profile,
+    compute_trade_margin_budget,
+    is_nifty_instrument,
+    is_sensex_instrument,
+)
 from app.risk.stop_loss import calculate_fixed_pct_levels, calculate_levels, is_stop_valid
 from app.strategy.signal_engine import Signal
 
@@ -20,6 +32,8 @@ class PortfolioState:
     daily_pnl: float = 0.0              # realized only for now; negative = loss
     daily_loss: float = 0.0             # cumulative losses (positive value: sum of losses from losing trades today)
     consecutive_losses: int = 0
+    trades_today: int = 0                    # total trades taken today (checked against max_trades_per_day)
+    daily_targets_hit: int = 0               # TARGET exits today (checked against max_daily_targets)
     available_cash: Optional[float] = None   # None = don't limit by cash (backtester)
     last_exit_time: Optional[object] = None  # timestamp of previous trade exit for snooze cooldown
     current_capital: Optional[float] = None  # dynamic capital to scale sizing & risk
@@ -41,7 +55,12 @@ class RiskDecision:
         return asdict(self)
 
 
-def validate_order(d: RiskDecision, cfg: RiskConfig, capital_mult: int = 1) -> Optional[str]:
+def validate_order(
+    d: RiskDecision,
+    cfg: RiskConfig,
+    capital_mult: int = 1,
+    trade_margin_budget: Optional[float] = None,
+) -> Optional[str]:
     """Last gate. Independent of the sizing code. Returns an error text, or None if OK."""
     if d.quantity <= 0:
         return "quantity must be positive"
@@ -57,12 +76,21 @@ def validate_order(d: RiskDecision, cfg: RiskConfig, capital_mult: int = 1) -> O
     if (d.side == "LONG" and d.target <= d.entry_price) or \
        (d.side == "SHORT" and d.target >= d.entry_price):
         return "target on the wrong side of entry"
-    is_fixed_derivative = (getattr(cfg, "fo_mode", "") == "OIPulse Mode" or cfg.lot_size > 1) and d.quantity <= (cfg.lot_size * capital_mult)
+    is_one_lot_derivative = (getattr(cfg, "fo_mode", "") == "OIPulse Mode" or cfg.lot_size > 1) and d.quantity <= cfg.lot_size
     is_fixed_short = (d.side == "SHORT" and getattr(cfg, "short_lot_size", None) is not None
                       and d.quantity <= cfg.lot_size * getattr(cfg, "short_lot_size", 1) * capital_mult)
-    eff_capital = cfg.capital * capital_mult
-    if not is_fixed_short and not is_fixed_derivative and d.risk_amount > eff_capital * cfg.risk_per_trade_pct + 1e-6:
-        return "risk amount above per-trade limit"
+    if trade_margin_budget is None:
+        if capital_mult > 1:
+            trade_margin_budget = round(BASE_CAPITAL_SLAB * BASE_TRADE_MARGIN_PCT * capital_mult, 2)
+        else:
+            _, trade_margin_budget = compute_trade_margin_budget(
+                float(getattr(cfg, "capital", BASE_CAPITAL_SLAB) or BASE_CAPITAL_SLAB),
+                base_slab=BASE_CAPITAL_SLAB,
+                margin_pct=BASE_TRADE_MARGIN_PCT,
+            )
+    notional = round(d.quantity * d.entry_price, 6)
+    if not is_fixed_short and not is_one_lot_derivative and notional > float(trade_margin_budget) + 1e-6:
+        return "order value above per-trade margin budget"
     return None
 
 
@@ -101,11 +129,20 @@ class RiskEngine:
         if self.kill_switch:
             return self._reject(decision, f"kill switch active ({self.kill_reason})")
 
-        base_capital = float(getattr(cfg, "capital", 100_000.0) or 100_000.0)
+        base_capital = float(getattr(cfg, "capital", BASE_CAPITAL_SLAB) or BASE_CAPITAL_SLAB)
         curr_cap = float(state.current_capital) if state.current_capital is not None else base_capital
-        capital_mult = max(1, int(curr_cap // base_capital))
-        eff_capital = base_capital * capital_mult
-        eff_max_daily_loss = cfg.max_daily_loss * capital_mult
+        risk_profile = compute_slab_risk_profile(
+            curr_cap,
+            base_slab=BASE_CAPITAL_SLAB,
+            margin_pct=BASE_TRADE_MARGIN_PCT,
+            base_risk_per_trade=BASE_RISK_PER_TRADE,
+            base_daily_loss=cfg.max_daily_loss,
+            max_consecutive_losses=cfg.max_consecutive_losses,
+        )
+        capital_mult = risk_profile["slab_multiplier"]
+        trade_margin_budget = risk_profile["trade_margin_budget"]
+        max_risk_per_trade = risk_profile["max_risk_per_trade"]
+        eff_max_daily_loss = risk_profile["max_daily_loss"]
 
         # Check daily loss limit:
         # Max daily loss must NOT be offset by cumulative daily profits.
@@ -128,6 +165,14 @@ class RiskEngine:
 
         if state.consecutive_losses >= cfg.max_consecutive_losses:
             return self._reject(decision, f"{state.consecutive_losses} consecutive losses")
+
+        max_trades_day = max(1, int(getattr(cfg, "max_trades_per_day", 10) or 10))
+        if state.trades_today >= max_trades_day:
+            return self._reject(decision, f"max trades per day reached ({state.trades_today}/{max_trades_day})")
+
+        max_targets_day = max(1, int(getattr(cfg, "max_daily_targets", 8) or 8))
+        if state.daily_targets_hit >= max_targets_day:
+            return self._reject(decision, f"max daily targets reached ({state.daily_targets_hit}/{max_targets_day})")
 
         if len(state.open_positions) >= cfg.max_open_positions:
             return self._reject(decision, "max open positions reached")
@@ -157,9 +202,17 @@ class RiskEngine:
         if entry is None or entry <= 0:
             return self._reject(decision, "missing or invalid close")
 
+        is_nifty_sig = is_nifty_instrument(signal.symbol)
+        is_sensex_sig = is_sensex_instrument(signal.symbol)
         if getattr(cfg, "fixed_target_pct", None) is not None and getattr(cfg, "fixed_stoploss_pct", None) is not None:
-            stop, target = calculate_fixed_pct_levels(
-                signal.signal, entry, float(cfg.fixed_target_pct), float(cfg.fixed_stoploss_pct), cfg.tick_size
+            stop, target = calculate_nifty_or_pct_sl_target(
+                side=signal.signal,
+                entry_price=entry,
+                target_pct=float(cfg.fixed_target_pct),
+                stoploss_pct=float(cfg.fixed_stoploss_pct),
+                symbol=signal.symbol,
+                tick_size=cfg.tick_size,
+                nifty_sl_points=NIFTY_DEFAULT_SL_POINTS,
             )
         else:
             if atr is None or atr <= 0:
@@ -176,9 +229,8 @@ class RiskEngine:
         if trade_side == "SHORT" and signal.signal == "LONG":
             return self._reject(decision, "LONG ignored (SHORT only selected)")
 
-        room = remaining_exposure(eff_capital, cfg.max_exposure_pct, state.open_positions)
-        if state.available_cash is not None:
-            room = min(room, state.available_cash * (1 - cfg.cash_buffer_pct))
+        room = remaining_exposure(curr_cap, cfg.max_exposure_pct, state.open_positions)
+        avail_cash_net = (state.available_cash * (1 - cfg.cash_buffer_pct)) if state.available_cash is not None else None
 
         eff_max_quantity = max(cfg.max_quantity, cfg.lot_size * capital_mult)
         if signal.signal == "SHORT" and getattr(cfg, "short_lot_size", None) is not None:
@@ -186,15 +238,36 @@ class RiskEngine:
             short_lots = cfg.short_lot_size * capital_mult
             qty = min(short_lots * cfg.lot_size, eff_max_quantity)
         else:
-            qty = calculate_quantity(eff_capital, cfg.risk_per_trade_pct, entry, stop,
-                                     cfg.lot_size, max_exposure_value=room,
-                                     max_quantity=eff_max_quantity)
-        if qty == 0 and (getattr(cfg, "fo_mode", "") == "OIPulse Mode" or cfg.lot_size > 1):
-            # In F&O / OIPulse Mode or derivative contracts with lot_size > 1, allocate standard 1 lot * capital_mult
-            qty = min(cfg.lot_size * capital_mult, eff_max_quantity)
+            qty, capital_mult, trade_margin_budget = calculate_slab_quantity(
+                current_capital=curr_cap,
+                entry=entry,
+                lot_size=cfg.lot_size,
+                base_slab=BASE_CAPITAL_SLAB,
+                margin_pct=BASE_TRADE_MARGIN_PCT,
+                max_exposure_value=room,
+                max_quantity=eff_max_quantity,
+                min_one_lot_fallback=(getattr(cfg, "fo_mode", "") == "OIPulse Mode" or cfg.lot_size > 1),
+                available_cash=avail_cash_net,
+                max_risk_per_trade=max_risk_per_trade if (is_nifty_sig or is_sensex_sig) else None,
+                risk_per_unit=abs(entry - stop) if (is_nifty_sig or is_sensex_sig) else None,
+            )
         if qty == 0:
-            return self._reject(decision, "quantity is 0 (stop too wide for risk budget, "
+            return self._reject(decision, "quantity is 0 (price exceeds per-trade margin budget, "
                                           "or no exposure room left)")
+
+        # Re-verify NIFTY SL against final quantity so per-trade risk never exceeds ₹650 × slab_mult
+        if is_nifty_sig and getattr(cfg, "fixed_target_pct", None) is not None and getattr(cfg, "fixed_stoploss_pct", None) is not None:
+            stop, target = calculate_nifty_or_pct_sl_target(
+                side=signal.signal,
+                entry_price=entry,
+                target_pct=float(cfg.fixed_target_pct),
+                stoploss_pct=float(cfg.fixed_stoploss_pct),
+                symbol=signal.symbol,
+                quantity=qty,
+                current_capital=curr_cap,
+                tick_size=cfg.tick_size,
+                nifty_sl_points=NIFTY_DEFAULT_SL_POINTS,
+            )
 
         decision.quantity = qty
         decision.entry_price = entry
@@ -202,7 +275,12 @@ class RiskEngine:
         decision.target = target
         decision.risk_amount = round(qty * abs(entry - stop), 2)
 
-        error = validate_order(decision, cfg, capital_mult=capital_mult)
+        error = validate_order(
+            decision,
+            cfg,
+            capital_mult=capital_mult,
+            trade_margin_budget=trade_margin_budget,
+        )
         if error:
             return self._reject(decision, f"order validation failed: {error}")
 

@@ -55,9 +55,9 @@ def test_long_hits_target_exact_pnl():
              candle("2026-08-03 10:10", 2528, 2530, 2526, 2528)])
     assert len(t) == 1
     r = t.iloc[0]
-    assert (r["side"], r["quantity"], r["exit_reason"]) == ("LONG", 40, "TARGET")
+    assert (r["side"], r["quantity"], r["exit_reason"]) == ("LONG", 8, "TARGET")
     assert (r["entry_price"], r["exit_price"]) == (2500.0, 2530.0)
-    assert r["gross_pnl"] == 1200.0 and r["net_pnl"] == 1200.0   # (2530-2500) x 40
+    assert r["gross_pnl"] == 240.0 and r["net_pnl"] == 240.0     # (2530-2500) x 8 (20% of ₹1L)
 
 
 def test_stop_wins_when_both_hit_same_candle():
@@ -66,7 +66,7 @@ def test_stop_wins_when_both_hit_same_candle():
              candle("2026-08-03 10:10", 2500, 2501, 2499, 2500)])
     r = t.iloc[0]
     assert r["exit_reason"] == "STOP"
-    assert r["net_pnl"] == -600.0                                 # (2485-2500) x 40
+    assert r["net_pnl"] == -120.0                                 # (2485-2500) x 8
 
 
 def test_gap_through_stop_fills_at_open_and_loses_more_than_planned():
@@ -76,7 +76,7 @@ def test_gap_through_stop_fills_at_open_and_loses_more_than_planned():
     r = t.iloc[0]
     assert r["exit_reason"] == "STOP_GAP"
     assert r["exit_price"] == 2470.0
-    assert r["net_pnl"] == -1200.0                                # planned risk was only 600
+    assert r["net_pnl"] == -240.0                                 # planned risk was only 120
 
 
 def test_entry_slippage_hurts_long():
@@ -86,8 +86,8 @@ def test_entry_slippage_hurts_long():
              candle("2026-08-03 10:10", 2528, 2530, 2526, 2528)], cost=cost)
     r = t.iloc[0]
     assert r["entry_price"] == pytest.approx(2502.5)
-    assert r["gross_pnl"] == pytest.approx(1100.0)                # (2530-2502.5) x 40; target has no slippage
-    assert r["slippage_cost"] == pytest.approx(100.0)             # 2.5 x 40
+    assert r["gross_pnl"] == pytest.approx(220.0)                 # (2530-2502.5) x 8; target has no slippage
+    assert r["slippage_cost"] == pytest.approx(20.0)              # 2.5 x 8
 
 
 def test_fill_is_next_candle_open_not_signal_candle_close():
@@ -122,7 +122,7 @@ def test_square_off_exits_at_open():
     r = run(rows).iloc[0]
     assert r["exit_reason"] == "SQUARE_OFF"
     assert r["exit_price"] == 2502.0
-    assert r["net_pnl"] == 80.0                                   # (2502-2500) x 40
+    assert r["net_pnl"] == 16.0                                   # (2502-2500) x 8
 
 
 def test_short_hits_target():
@@ -131,7 +131,7 @@ def test_short_hits_target():
              candle("2026-08-03 10:10", 2480, 2481, 2479, 2480)])
     r = t.iloc[0]
     assert (r["side"], r["exit_reason"], r["exit_price"]) == ("SHORT", "TARGET", 2470.0)
-    assert r["net_pnl"] == 1200.0                                 # (2500-2470) x 40
+    assert r["net_pnl"] == 240.0                                  # (2500-2470) x 8
 
 
 def test_short_disabled_by_config():
@@ -146,10 +146,10 @@ def test_costs_reduce_net_pnl():
              candle("2026-08-03 10:05", 2500, 2532, 2499, 2528),
              candle("2026-08-03 10:10", 2528, 2530, 2526, 2528)], cost=cfg)
     r = t.iloc[0]
-    expected = leg_cost("BUY", 2500.0, 40, cfg) + leg_cost("SELL", 2530.0, 40, cfg)
+    expected = leg_cost("BUY", 2500.0, 8, cfg) + leg_cost("SELL", 2530.0, 8, cfg)
     assert r["costs"] > 0
     assert r["costs"] == pytest.approx(expected, abs=0.011)
-    assert r["net_pnl"] == pytest.approx(1200.0 - expected, abs=0.011)
+    assert r["net_pnl"] == pytest.approx(240.0 - expected, abs=0.011)
 
 
 def make_trades(pnls):
@@ -275,11 +275,11 @@ def test_backtest_daily_loss_not_offset_by_earlier_profit():
 
 def test_backtest_dynamic_capital_scaling():
     """
-    Backtester should track current_capital across trades and scale order quantity
-    and risk accordingly:
-    - 1 lakh capital: 1x quantity
-    - >= 2 lakh capital: 2x quantity
-    - >= 3 lakh capital: 3x quantity
+    Backtester tracks current_capital across trades and scales order quantity
+    via the 20% capital-slab schedule:
+    - <= ₹1,50,000:            1X (₹20,000 budget -> 200 qty @ ₹100)
+    - ₹1,50,001 to ₹1,99,999:  2X (₹40,000 budget -> 400 qty @ ₹100)
+    - ₹2,00,000 to ₹2,99,999:  3X (₹60,000 budget -> 600 qty @ ₹100)
     """
     from app.backtest.engine import Backtester
     rcfg = RiskConfig(capital=100_000.0, lot_size=50)
@@ -287,38 +287,35 @@ def test_backtest_dynamic_capital_scaling():
     bt = Backtester("TEST", scfg, rcfg, ZERO, BacktestConfig())
     assert bt.current_capital == 100_000.0
 
-    class DummyPos:
-        side = "LONG"
-        quantity = 50
-        entry_price = 100.0
-        signal_time = pd.Timestamp("2026-08-03 09:30")
-        entry_time = pd.Timestamp("2026-08-03 09:30")
-        stop_loss = 90.0
-        target = 3200.0
-        entry_slippage_cost = 0.0
-
     bt.current_day = pd.Timestamp("2026-08-03").date()
 
-    # Initial trade signal with 100,000 capital (1x sizing: 50 qty)
+    # 1. Initial trade with ₹1,00,000 capital -> 1X (20% = ₹20,000 -> 200 qty @ ₹100)
     c1 = candle("2026-08-03 09:30", 100, 105, 95, 100, "bull")
     bt._look_for_entry(pd.Series(c1))
     assert bt.position is not None
-    assert bt.position.quantity == 50
+    assert bt.position.quantity == 200
 
-    # Trade 1 exits with huge profit +110,000 -> current_capital becomes 210,000 (>= 2 lakh -> 2x multiplier)
-    bt._exit(3200.0, pd.Timestamp("2026-08-03 10:00"), "TARGET", slippage=False)
-    assert bt.current_capital >= 200_000.0
+    # Exit with +₹75,000 profit (price 100 -> 475, 200 * 375 = +75,000) -> capital = ₹1,75,000 (2X slab)
+    bt._exit(475.0, pd.Timestamp("2026-08-03 10:00"), "TARGET", slippage=False)
+    assert bt.current_capital == 175_000.0
 
-    # Next day starts
-    c2_open = candle("2026-08-04 09:15", 100, 105, 95, 100, "neutral")
+    # Day 2 starts in 2X slab (₹1,50,001..₹1,99,999) -> 400 qty (₹40,000 budget)
     bt._start_new_day(pd.Timestamp("2026-08-04 09:15"), pd.Series(c1))
-    assert bt.current_capital >= 200_000.0
-
-    # New entry on day 2 should have 2x quantity (100 qty)
     c2_entry = candle("2026-08-04 09:30", 100, 105, 95, 100, "bull")
     bt._look_for_entry(pd.Series(c2_entry))
     assert bt.position is not None
-    assert bt.position.quantity == 100  # Doubled quantity (2x)!
+    assert bt.position.quantity == 400
+
+    # Exit with +₹50,000 profit (price 100 -> 225, 400 * 125 = +50,000) -> capital = ₹2,25,000 (3X slab)
+    bt._exit(225.0, pd.Timestamp("2026-08-04 10:00"), "TARGET", slippage=False)
+    assert bt.current_capital == 225_000.0
+
+    # Day 3 starts in 3X slab (₹2,00,000..₹2,99,999) -> 600 qty (₹60,000 budget)
+    bt._start_new_day(pd.Timestamp("2026-08-05 09:15"), pd.Series(c1))
+    c3_entry = candle("2026-08-05 09:30", 100, 105, 95, 100, "bull")
+    bt._look_for_entry(pd.Series(c3_entry))
+    assert bt.position is not None
+    assert bt.position.quantity == 600
 
 
 def test_dynamic_target_and_sl_trailing_milestones():

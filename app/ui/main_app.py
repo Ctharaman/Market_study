@@ -29,8 +29,9 @@ try:
 except Exception:
     pass
 
-from app.auth.auth_manager import init_user_db, is_full_access_user
+from app.auth.auth_manager import auto_login_as_user, init_user_db, is_full_access_user
 from app.monitoring.audit_logger import log_audit_event, record_session_visit
+from app.monitoring.terminal_heartbeat import render_cross_terminal_status
 from app.ui.auth_ui import render_auth_page
 from app.ui.backtest_app import render_backtest_module
 from app.ui.live_trade_app import render_live_trade_module
@@ -48,7 +49,7 @@ try:
         start_oipulse_scheduler_background,
         ensure_chrome_running,
     )
-    ensure_chrome_running(url="https://oipulse.com/signin/", port=9222)
+    ensure_chrome_running(url="https://oipulse.com/app/options-analysis/trending-oi", port=9222)
     start_oipulse_scheduler_background()
 except Exception as e:
     logger.warning("Could not auto-start OI Pulse scheduler / Chrome: %s", e)
@@ -105,9 +106,31 @@ def render_unified_suite():
     </style>
     """, unsafe_allow_html=True)
 
-    # ---------------- Authentication Gate ----------------
+    # ---------------- Authentication Gate with Auto-Login Support ----------------
     if "authenticated" not in st.session_state:
         st.session_state.authenticated = False
+
+    try:
+        qp = st.query_params
+    except Exception:
+        qp = {}
+
+    autologin_param = str(qp.get("autologin", "")).strip() if hasattr(qp, "get") else ""
+    env_autologin = os.getenv("AUTO_LOGIN_USER", "").strip() or os.getenv("AUTO_LOGIN_ENABLED", "").strip() or os.getenv("AUTO_LOGIN", "").strip()
+
+    if not st.session_state.authenticated:
+        target_user = None
+        if autologin_param:
+            target_user = autologin_param if autologin_param.lower() not in ("1", "true", "yes") else "admin"
+        elif env_autologin:
+            target_user = env_autologin if env_autologin.lower() not in ("1", "true", "yes") else "admin"
+
+        if target_user:
+            user_data = auto_login_as_user(target_user)
+            if user_data:
+                st.session_state.authenticated = True
+                st.session_state.current_user = user_data
+                logger.info("Auto-authenticated session as user @%s", user_data.get("username"))
 
     if not st.session_state.authenticated:
         render_auth_page()
@@ -126,6 +149,44 @@ def render_unified_suite():
         available_modes = SUITE_MODES
     else:
         available_modes = [BACKTEST_MODE]
+
+    # Process Deep-Linking URL Query Parameters (mode, broker, strategy, autorun)
+    try:
+        qp_mode = str(qp.get("mode", "")).strip().lower()
+        qp_broker = str(qp.get("broker", "")).strip().lower()
+        qp_strat = str(qp.get("strategy", "")).strip()
+        qp_autorun = str(qp.get("autorun", "")).strip().lower() in ("1", "true", "yes")
+
+        if qp_mode and is_full_access:
+            if "live" in qp_mode and SUITE_MODES[0] in available_modes:
+                st.session_state.unified_suite_selector = SUITE_MODES[0]
+            elif "paper" in qp_mode and SUITE_MODES[1] in available_modes:
+                st.session_state.unified_suite_selector = SUITE_MODES[1]
+            elif "backtest" in qp_mode and SUITE_MODES[2] in available_modes:
+                st.session_state.unified_suite_selector = SUITE_MODES[2]
+
+        if qp_broker:
+            if any(tok in qp_broker for tok in ("devilakshmi", "s51865338", "child", "secondary")):
+                st.session_state.live_selected_broker = "🟠 ANGELONE - DEVILAKSHMI"
+                st.session_state.paper_broker_idx = 1
+            elif "angel" in qp_broker:
+                st.session_state.live_selected_broker = "🔴 ANGELONE - Seetha"
+                st.session_state.paper_broker_idx = 1
+            elif "kotak" in qp_broker:
+                st.session_state.live_selected_broker = "🔵 KOTAK - SEETHA"
+                st.session_state.paper_broker_idx = 0
+            elif "upstox" in qp_broker:
+                st.session_state.paper_broker_idx = 2
+
+        if qp_strat:
+            st.session_state.live_selected_strategy = qp_strat
+            st.session_state.paper_selected_strategy = qp_strat
+
+        if qp_autorun and not st.session_state.get("_qp_autorun_handled", False):
+            st.session_state.autorun_from_qp = True
+            st.session_state._qp_autorun_handled = True
+    except Exception as qp_err:
+        logger.debug("Query params parsing failed: %s", qp_err)
 
     # Master Sidebar Navigation
     st.sidebar.markdown("### 🧭 Trading Suite Navigator")
@@ -188,6 +249,9 @@ def render_unified_suite():
             f"<div style='text-align: right;'><span class='user-pill' style='{pill_style}'>{access_badge} &bull; {username}</span></div>",
             unsafe_allow_html=True,
         )
+
+    # ---------------- Real-Time Cross-Terminal Execution Hub ----------------
+    render_cross_terminal_status(current_terminal="live" if chosen_suite == "⚡ Live Trading Terminal" else "paper")
 
     # ---------------- Workspace Module Dispatcher ----------------
     try:

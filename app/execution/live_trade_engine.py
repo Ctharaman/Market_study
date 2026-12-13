@@ -1,4 +1,5 @@
 import logging
+import math
 from datetime import datetime, time
 from typing import Any, Dict, List, Optional
 import pandas as pd
@@ -13,6 +14,13 @@ from app.notification.whatsapp_notifier import (
     send_trade_entry_alert,
     send_trade_exit_alert,
     send_trade_modification_alert,
+)
+from app.risk.position_sizing import (
+    BASE_CAPITAL_SLAB,
+    BASE_TRADE_MARGIN_PCT,
+    calculate_slab_quantity,
+    compute_capital_slab_multiplier,
+    get_default_stoploss_pct,
 )
 from app.strategy.strategy_store import get_strategy
 
@@ -37,10 +45,11 @@ class LiveTradeEngine:
         capital: float = 100_000.0,
         lot_size: int = 65,
         target_pct: float = 3.0,
-        stoploss_pct: float = 2.0,
+        stoploss_pct: Optional[float] = None,
         trailing_sl_enabled: bool = False,
         trail_beyond_target: bool = False,
         max_daily_loss: float = 2_000.0,
+        max_sl_trades: int = 3,
         square_off_time: str = "15:15",
     ):
         self.gateway = gateway
@@ -51,10 +60,19 @@ class LiveTradeEngine:
         self.capital = capital
         self.lot_size = lot_size
         self.target_pct = target_pct
-        self.stoploss_pct = stoploss_pct
+        self.stoploss_pct = (
+            float(stoploss_pct)
+            if stoploss_pct is not None
+            else get_default_stoploss_pct(
+                symbol=symbol,
+                strategy_name=strategy_name,
+                default_non_sensex=2.0,
+            )
+        )
         self.trailing_sl_enabled = trailing_sl_enabled
         self.trail_beyond_target = trail_beyond_target
         self.max_daily_loss = max_daily_loss
+        self.max_sl_trades = int(max_sl_trades or 3)
         self.square_off_time = square_off_time
 
         # Strategy engine
@@ -79,7 +97,9 @@ class LiveTradeEngine:
         self.is_active = True
         self.daily_pnl = 0.0
         self.daily_loss = 0.0
-        self.current_capital = float(capital)
+        self.daily_sl_trades = 0
+        self.day_start_capital = float(capital or 100_000.0)
+        self.current_capital = float(capital or 100_000.0)
         self.total_trades = 0
         self.trade_counter = 0
         self.logs: List[Dict[str, Any]] = []
@@ -130,10 +150,15 @@ class LiveTradeEngine:
         if self.open_position is not None:
             self._evaluate_exits(candle, close_p, high_p, low_p, now_time, sq_t)
 
-        # Check daily loss circuit breaker: user requirement is that max_daily_loss tracks total daily losses (not offset by profits)
-        base_capital = float(self.capital or 100_000.0)
-        capital_mult = max(1, int(self.current_capital // base_capital))
-        eff_max_daily_loss = self.max_daily_loss * capital_mult
+        # Check per-broker daily loss & SL trades circuit breakers using unified capital-slab multiplier
+        cap_for_limit = float(self.day_start_capital or self.capital or BASE_CAPITAL_SLAB)
+        risk_mult = compute_capital_slab_multiplier(cap_for_limit)
+        eff_max_daily_loss = float(self.max_daily_loss) * risk_mult
+        if self.daily_sl_trades >= self.max_sl_trades:
+            self._log("WARNING", f"Max Daily SL Trades limit hit ({self.daily_sl_trades}/{self.max_sl_trades}). Trading paused.")
+            self.is_active = False
+            self.db.update_session_status(self.session_id, "MAX_SL_LIMIT", self.total_trades, self.daily_pnl)
+            return {"status": "MAX_SL_HALT"}
         if self.daily_loss >= eff_max_daily_loss or self.daily_pnl <= -eff_max_daily_loss:
             self._log("WARNING", f"Max Daily Loss limit hit (Total Daily Loss: ₹{self.daily_loss:,.2f}, Limit: ₹{eff_max_daily_loss:,.2f}). Trading paused.")
             self.is_active = False
@@ -150,11 +175,23 @@ class LiveTradeEngine:
         return {"status": "OK", "last_close": close_p, "signal": signal.decision, "score": signal.score}
 
     def _execute_entry(self, signal, candle: pd.Series, close_p: float, ts: str) -> None:
-        base_capital = float(self.capital or 100_000.0)
-        capital_mult = max(1, int(self.current_capital // base_capital))
         side = signal.decision
         order_side = "BUY" if side == "LONG" else "SELL"
-        qty = self.lot_size * capital_mult
+        qty, capital_mult, trade_margin_budget = calculate_slab_quantity(
+            current_capital=float(self.current_capital or self.capital or BASE_CAPITAL_SLAB),
+            entry=close_p,
+            lot_size=self.lot_size,
+            base_slab=BASE_CAPITAL_SLAB,
+            margin_pct=BASE_TRADE_MARGIN_PCT,
+            min_one_lot_fallback=(self.lot_size > 1),
+        )
+        if qty <= 0:
+            self._log(
+                "WARNING",
+                f"Skipping {side} entry on {self.symbol}: insufficient margin budget "
+                f"(₹{trade_margin_budget:,.2f}) at price ₹{close_p:.2f} for lot size {self.lot_size}.",
+            )
+            return
 
         # Place instant Market Order through Gateway
         try:
@@ -251,6 +288,7 @@ class LiveTradeEngine:
                 score=signal.score,
                 order_id=order.order_id,
                 product=getattr(self.gateway, "default_product", None),
+                account_name=getattr(self.gateway, "account_name", None),
             )
         except Exception as wa_err:
             logger.debug("WhatsApp entry alert note (%s): %s", self.gateway.gateway_name, wa_err)
@@ -331,6 +369,7 @@ class LiveTradeEngine:
                             quantity=qty,
                             peak_gain_pct=round(peak_gain_pct, 2),
                             order_mode=getattr(self.gateway, "default_product", "NRML"),
+                            account_name=getattr(self.gateway, "account_name", None),
                         )
                     except Exception as wa_err:
                         logger.debug("WhatsApp SL/Target alert note (%s): %s", self.gateway.gateway_name, wa_err)
@@ -362,6 +401,7 @@ class LiveTradeEngine:
                                     quantity=qty,
                                     peak_gain_pct=round(peak_gain_pct, 2),
                                     order_mode=getattr(self.gateway, "default_product", "NRML"),
+                                    account_name=getattr(self.gateway, "account_name", None),
                                 )
                             except Exception:
                                 pass
@@ -421,6 +461,7 @@ class LiveTradeEngine:
                             quantity=qty,
                             peak_gain_pct=round(peak_gain_pct, 2),
                             order_mode=getattr(self.gateway, "default_product", "NRML"),
+                            account_name=getattr(self.gateway, "account_name", None),
                         )
                     except Exception as wa_err:
                         logger.debug("WhatsApp SL/Target alert note (%s): %s", self.gateway.gateway_name, wa_err)
@@ -452,6 +493,7 @@ class LiveTradeEngine:
                                     quantity=qty,
                                     peak_gain_pct=round(peak_gain_pct, 2),
                                     order_mode=getattr(self.gateway, "default_product", "NRML"),
+                                    account_name=getattr(self.gateway, "account_name", None),
                                 )
                             except Exception:
                                 pass
@@ -481,6 +523,8 @@ class LiveTradeEngine:
             self.current_capital += net_pnl
             if net_pnl < 0:
                 self.daily_loss += abs(net_pnl)
+            if str(exit_reason or "").upper() in ("STOP_LOSS", "SL", "STOPLOSS"):
+                self.daily_sl_trades += 1
             self.total_trades += 1
 
             # Save trade record
@@ -532,6 +576,7 @@ class LiveTradeEngine:
                     net_pnl=net_pnl,
                     exit_reason=exit_reason,
                     peak_gain_pct=round(peak_gain_pct, 2),
+                    account_name=getattr(self.gateway, "account_name", None),
                 )
             except Exception as wa_err:
                 logger.debug("WhatsApp exit alert note (%s): %s", self.gateway.gateway_name, wa_err)
@@ -588,6 +633,7 @@ class LiveTradeEngine:
                     gateway=self.gateway.gateway_name,
                     strategy=self.strategy_name,
                     details=f"Kill switch closed {side} {qty} {self.symbol} @ ₹{exit_p:.2f} (Net P&L: ₹{net_pnl:+,.2f})",
+                    account_name=getattr(self.gateway, "account_name", None),
                 )
             except Exception as wa_err:
                 logger.debug("WhatsApp emergency alert note (%s): %s", self.gateway.gateway_name, wa_err)

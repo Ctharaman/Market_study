@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import os
@@ -22,17 +23,43 @@ WEEKDAY_ADJUSTMENTS = {
     "Expiry": -100,
 }
 
-# SENSEX has weekly Thursday expiry and 100-point strike intervals (BSE BFO).
-# Adjustments are aligned to 100-point multiples and days-to-Thursday-expiry:
-# Fri (+300), Mon (+200), Tue (+100), Wed (0 = ATM day before expiry), Thu/Expiry (-100 = ITM).
+# SENSEX always uses ATM strike (nearest 100 multiple of spot) in OIPulse Mode
+# regardless of weekday or expiry day (no day-based offset adjustments).
 SENSEX_WEEKDAY_ADJUSTMENTS = {
-    "Friday": 300,
-    "Monday": 200,
-    "Tuesday": 100,
+    "Friday": 0,
+    "Monday": 0,
+    "Tuesday": 0,
     "Wednesday": 0,
-    "Thursday": -100,
-    "Expiry": -100,
+    "Thursday": 0,
+    "Expiry": 0,
 }
+
+# Reasonable spot/strike sanity bounds per index to prevent cross-index LTP leakage
+# (e.g., SENSEX ~84,500 leaking into NIFTY ~25,900 contract/strike construction).
+INDEX_SPOT_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "NIFTY": (5_000.0, 50_000.0),
+    "SENSEX": (45_000.0, 150_000.0),
+    "BANKNIFTY": (20_000.0, 100_000.0),
+    "FINNIFTY": (10_000.0, 50_000.0),
+    "MIDCPNIFTY": (5_000.0, 30_000.0),
+    "BANKEX": (25_000.0, 120_000.0),
+}
+
+
+def is_valid_spot_for_underlying(spot_or_strike: float, underlying: str = "NIFTY") -> bool:
+    """Returns True if spot_or_strike lies within sane market bounds for the given index."""
+    try:
+        val = float(spot_or_strike)
+    except Exception:
+        return False
+    if val <= 0.0:
+        return False
+    und = str(underlying or "NIFTY").strip().upper()
+    bounds = INDEX_SPOT_BOUNDS.get(und)
+    if bounds is None:
+        return True
+    lo, hi = bounds
+    return lo <= val <= hi
 
 
 def is_nifty_expiry_day(
@@ -144,6 +171,12 @@ def calculate_oipulse_strike_and_type(
 
     # Step 1: Calculate lower bound
     und = underlying.strip().upper()
+    if not is_valid_spot_for_underlying(float(ltp), und):
+        logger.warning(
+            "Rejected out-of-range spot LTP %.2f for underlying %s (cross-index guard).",
+            float(ltp), und,
+        )
+        return None, "No Signal"
     step = 100 if und in ("BANKNIFTY", "SENSEX") else (25 if und == "MIDCPNIFTY" else 50)
     previous_bound = ((int(float(ltp)) - 1) // step) * step + 1
 
@@ -155,9 +188,17 @@ def calculate_oipulse_strike_and_type(
     else:
         option_type = "No Signal"
 
+    # SENSEX in OIPulse Mode: ALWAYS use rolling ATM strike based on SENSEX spot price
+    # (nearest 100-point multiple) for CE/PE according to OI strength — never apply day-of-week
+    # or expiry-day offset adjustments.
+    if und == "SENSEX":
+        if option_type in ("CE", "PE"):
+            return get_sensex_atm_strike(float(ltp)), option_type
+        return None, "No Signal"
+
     # Step 4: Determine adjustment based on Expiry Day or Weekday
-    adj_table = SENSEX_WEEKDAY_ADJUSTMENTS if und == "SENSEX" else WEEKDAY_ADJUSTMENTS
-    default_exp_day = "Thursday" if und == "SENSEX" else "Tuesday"
+    adj_table = WEEKDAY_ADJUSTMENTS
+    default_exp_day = "Tuesday"
     if is_expiry or day_clean in ("Expiry", default_exp_day):
         adjustment = -100
     elif day_clean in adj_table:
@@ -177,6 +218,113 @@ def calculate_oipulse_strike_and_type(
         strike = None
 
     return strike, option_type
+
+
+def resolve_dual_ce_pe_watchlist(
+    ltp: float,
+    underlying: str = "NIFTY",
+    candle_date: Optional[Union[date, datetime]] = None,
+    current_day: Optional[str] = None,
+    available_expiries: Optional[List[str]] = None,
+    is_expiry: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Resolves BOTH CE and PE option watchlist contracts simultaneously w.r.t.
+    the current weekday / expiry-day adjustment and underlying spot LTP,
+    regardless of OI Strength direction or neutral band.
+
+    Day adjustments for NIFTY / BANKNIFTY / FINNIFTY / MIDCPNIFTY:
+      - Wednesday: +350 (e.g. NIFTY 26000 -> 26350 CE & 25650 PE)
+      - Thursday:  +250 (e.g. NIFTY 26000 -> 26250 CE & 25750 PE)
+      - Friday:    +150 (e.g. NIFTY 26000 -> 26150 CE & 25850 PE)
+      - Monday:       0 (e.g. NIFTY 26000 -> 26000 CE & 26000 PE)
+      - Tuesday / Expiry Day: -100 (e.g. NIFTY 26000 -> 25900 CE & 26100 PE)
+
+    For SENSEX: always uses ATM 100-point multiple (adjustment = 0) for both CE and PE.
+    """
+    und = str(underlying or "NIFTY").strip().upper()
+    if candle_date is None:
+        c_date = date.today()
+    elif isinstance(candle_date, datetime):
+        c_date = candle_date.date()
+    else:
+        c_date = candle_date
+
+    day_clean = str(current_day or c_date.strftime("%A")).strip().capitalize()
+    if day_clean in ("Saturday", "Sunday"):
+        day_clean = "Friday"
+
+    if is_expiry is None:
+        is_expiry = is_nifty_expiry_day(c_date, underlying=und, available_expiries=available_expiries)
+
+    expiry_date, (expiry_display, expiry_code) = resolve_nearest_expiry_date(
+        c_date, underlying=und, available_expiries=available_expiries
+    )
+
+    spot_val = float(ltp or 0.0)
+    if spot_val <= 0.0 or not is_valid_spot_for_underlying(spot_val, und):
+        if spot_val > 0.0:
+            logger.warning(
+                "Rejected out-of-range spot LTP %.2f for dual CE/PE watchlist on %s (cross-index guard).",
+                spot_val, und,
+            )
+        return {
+            "underlying": und,
+            "ltp": 0.0,
+            "weekday": day_clean,
+            "is_expiry_day": bool(is_expiry),
+            "adjustment": 0,
+            "expiry_date": expiry_date,
+            "expiry_display": expiry_display,
+            "expiry_code": expiry_code,
+            "ce_strike": None,
+            "pe_strike": None,
+            "ce_symbol": None,
+            "pe_symbol": None,
+            "ce_valid": False,
+            "pe_valid": False,
+        }
+
+    if und == "SENSEX":
+        adjustment = 0
+        atm_strike = get_sensex_atm_strike(spot_val)
+        ce_strike = atm_strike
+        pe_strike = atm_strike
+    else:
+        step = 100 if und == "BANKNIFTY" else (25 if und == "MIDCPNIFTY" else 50)
+        if is_expiry or day_clean in ("Expiry", "Tuesday"):
+            adjustment = -100
+        else:
+            adjustment = WEEKDAY_ADJUSTMENTS.get(day_clean, 0)
+
+        # Base strike aligned to step multiple (e.g. NIFTY 26000 -> 26000, 26025 -> 26000)
+        base_strike = (int(spot_val) // step) * step
+        raw_ce = int(base_strike + adjustment)
+        raw_pe = int(base_strike - adjustment)
+        ce_strike = int(round(raw_ce / step) * step) if (raw_ce % step != 0) else raw_ce
+        pe_strike = int(round(raw_pe / step) * step) if (raw_pe % step != 0) else raw_pe
+
+    ce_cand = f"{und}{expiry_code}{ce_strike}CE"
+    pe_cand = f"{und}{expiry_code}{pe_strike}PE"
+    ce_valid, _ = validate_oipulse_contract_symbol(ce_cand, underlying=und)
+    pe_valid, _ = validate_oipulse_contract_symbol(pe_cand, underlying=und)
+
+    return {
+        "underlying": und,
+        "ltp": spot_val,
+        "weekday": day_clean,
+        "is_expiry_day": bool(is_expiry),
+        "adjustment": adjustment,
+        "expiry_date": expiry_date,
+        "expiry_display": expiry_display,
+        "expiry_code": expiry_code,
+        "ce_strike": ce_strike if ce_valid else None,
+        "pe_strike": pe_strike if pe_valid else None,
+        "ce_symbol": ce_cand if ce_valid else None,
+        "pe_symbol": pe_cand if pe_valid else None,
+        "ce_valid": ce_valid,
+        "pe_valid": pe_valid,
+    }
 
 
 def resolve_nearest_expiry(
@@ -360,6 +508,8 @@ def validate_oipulse_contract_symbol(
     step = 100 if und in ("BANKNIFTY", "SENSEX") else (25 if und == "MIDCPNIFTY" else 50)
     if strike <= 0 or strike % step != 0:
         return False, f"Strike {strike} is not a valid multiple of {step} for {und}"
+    if not is_valid_spot_for_underlying(float(strike), und):
+        return False, f"Strike {strike} is out of valid range for {und} (possible cross-index pollution)"
 
     if len(expiry_code) < 4:
         return False, f"Invalid expiry code '{expiry_code}' in symbol '{sym}'"
@@ -415,24 +565,98 @@ def parse_oipulse_contract_symbol(
 
 
 _OPTION_MARKET_CACHE: Dict[str, Dict[datetime, Dict[str, float]]] = {}
+_OPTION_DF_CACHE: Dict[str, pd.DataFrame] = {}
+_OPTION_BROKER_FETCH_ATTEMPTED: set = set()
 
 
-def get_option_market_candle(
+def _parse_contract_expiry_date(contract_symbol: str) -> Optional[date]:
+    """Extracts the contract expiry date from a compact NIFTY/SENSEX option symbol, if possible."""
+    sym = str(contract_symbol or "").strip().upper().replace(" ", "")
+    # Weekly format: NIFTY26D0825200PE or SENSEX26D1083300CE -> YY + month_char + DD
+    m_wk = re.match(r"^[A-Z]+(\d{2})([1-9OND])(\d{2})\d+(?:CE|PE)$", sym)
+    if m_wk:
+        yy = 2000 + int(m_wk.group(1))
+        mc = m_wk.group(2)
+        dd = int(m_wk.group(3))
+        month_map = {"1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "O": 10, "N": 11, "D": 12}
+        mm = month_map.get(mc)
+        if mm:
+            try:
+                return date(yy, mm, dd)
+            except Exception:
+                return None
+    # Monthly format: NIFTY26DEC25200PE -> assume end of that month
+    m_mo = re.match(r"^[A-Z]+(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d+(?:CE|PE)$", sym)
+    if m_mo:
+        yy = 2000 + int(m_mo.group(1))
+        mo_map = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6, "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12}
+        mm = mo_map.get(m_mo.group(2))
+        if mm:
+            try:
+                next_mo = date(yy + (1 if mm == 12 else 0), 1 if mm == 12 else mm + 1, 1)
+                return next_mo - timedelta(days=1)
+            except Exception:
+                return None
+    return None
+
+
+def _normalize_option_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalizes an option OHLCV DataFrame to naive sorted 1-minute rows within market hours."""
+    out = df.copy()
+    out["timestamp"] = pd.to_datetime(out["timestamp"], errors="coerce")
+    out = out.dropna(subset=["timestamp"])
+    if out.empty:
+        return out
+    if out["timestamp"].dt.tz is not None:
+        out["timestamp"] = out["timestamp"].dt.tz_localize(None)
+    for col in ("open", "high", "low", "close", "volume"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0.0)
+        else:
+            out[col] = 0.0
+    out = out.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
+    return out
+
+
+def _index_option_df_to_cache(cache_key: str, df: Optional[pd.DataFrame]) -> None:
+    """Indexes a normalized option OHLCV DataFrame into both DataFrame and minute-dict caches."""
+    dt_map: Dict[datetime, Dict[str, float]] = {}
+    if df is not None and not df.empty:
+        _OPTION_DF_CACHE[cache_key] = df
+        for _, row in df.iterrows():
+            ts_val = row["timestamp"].to_pydatetime() if hasattr(row["timestamp"], "to_pydatetime") else row["timestamp"]
+            norm_ts = ts_val.replace(second=0, microsecond=0)
+            dt_map[norm_ts] = {
+                "open": float(row.get("open", 0.0)),
+                "high": float(row.get("high", 0.0)),
+                "low": float(row.get("low", 0.0)),
+                "close": float(row.get("close", 0.0)),
+                "volume": float(row.get("volume", 0.0)),
+            }
+    _OPTION_MARKET_CACHE[cache_key] = dt_map
+
+
+def get_option_market_dataframe(
     contract_symbol: str,
-    candle_dt: Any,
+    target_date: Optional[date] = None,
     timeframe_minutes: int = 1,
-) -> Optional[Dict[str, float]]:
+    auto_fetch_broker: bool = True,
+) -> Optional[pd.DataFrame]:
     """
-    Retrieves live / actual market candle for the contract at the specified datetime.
-    Caches historical candles in memory for ultra-fast backtest execution.
-    Returns dict with keys: open, high, low, close, volume or None if not found.
+    Loads the real historical 1-minute OHLCV DataFrame for an option contract symbol:
+      1. Checks in-memory cache and local CSV cache (`data/<symbol>_1m.csv`).
+      2. If `target_date` is missing from local CSV AND the contract is not yet expired,
+         automatically fetches real broker historical candles from Angel One SmartAPI
+         and persists/merges them to `data/<symbol>_1m.csv` for permanent reuse.
+    Returns normalized DataFrame (sorted ascending by naive timestamp), or None if unavailable.
     """
     if not contract_symbol:
         return None
 
-    sym_clean = str(contract_symbol).strip().upper()
+    sym_clean = str(contract_symbol).strip().upper().replace(" ", "")
     cache_key = f"{sym_clean}_{timeframe_minutes}"
 
+    # 1. Load from disk into cache on first lookup
     if cache_key not in _OPTION_MARKET_CACHE:
         sym_lower = sym_clean.lower()
         possible_paths = [
@@ -450,34 +674,93 @@ def get_option_market_candle(
                 try:
                     df = pd.read_csv(p)
                     if not df.empty and "timestamp" in df.columns:
-                        loaded_df = df
+                        loaded_df = _normalize_option_df(df)
                         break
                 except Exception:
                     pass
+        _index_option_df_to_cache(cache_key, loaded_df)
 
-        dt_map: Dict[datetime, Dict[str, float]] = {}
-        if loaded_df is not None:
+    existing_df = _OPTION_DF_CACHE.get(cache_key)
+
+    # Check if target_date is already covered in existing_df
+    has_target_date = False
+    if existing_df is not None and not existing_df.empty:
+        if target_date is None:
+            has_target_date = True
+        else:
+            t_d = target_date.date() if isinstance(target_date, datetime) else target_date
+            has_target_date = bool((existing_df["timestamp"].dt.date == t_d).any())
+
+    # 2. Auto-fetch real broker candles from Angel One SmartAPI when date is missing & contract is unexpired
+    if (
+        auto_fetch_broker
+        and not has_target_date
+        and target_date is not None
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        t_d = target_date.date() if isinstance(target_date, datetime) else target_date
+        attempt_key = (sym_clean, t_d, timeframe_minutes)
+        exp_dt = _parse_contract_expiry_date(sym_clean)
+        # Only query broker API for active (unexpired) contracts — Angel One removes expired scrips
+        is_unexpired = (exp_dt is None) or (exp_dt >= date.today())
+        if attempt_key not in _OPTION_BROKER_FETCH_ATTEMPTED and is_unexpired:
+            _OPTION_BROKER_FETCH_ATTEMPTED.add(attempt_key)
             try:
-                loaded_df["dt"] = pd.to_datetime(loaded_df["timestamp"])
-                if loaded_df["dt"].dt.tz is not None:
-                    loaded_df["dt"] = loaded_df["dt"].dt.tz_localize(None)
-                for _, row in loaded_df.iterrows():
-                    ts_val = row["dt"].to_pydatetime() if hasattr(row["dt"], "to_pydatetime") else row["dt"]
-                    norm_ts = ts_val.replace(second=0, microsecond=0)
-                    dt_map[norm_ts] = {
-                        "open": float(row.get("open", 0.0)),
-                        "high": float(row.get("high", 0.0)),
-                        "low": float(row.get("low", 0.0)),
-                        "close": float(row.get("close", 0.0)),
-                        "volume": float(row.get("volume", 0.0)),
-                    }
-            except Exception as e:
-                logger.debug("Error indexing option candles for %s: %s", sym_clean, e)
+                from app.gateways.gateway_factory import get_gateway
+                gw = get_gateway("ANGELONE_SEETHA")
+                if gw and (gw.is_connected() or gw.ensure_authenticated()):
+                    # Fetch a small multi-day window ending at min(today, exp_dt) so nearby dates cache in one call
+                    fetch_start = t_d
+                    fetch_end = min(date.today(), exp_dt) if exp_dt else date.today()
+                    if fetch_end < fetch_start:
+                        fetch_end = fetch_start
+                    df_broker = gw.fetch_historical_candles(
+                        symbol=sym_clean,
+                        instrument_key="",
+                        timeframe_minutes=timeframe_minutes,
+                        start_date=fetch_start,
+                        end_date=fetch_end,
+                    )
+                    if df_broker is not None and not df_broker.empty and "timestamp" in df_broker.columns:
+                        df_new = _normalize_option_df(df_broker)
+                        if not df_new.empty:
+                            if existing_df is not None and not existing_df.empty:
+                                merged = pd.concat([existing_df, df_new], ignore_index=True)
+                                merged = _normalize_option_df(merged)
+                            else:
+                                merged = df_new
+                            # Persist merged real broker candles permanently to data/<sym>_1m.csv
+                            try:
+                                os.makedirs("data", exist_ok=True)
+                                save_path = os.path.join("data", f"{sym_clean.lower()}_{timeframe_minutes}m.csv")
+                                merged.to_csv(save_path, index=False)
+                                logger.info(
+                                    "Cached %d real broker %dm candles for %s -> %s",
+                                    len(merged), timeframe_minutes, sym_clean, save_path,
+                                )
+                            except Exception as save_err:
+                                logger.debug("Could not persist option CSV for %s: %s", sym_clean, save_err)
+                            _index_option_df_to_cache(cache_key, merged)
+                            existing_df = merged
+            except Exception as brk_err:
+                logger.debug("Broker historical option fetch skipped for %s (%s): %s", sym_clean, t_d, brk_err)
 
-        _OPTION_MARKET_CACHE[cache_key] = dt_map
+    return existing_df if (existing_df is not None and not existing_df.empty) else None
 
-    dt_dict = _OPTION_MARKET_CACHE.get(cache_key)
-    if not dt_dict:
+
+def get_option_market_candle(
+    contract_symbol: str,
+    candle_dt: Any,
+    timeframe_minutes: int = 1,
+    auto_fetch_broker: bool = True,
+) -> Optional[Dict[str, float]]:
+    """
+    Retrieves live / actual market candle for the contract at the specified datetime.
+    Automatically fetches and caches real broker candles from Angel One SmartAPI when
+    missing locally for unexpired contracts.
+    Returns dict with keys: open, high, low, close, volume or None if not found.
+    """
+    if not contract_symbol:
         return None
 
     if isinstance(candle_dt, str):
@@ -485,13 +768,30 @@ def get_option_market_candle(
             candle_dt = pd.to_datetime(candle_dt)
         except Exception:
             return None
-
     if hasattr(candle_dt, "to_pydatetime"):
         candle_dt = candle_dt.to_pydatetime()
     if hasattr(candle_dt, "tzinfo") and candle_dt.tzinfo is not None:
         candle_dt = candle_dt.replace(tzinfo=None)
 
+    target_d = candle_dt.date() if hasattr(candle_dt, "date") else None
+    sym_clean = str(contract_symbol).strip().upper().replace(" ", "")
+    cache_key = f"{sym_clean}_{timeframe_minutes}"
+
+    # Ensure local CSV (and broker auto-fetch if missing target_date) is loaded
+    dt_dict = _OPTION_MARKET_CACHE.get(cache_key)
     norm_dt = candle_dt.replace(second=0, microsecond=0)
+    if dt_dict is None or (norm_dt not in dt_dict and auto_fetch_broker):
+        get_option_market_dataframe(
+            contract_symbol=sym_clean,
+            target_date=target_d,
+            timeframe_minutes=timeframe_minutes,
+            auto_fetch_broker=auto_fetch_broker,
+        )
+        dt_dict = _OPTION_MARKET_CACHE.get(cache_key)
+
+    if not dt_dict:
+        return None
+
     if norm_dt in dt_dict:
         return dt_dict[norm_dt]
 
@@ -783,16 +1083,27 @@ def parse_strength_value(val) -> Optional[float]:
 
 
 def get_oipulse_record_from_db(
-    candle_dt: datetime, db_path: str = "data/backtest.db"
+    candle_dt: datetime, db_path: str = "data/backtest.db", underlying: str = "NIFTY"
 ) -> Tuple[Optional[float], Optional[float]]:
     """
-    Queries oi_strength table in SQLite DB for matching Date and Time.
+    Queries the index-specific OI Pulse table in SQLite DB for matching Date and Time:
+      - SENSEX -> `oi_strength_sensex` (LTP >= 50000)
+      - NIFTY  -> `oi_strength` (LTP 10000..45000)
     Date in DB is formatted as DD-MM-YYYY (e.g. 01-09-2026).
     Time in DB is formatted as HH:MM:SS (e.g. 13:21:00).
     Returns (ltp, oi_strength).
     """
     if not os.path.exists(db_path):
         return None, None
+
+    und = str(underlying or "NIFTY").strip().upper()
+    is_sensex = (und == "SENSEX")
+    table_name = "oi_strength_sensex" if is_sensex else "oi_strength"
+    ltp_clause = (
+        "CAST(LTP AS REAL) >= 50000.0"
+        if is_sensex
+        else ("CAST(LTP AS REAL) >= 10000.0 AND CAST(LTP AS REAL) <= 45000.0" if und == "NIFTY" else "CAST(LTP AS REAL) > 0")
+    )
 
     date_str1 = candle_dt.strftime("%d-%m-%Y")
     date_str2 = candle_dt.strftime("%Y-%m-%d")
@@ -803,14 +1114,14 @@ def get_oipulse_record_from_db(
         cur = conn.cursor()
 
         # Check table existence
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='oi_strength'")
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
         if not cur.fetchone():
             conn.close()
             return None, None
 
         # 1. Exact match on Date and Time
         cur.execute(
-            "SELECT LTP, Strength FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time = ? LIMIT 1",
+            f"SELECT LTP, Strength FROM {table_name} WHERE (Date = ? OR Date = ?) AND Time = ? AND {ltp_clause} LIMIT 1",
             (date_str1, date_str2, time_str),
         )
         row = cur.fetchone()
@@ -818,7 +1129,7 @@ def get_oipulse_record_from_db(
         # 2. Fallback to latest reading <= candle time on that date
         if not row:
             cur.execute(
-                "SELECT LTP, Strength FROM oi_strength WHERE (Date = ? OR Date = ?) AND Time <= ? ORDER BY Time DESC LIMIT 1",
+                f"SELECT LTP, Strength FROM {table_name} WHERE (Date = ? OR Date = ?) AND Time <= ? AND {ltp_clause} ORDER BY Time DESC LIMIT 1",
                 (date_str1, date_str2, time_str),
             )
             row = cur.fetchone()
@@ -826,7 +1137,7 @@ def get_oipulse_record_from_db(
         # 3. Fallback to first reading on that date
         if not row:
             cur.execute(
-                "SELECT LTP, Strength FROM oi_strength WHERE (Date = ? OR Date = ?) ORDER BY Time ASC LIMIT 1",
+                f"SELECT LTP, Strength FROM {table_name} WHERE (Date = ? OR Date = ?) AND {ltp_clause} ORDER BY Time ASC LIMIT 1",
                 (date_str1, date_str2),
             )
             row = cur.fetchone()
@@ -839,7 +1150,7 @@ def get_oipulse_record_from_db(
             return ltp, oi_strength
 
     except Exception as e:
-        logger.debug("Error reading oi_strength from DB: %s", e)
+        logger.debug("Error reading %s from DB: %s", table_name, e)
 
     return None, None
 
@@ -868,7 +1179,7 @@ def resolve_oipulse_option(
     ltp = live_ltp
     oi_strength = live_strength
     if ltp is None or oi_strength is None:
-        db_ltp, db_strength = get_oipulse_record_from_db(candle_dt, db_path=db_path)
+        db_ltp, db_strength = get_oipulse_record_from_db(candle_dt, db_path=db_path, underlying=und)
         if ltp is None:
             ltp = db_ltp
         if oi_strength is None:
@@ -931,6 +1242,7 @@ def get_live_oipulse_status(
     db_path: str = "data/backtest.db",
     ce_strength: float = 20.0,
     pe_strength: float = -20.0,
+    live_spot_ltp: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Fetches the latest dynamic 1-minute OI Pulse trigger from the SQLite DB/scheduler,
@@ -946,31 +1258,7 @@ def get_live_oipulse_status(
         db_p = project_root / db_path
 
     und = underlying.strip().upper()
-    row = None
-    if und == "SENSEX":
-        sensex_cache = db_p.parent / "oipulse_sensex_live_cache.json"
-        if sensex_cache.exists():
-            try:
-                with open(sensex_cache, "r", encoding="utf-8") as sf:
-                    row = json.load(sf)
-            except Exception:
-                pass
-        if not row:
-            try:
-                conn_s = sqlite3.connect(db_p, timeout=2.0)
-                cs = conn_s.cursor()
-                cs.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='oi_strength_sensex'")
-                if cs.fetchone():
-                    cs.execute("SELECT id, Date, Time, LTP, Strength, Trigger_Time, Trigger_Count FROM oi_strength_sensex ORDER BY id DESC LIMIT 1")
-                    s_row = cs.fetchone()
-                    if s_row:
-                        row = {"id": s_row[0], "Date": s_row[1], "Time": s_row[2], "LTP": float(s_row[3]), "Strength": s_row[4], "Trigger_Time": s_row[5], "Trigger_Count": s_row[6] if len(s_row) > 6 else 1}
-                conn_s.close()
-            except Exception:
-                pass
-
-    if not row:
-        row = get_latest_oipulse_row(db_p, prefer_memory=True)
+    row = get_latest_oipulse_row(db_p, prefer_memory=True, underlying=und)
 
     if not row:
         now = datetime.now()
@@ -978,7 +1266,7 @@ def get_live_oipulse_status(
         if day_name in ("Saturday", "Sunday"):
             day_name = "Friday"
         is_exp = is_nifty_expiry_day(now.date(), underlying=underlying)
-        default_ltp = 80000.0 if und == "SENSEX" else 22600.0
+        default_ltp = float(live_spot_ltp) if (und == "SENSEX" and live_spot_ltp and float(live_spot_ltp) > 40000.0) else (80000.0 if und == "SENSEX" else 22600.0)
         return {
             "has_data": False,
             "trigger_no": 1,
@@ -1000,7 +1288,7 @@ def get_live_oipulse_status(
             "weekday": day_name,
             "is_expiry_day": is_exp,
             "expiry_tag": "🔥 Expiry Day (Holiday Preponed)" if (is_exp and ((day_name != "Tuesday" and und != "SENSEX") or (day_name != "Thursday" and und == "SENSEX"))) else ("🔥 Expiry Day" if is_exp else "Non-Expiry"),
-            "adjustment": -100 if is_exp else WEEKDAY_ADJUSTMENTS.get(day_name, 0),
+            "adjustment": 0 if und == "SENSEX" else (-100 if is_exp else WEEKDAY_ADJUSTMENTS.get(day_name, 0)),
         }
 
     raw_tc = row.get("Trigger_Count")
@@ -1015,17 +1303,34 @@ def get_live_oipulse_status(
     date_str = str(row.get("Date") or "").strip()
     time_str = str(row.get("Time") or "").strip()
     ltp = float(row.get("LTP") or 0.0)
-    if und == "SENSEX" and ltp < 50000.0:
-        try:
-            from app.gateways.gateway_factory import get_gateway
-            gw_bse = get_gateway("ANGELONE")
-            spot_q = gw_bse.get_ltp("SENSEX")
-            if spot_q and float(spot_q) > 50000:
-                ltp = float(spot_q)
-            else:
+    if und == "SENSEX":
+        if live_spot_ltp is not None and float(live_spot_ltp) > 40000.0:
+            ltp = float(live_spot_ltp)
+        elif ltp < 50000.0:
+            try:
+                from app.gateways.gateway_factory import get_gateway
+                gw_bse = get_gateway("ANGELONE")
+                spot_q = gw_bse.get_ltp("SENSEX")
+                if spot_q and float(spot_q) > 50000:
+                    ltp = float(spot_q)
+                else:
+                    ltp = 80000.0
+            except Exception:
                 ltp = 80000.0
-        except Exception:
-            ltp = 80000.0
+    elif und == "NIFTY":
+        if live_spot_ltp is not None and is_valid_spot_for_underlying(float(live_spot_ltp), "NIFTY"):
+            ltp = float(live_spot_ltp)
+        elif not is_valid_spot_for_underlying(ltp, "NIFTY"):
+            # Guard against cross-index LTP pollution (e.g. ~84k SENSEX LTP cached in oipulse_live_cache.json)
+            ltp = 0.0
+            try:
+                from app.gateways.gateway_factory import get_gateway
+                gw_nse = get_gateway("ANGELONE")
+                spot_q = gw_nse.get_ltp("NIFTY")
+                if spot_q and is_valid_spot_for_underlying(float(spot_q), "NIFTY"):
+                    ltp = float(spot_q)
+            except Exception:
+                pass
     strength_str = str(row.get("Strength") or "0%").strip()
     strength_val = parse_strength_value(strength_str)
     if strength_val is None:
@@ -1109,6 +1414,6 @@ def get_live_oipulse_status(
         "weekday": current_day,
         "is_expiry_day": is_exp,
         "expiry_tag": "🔥 Expiry Day (Holiday Preponed)" if (is_exp and current_day != normal_exp_day) else ("🔥 Expiry Day" if is_exp else "Non-Expiry"),
-        "adjustment": -100 if is_exp else adj_table.get(current_day, 0),
+        "adjustment": 0 if und == "SENSEX" else (-100 if is_exp else adj_table.get(current_day, 0)),
     }
 

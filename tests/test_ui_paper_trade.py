@@ -1107,4 +1107,167 @@ def test_cushion_ribbon_metrics_dynamic_states():
     assert m_prof["prog_pct"] == pytest.approx(40.0, abs=0.1)
 
 
+def test_resolve_dual_ce_pe_watchlist_weekday_conditions():
+    """
+    Verifies dual CE & PE watchlist resolution w.r.t. weekday & expiry conditions:
+    - Wednesday NIFTY spot 26000 -> 26350 CE and 25650 PE (Adj: +350)
+    - Thursday NIFTY spot 26000  -> 26250 CE and 25750 PE (Adj: +250)
+    - Friday NIFTY spot 26000    -> 26150 CE and 25850 PE (Adj: +150)
+    - Monday NIFTY spot 26000    -> 26000 CE and 26000 PE (Adj: 0)
+    - Tuesday / Expiry NIFTY 26000 -> 25900 CE and 26100 PE (Adj: -100)
+    - SENSEX always resolves ATM 100-multiple for both CE & PE.
+    """
+    from app.strategy.oipulse_resolver import resolve_dual_ce_pe_watchlist
+
+    # Wednesday 2026-12-02, NIFTY spot 26000 -> 26350 CE & 25650 PE
+    wed = resolve_dual_ce_pe_watchlist(26000.0, underlying="NIFTY", candle_date=date(2026, 12, 2))
+    assert wed["weekday"] == "Wednesday"
+    assert wed["adjustment"] == 350
+    assert wed["ce_strike"] == 26350
+    assert wed["pe_strike"] == 25650
+    assert wed["ce_symbol"].endswith("26350CE")
+    assert wed["pe_symbol"].endswith("25650PE")
+    assert wed["ce_valid"] is True and wed["pe_valid"] is True
+
+    # Thursday 2026-12-03 -> +250
+    thu = resolve_dual_ce_pe_watchlist(26000.0, underlying="NIFTY", candle_date=date(2026, 12, 3))
+    assert thu["ce_strike"] == 26250
+    assert thu["pe_strike"] == 25750
+
+    # Friday 2026-12-04 -> +150
+    fri = resolve_dual_ce_pe_watchlist(26000.0, underlying="NIFTY", candle_date=date(2026, 12, 4))
+    assert fri["ce_strike"] == 26150
+    assert fri["pe_strike"] == 25850
+
+    # Monday 2026-11-30 (non-expiry) -> 0
+    mon = resolve_dual_ce_pe_watchlist(26000.0, underlying="NIFTY", candle_date=date(2026, 11, 30))
+    assert mon["ce_strike"] == 26000
+    assert mon["pe_strike"] == 26000
+
+    # Tuesday 2026-12-01 (expiry) -> -100
+    tue = resolve_dual_ce_pe_watchlist(26000.0, underlying="NIFTY", candle_date=date(2026, 12, 1))
+    assert tue["is_expiry_day"] is True
+    assert tue["adjustment"] == -100
+    assert tue["ce_strike"] == 25900
+    assert tue["pe_strike"] == 26100
+
+    # SENSEX Wednesday 2026-12-02, spot 83540 -> ATM 83500 CE & 83500 PE
+    sx = resolve_dual_ce_pe_watchlist(83540.0, underlying="SENSEX", candle_date=date(2026, 12, 2))
+    assert sx["adjustment"] == 0
+    assert sx["ce_strike"] == 83500
+    assert sx["pe_strike"] == 83500
+    assert sx["ce_symbol"].endswith("83500CE")
+    assert sx["pe_symbol"].endswith("83500PE")
+
+
+def test_select_dual_option_long_entry_watches_both_ce_and_pe():
+    """
+    Verifies dual CE/PE signal watcher:
+    - Initiates BUY LONG whenever EITHER CE or PE has signal == LONG and score > +5 (MIN_OPTION_LONG_SCORE),
+      even when OI strength points the opposite direction or is neutral.
+    - Blocks entry when score <= +5 or signal != LONG.
+    - Picks higher score when both qualify; breaks ties using OI strength.
+    """
+    from app.ui.paper_trade_app import MIN_OPTION_LONG_SCORE, select_dual_option_long_entry
+
+    assert MIN_OPTION_LONG_SCORE == 5
+
+    # 1. PE matches LONG with score +6 (> +5) even while OI strength is +45% (CE bias) -> initiates PE BUY LONG
+    ce_weak = {"symbol": "NIFTY26D0826350CE", "option_type": "CE", "signal": "LONG", "score": 4, "ltp": 120.0, "is_signal_bar_close": True}
+    pe_strong = {"symbol": "NIFTY26D0825650PE", "option_type": "PE", "signal": "LONG", "score": 6, "ltp": 145.0, "is_signal_bar_close": True}
+    picked = select_dual_option_long_entry(ce_weak, pe_strong, long_th=1, side_val="BOTH", oi_strength_val=45.0)
+    assert picked is not None
+    assert picked["option_type"] == "PE"
+    assert picked["symbol"] == "NIFTY26D0825650PE"
+    assert picked["score"] == 6
+
+    # 2. CE matches LONG with score +7 (> +5) even while OI strength is -60% (PE bias) -> initiates CE BUY LONG
+    ce_strong = {"symbol": "NIFTY26D0826350CE", "option_type": "CE", "signal": "LONG", "score": 7, "ltp": 135.0, "is_signal_bar_close": True}
+    pe_weak = {"symbol": "NIFTY26D0825650PE", "option_type": "PE", "signal": "HOLD", "score": 2, "ltp": 110.0, "is_signal_bar_close": True}
+    picked2 = select_dual_option_long_entry(ce_strong, pe_weak, long_th=1, side_val="BOTH", oi_strength_val=-60.0)
+    assert picked2 is not None
+    assert picked2["option_type"] == "CE"
+    assert picked2["symbol"] == "NIFTY26D0826350CE"
+
+    # 3. Boundary check: score == 5 is NOT strictly > +5 -> blocked
+    ce_eq5 = {"symbol": "NIFTY26D0826350CE", "option_type": "CE", "signal": "LONG", "score": 5, "ltp": 120.0, "is_signal_bar_close": True}
+    pe_eq5 = {"symbol": "NIFTY26D0825650PE", "option_type": "PE", "signal": "LONG", "score": 5, "ltp": 120.0, "is_signal_bar_close": True}
+    assert select_dual_option_long_entry(ce_eq5, pe_eq5, long_th=1, side_val="BOTH") is None
+
+    # 4. Both qualify -> higher score wins
+    ce_s6 = {"symbol": "NIFTY26D0826350CE", "option_type": "CE", "signal": "LONG", "score": 6, "ltp": 120.0, "is_signal_bar_close": True}
+    pe_s8 = {"symbol": "NIFTY26D0825650PE", "option_type": "PE", "signal": "LONG", "score": 8, "ltp": 140.0, "is_signal_bar_close": True}
+    picked3 = select_dual_option_long_entry(ce_s6, pe_s8, long_th=1, side_val="BOTH", oi_strength_val=50.0)
+    assert picked3["option_type"] == "PE" and picked3["score"] == 8
+
+    # 5. Tied scores -> OI strength direction breaks tie
+    pe_s6 = {"symbol": "NIFTY26D0825650PE", "option_type": "PE", "signal": "LONG", "score": 6, "ltp": 140.0, "is_signal_bar_close": True}
+    picked_tie_pe = select_dual_option_long_entry(ce_s6, pe_s6, long_th=1, side_val="BOTH", oi_strength_val=-35.0)
+    assert picked_tie_pe["option_type"] == "PE"
+    picked_tie_ce = select_dual_option_long_entry(ce_s6, pe_s6, long_th=1, side_val="BOTH", oi_strength_val=35.0)
+    assert picked_tie_ce["option_type"] == "CE"
+
+    # 6. Raw index symbol or unclosed bar -> blocked
+    raw_idx = {"symbol": "NIFTY", "option_type": "CE", "signal": "LONG", "score": 9, "ltp": 26000.0, "is_signal_bar_close": True}
+    unclosed = {"symbol": "NIFTY26D0825650PE", "option_type": "PE", "signal": "LONG", "score": 9, "ltp": 140.0, "is_signal_bar_close": False}
+    assert select_dual_option_long_entry(raw_idx, unclosed, long_th=1, side_val="BOTH") is None
+
+
+def test_dual_ce_pe_score_details_and_watchtower_rendering():
+    """
+    Verifies that Score details of Signal Bar Close and Watchtower render distinct CE & PE
+    labels, instrument badges, and BUY LONG (> +5) match indicators for both instruments.
+    """
+    from unittest.mock import MagicMock, patch
+    from datetime import time as dt_time
+    from app.ui.paper_trade_app import build_score_details_html, render_paper_trade_hud_and_watchtower
+
+    ce_html = build_score_details_html(
+        strategy_name="Rolling+50",
+        indicator_scores={"ema": 1, "rsi": 1, "macd": 1, "vwap": 1, "adx": 1, "supertrend": 1},
+        latest_score=6,
+        bar_closed_at_str="10:15:00",
+        instrument_symbol="NIFTY26D0826350CE",
+    )
+    pe_html = build_score_details_html(
+        strategy_name="Rolling+50",
+        indicator_scores={"ema": 0, "rsi": 0},
+        latest_score=2,
+        bar_closed_at_str="10:15:00",
+        instrument_symbol="NIFTY26D0825650PE",
+    )
+    assert "NIFTY26D0826350CE" in ce_html
+    assert "BUY LONG MATCH" in ce_html
+    assert "NIFTY26D0825650PE" in pe_html
+    assert "BUY Long Trigger: Score &gt; +5" in pe_html
+
+    mock_st = MagicMock()
+    mock_st.columns.return_value = [MagicMock(), MagicMock(), MagicMock(), MagicMock()]
+    with patch("app.ui.paper_trade_app.st", mock_st):
+        for sym, sc in (("NIFTY26D0826350CE", 6), ("NIFTY26D0825650PE", 2)):
+            render_paper_trade_hud_and_watchtower(
+                is_live_running=True,
+                active_open_trade=None,
+                live_ltp=150.0,
+                candles_df=pd.DataFrame(),
+                timeframe_m=1,
+                strategy_sq_time=dt_time(15, 15),
+                rem_seconds=25,
+                next_check_str="10:16:00",
+                latest_score=sc,
+                sig_disp="LONG" if sc > 5 else "HOLD",
+                sig_color="#00e676" if sc > 5 else "#ffd600",
+                long_th=1,
+                short_th=-1,
+                lot_size=65,
+                selected_strat="Rolling+50",
+                active_instrument=sym,
+                broker_name="Kotak Paper Engine",
+            )
+    expander_titles = [call.args[0] for call in mock_st.expander.call_args_list]
+    assert any("NIFTY26D0826350CE" in t for t in expander_titles)
+    assert any("NIFTY26D0825650PE" in t for t in expander_titles)
+
+
+
 

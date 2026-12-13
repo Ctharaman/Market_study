@@ -5,6 +5,7 @@ Supports automated 2FA TOTP login via PyOTP, live order routing, paper simulatio
 RMS compliance (SL-Limit for Options, 0.05 tick size), and position reconciliation.
 """
 
+import ipaddress
 import os
 import re
 import time
@@ -45,12 +46,23 @@ class AngelOneGateway(BaseBrokerGateway):
     - Paper simulation fallback when credentials are not configured or live_order_routing is False.
     """
 
-    def __init__(self, cost_cfg: Optional[CostConfig] = None):
-        self.api_key = os.getenv("ANGEL_API_KEY", "").strip()
-        self.client_code = os.getenv("ANGEL_CLIENT_CODE", "").strip()
-        self.pin = os.getenv("ANGEL_PIN", "").strip()
-        self.totp_key = os.getenv("ANGEL_TOTP_KEY", "").strip()
-        
+    def __init__(self, cost_cfg: Optional[CostConfig] = None, account_profile: str = "SEETHA"):
+        profile = str(account_profile or "SEETHA").strip().upper()
+        if any(tok in profile for tok in ("DEVILAKSHMI", "S51865338", "CHILD", "SECONDARY")):
+            self.account_profile = "DEVILAKSHMI"
+            self.account_name = "DEVILAKSHMI"
+        else:
+            self.account_profile = "SEETHA"
+            self.account_name = "Seetha"
+        self.account_label = f"ANGELONE - {self.account_name}"
+
+        self.api_key = ""
+        self.api_app_name = ""
+        self.client_code = ""
+        self.pin = ""
+        self.totp_key = ""
+        self._load_credentials_from_env()
+
         # Product default: BO (ROBO Bracket Order: Entry, SL, Target in 1 order), CARRYFORWARD (CF) or INTRADAY (MIS)
         raw_prod = os.getenv("ANGEL_DEFAULT_PRODUCT", "BO").strip().upper()
         if "BO" in raw_prod or "ROBO" in raw_prod:
@@ -60,25 +72,9 @@ class AngelOneGateway(BaseBrokerGateway):
         else:
             self.default_product = "INTRADAY"
 
-        # Copy Trading Configuration (Account 2 - Child)
-        self.copy_enabled = os.getenv("ANGEL_COPY_ENABLED", "FALSE").strip().upper() in ("TRUE", "1", "YES", "ON")
-        self.child_name = os.getenv("ANGEL_CHILD1_NAME", "SANKAR DEVILAKSHMI").strip()
-        self.child_client_code = os.getenv("ANGEL_CHILD1_CLIENT_CODE", "S51865338").strip()
-        self.child_api_key = os.getenv("ANGEL_CHILD1_API_KEY", "").strip()
-        self.child_pin = os.getenv("ANGEL_CHILD1_PIN", "").strip()
-        self.child_totp_key = os.getenv("ANGEL_CHILD1_TOTP_KEY", "").strip()
-        try:
-            self.child_multiplier = float(os.getenv("ANGEL_CHILD1_QTY_MULTIPLIER", "1.0"))
-        except Exception:
-            self.child_multiplier = 1.0
-
-        self._child_smart_api: Optional[Any] = None
-        self._child_auth_data: Optional[Dict[str, Any]] = None
-        self._child_last_auth_time: Optional[datetime] = None
-        self._last_child_error: Optional[str] = None
         self._resolved_public_ip: str = ""
         self._live_public_ip_cache: Optional[tuple] = None
-        
+
         self.live_order_routing = False
         self._smart_api: Optional[Any] = None
         self._auth_data: Optional[Dict[str, Any]] = None
@@ -97,8 +93,51 @@ class AngelOneGateway(BaseBrokerGateway):
         self._cache_file = os.path.join("data", "angel_tokens_cache.json")
         self._load_token_cache()
         self._candle_cache: Dict[str, Any] = {}
-        self._quote_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._quote_cache: Dict[str, Any] = {}
         self._last_ltp: Dict[str, float] = {}
+
+    def _load_credentials_from_env(self) -> None:
+        """Loads SmartAPI credentials for this Angel One account profile from environment variables."""
+        if self.account_profile == "DEVILAKSHMI":
+            self.api_key = (
+                os.getenv("ANGEL_DEVILAKSHMI_API_KEY", "").strip()
+                or os.getenv("ANGEL_CHILD1_API_KEY", self.api_key).strip()
+            )
+            self.api_app_name = (
+                os.getenv("ANGEL_DEVILAKSHMI_APP_NAME", "").strip()
+                or os.getenv("ANGEL_CHILD1_APP_NAME", self.api_app_name).strip()
+            )
+            self.client_code = (
+                os.getenv("ANGEL_DEVILAKSHMI_CLIENT_CODE", "").strip()
+                or os.getenv("ANGEL_CHILD1_CLIENT_CODE", self.client_code or "S51865338").strip()
+            )
+            self.pin = (
+                os.getenv("ANGEL_DEVILAKSHMI_PIN", "").strip()
+                or os.getenv("ANGEL_CHILD1_PIN", self.pin).strip()
+            )
+            self.totp_key = (
+                os.getenv("ANGEL_DEVILAKSHMI_TOTP_KEY", "").strip()
+                or os.getenv("ANGEL_CHILD1_TOTP_KEY", self.totp_key).strip()
+            )
+        else:
+            self.api_key = os.getenv("ANGEL_API_KEY", self.api_key).strip()
+            self.api_app_name = (
+                os.getenv("ANGEL_APP_NAME", "").strip()
+                or self.api_app_name
+                or "TradingStudioLive3"
+            )
+            self.client_code = os.getenv("ANGEL_CLIENT_CODE", self.client_code).strip()
+            self.pin = os.getenv("ANGEL_PIN", self.pin).strip()
+            self.totp_key = os.getenv("ANGEL_TOTP_KEY", self.totp_key).strip()
+
+    def _configured_public_ip(self) -> str:
+        if self.account_profile == "DEVILAKSHMI":
+            return (
+                os.getenv("ANGEL_DEVILAKSHMI_PUBLIC_IP", "").strip()
+                or os.getenv("ANGEL_CHILD1_PUBLIC_IP", "").strip()
+                or os.getenv("ANGEL_CLIENT_PUBLIC_IP", "").strip()
+            )
+        return os.getenv("ANGEL_CLIENT_PUBLIC_IP", "").strip()
 
     @property
     def gateway_name(self) -> str:
@@ -109,54 +148,69 @@ class AngelOneGateway(BaseBrokerGateway):
     # ==============================================================================
 
     def is_connected(self) -> bool:
-        """Checks if active authenticated SmartAPI session is present for Master account."""
+        """Checks if active authenticated SmartAPI session is present for this account."""
         if not _SMART_API_AVAILABLE:
             return False
         return bool(self._smart_api and self._auth_data and self._auth_data.get("status"))
-
-    def is_child_connected(self) -> bool:
-        """Checks if active authenticated SmartAPI session is present for Account 2 (Child)."""
-        if not _SMART_API_AVAILABLE or not self.copy_enabled:
-            return False
-        return bool(self._child_smart_api and self._child_auth_data and self._child_auth_data.get("status"))
 
     def _detect_live_public_ip(self) -> str:
         """Fetches current outbound public IPv4 address (cached for 5 minutes)."""
         now_ts = time.time()
         if self._live_public_ip_cache and (now_ts - self._live_public_ip_cache[0]) < 300.0:
             return self._live_public_ip_cache[1]
-        for url in ("https://api.ipify.org", "https://checkip.amazonaws.com", "https://icanhazip.com"):
+        for url in ("https://api.ipify.org", "https://checkip.amazonaws.com", "https://ipv4.icanhazip.com"):
             try:
                 import requests
                 resp = requests.get(url, timeout=2.5)
                 if resp.status_code == 200 and resp.text.strip():
                     ip_val = resp.text.strip()
+                    ipaddress.IPv4Address(ip_val)
                     self._live_public_ip_cache = (now_ts, ip_val)
                     return ip_val
             except Exception:
                 continue
         return ""
 
-    def _resolve_client_public_ip(self, child: bool = False) -> str:
+    def _place_order_sdk(self, order_params: Dict[str, Any]) -> Any:
+        """Uses placeOrderFullResponse on real SmartConnect so broker errorCode/message (e.g. AG7002) is never swallowed as None."""
+        if (
+            self._smart_api is not None
+            and type(self._smart_api).__name__ == "SmartConnect"
+            and hasattr(self._smart_api, "placeOrderFullResponse")
+        ):
+            return self._smart_api.placeOrderFullResponse(order_params)
+        return self._smart_api.placeOrder(order_params)
+
+    def _format_order_error(self, action: str, err: Any) -> str:
+        """Enriches Angel One order rejections (especially AG7002 IP whitelist mismatches) with actionable diagnostics."""
+        err_str = str(err or "Unknown broker error")
+        low = err_str.lower()
+        if "ag7002" in low or "not a registered ip" in low:
+            live_ip = self._detect_live_public_ip() or self._resolved_public_ip or self._configured_public_ip()
+            key_hint = self.api_key or "UNSET"
+            app_hint = self.api_app_name or "UNSET"
+            return (
+                f"{action} rejected (AG7002 IP Whitelist Mismatch): {err_str} | "
+                f"Account={self.account_label}, API Key={key_hint} (App={app_hint}), "
+                f"Outbound IP={live_ip}. Whitelist {live_ip} on the Angel One SmartAPI app owning API key '{key_hint}' "
+                f"(or update ANGEL_API_KEY in .env to the whitelisted app's key)."
+            )
+        return f"{action} rejected: {err_str}"
+
+    def _resolve_client_public_ip(self) -> str:
         """
         Resolves X-ClientPublicIP for Angel One SmartAPI headers.
-        - Child account checks ANGEL_CHILD1_PUBLIC_IP first, then ANGEL_CLIENT_PUBLIC_IP.
         - Falls back to live outbound public IP if not configured in .env.
         - Logs a warning if configured IP differs from live outbound public IP.
         """
-        cfg_ip = ""
-        if child:
-            cfg_ip = os.getenv("ANGEL_CHILD1_PUBLIC_IP", "").strip()
-        if not cfg_ip:
-            cfg_ip = os.getenv("ANGEL_CLIENT_PUBLIC_IP", "").strip()
-
+        cfg_ip = self._configured_public_ip()
         live_ip = self._detect_live_public_ip()
         if cfg_ip:
             if live_ip and cfg_ip != live_ip:
                 logger.warning(
                     "Angel One IP mismatch (%s): configured %s != current machine public IP %s. "
                     "Update ANGEL_CLIENT_PUBLIC_IP in .env or SmartAPI static IP whitelist if AG7002 occurs.",
-                    "Child" if child else "Master",
+                    self.account_label,
                     cfg_ip,
                     live_ip,
                 )
@@ -166,68 +220,9 @@ class AngelOneGateway(BaseBrokerGateway):
         self._resolved_public_ip = live_ip
         return live_ip
 
-    def login_child(self) -> bool:
-        """Authenticates Account 2 (Child - S51865338) with Angel One SmartAPI using PyOTP TOTP token."""
-        if not _SMART_API_AVAILABLE:
-            return False
-
-        try:
-            from dotenv import load_dotenv, find_dotenv
-            dotenv_path = find_dotenv(usecwd=True)
-            if not dotenv_path:
-                dotenv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env")
-            load_dotenv(dotenv_path, override=True)
-        except Exception:
-            pass
-
-        self.copy_enabled = os.getenv("ANGEL_COPY_ENABLED", "TRUE").strip().upper() in ("1", "TRUE", "YES")
-        if not self.copy_enabled:
-            return False
-
-        self.child_api_key = os.getenv("ANGEL_CHILD1_API_KEY", self.child_api_key).strip()
-        self.child_client_code = os.getenv("ANGEL_CHILD1_CLIENT_CODE", self.child_client_code).strip()
-        self.child_pin = os.getenv("ANGEL_CHILD1_PIN", self.child_pin).strip()
-        self.child_totp_key = os.getenv("ANGEL_CHILD1_TOTP_KEY", self.child_totp_key).strip()
-        self.child_name = os.getenv("ANGEL_CHILD1_NAME", self.child_name).strip()
-
-        if not (self.child_api_key and self.child_client_code and self.child_pin and self.child_totp_key):
-            logger.info("Angel One Child Account 2 (%s) credentials pending in .env", self.child_client_code)
-            return False
-
-        try:
-            totp = pyotp.TOTP(self.child_totp_key).now()
-            self._child_smart_api = SmartConnect(api_key=self.child_api_key)
-
-            client_ip = self._resolve_client_public_ip(child=True)
-            if client_ip:
-                self._child_smart_api.clientPublicIp = client_ip
-                self._child_smart_api.clientPublicIP = client_ip
-
-            session_resp = self._child_smart_api.generateSession(self.child_client_code, self.child_pin, totp)
-            if isinstance(session_resp, dict) and session_resp.get("status"):
-                self._child_auth_data = session_resp
-                self._child_last_auth_time = datetime.now()
-                self._last_child_error = None
-                if hasattr(self._child_smart_api, "_routes"):
-                    for rk in ["api.gtt.create", "api.gtt.modify", "api.gtt.cancel"]:
-                        if rk in self._child_smart_api._routes:
-                            self._child_smart_api._routes[rk] = self._child_smart_api._routes[rk].replace("/gtt-service", "")
-                logger.info("Angel One Child Account 2 (%s - %s) authenticated successfully (IP: %s)", self.child_client_code, self.child_name, client_ip or "auto")
-                return True
-            else:
-                err = session_resp.get("message") if isinstance(session_resp, dict) else str(session_resp)
-                self._last_child_error = f"Login failed: {err}"
-                logger.warning("Angel One Child Account 2 (%s) login failed: %s", self.child_client_code, err)
-                return False
-        except Exception as e:
-            self._last_child_error = f"Login exception: {e}"
-            logger.warning("Angel One Child Account 2 (%s) login exception: %s", self.child_client_code, e)
-            return False
-
     def login(self, *args: Any, **kwargs: Any) -> bool:
         """
-        Authenticates with Angel One SmartAPI using Client Code, PIN, and PyOTP TOTP token.
-        Also connects Account 2 (Child) if copy trading is enabled.
+        Authenticates this Angel One SmartAPI account using Client Code, PIN, and PyOTP TOTP token.
         """
         if not _SMART_API_AVAILABLE:
             logger.error("smartapi-python library is not installed.")
@@ -242,88 +237,55 @@ class AngelOneGateway(BaseBrokerGateway):
         except Exception:
             pass
 
-        # Refresh credentials and settings from env in case user updated them
-        self.copy_enabled = os.getenv("ANGEL_COPY_ENABLED", "TRUE").strip().upper() in ("1", "TRUE", "YES")
-        self.api_key = os.getenv("ANGEL_API_KEY", self.api_key).strip()
-        self.client_code = os.getenv("ANGEL_CLIENT_CODE", self.client_code).strip()
-        self.pin = os.getenv("ANGEL_PIN", self.pin).strip()
-        self.totp_key = os.getenv("ANGEL_TOTP_KEY", self.totp_key).strip()
+        # Refresh credentials from env in case user updated them
+        self._load_credentials_from_env()
 
-        master_logged_in = False
         if not (self.api_key and self.client_code and self.pin and self.totp_key):
-            logger.warning("Angel One credentials incomplete in environment (ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_PIN, ANGEL_TOTP_KEY).")
-        else:
-            try:
-                totp = pyotp.TOTP(self.totp_key).now()
-                self._smart_api = SmartConnect(api_key=self.api_key)
+            logger.warning(
+                "%s credentials incomplete in environment (client_code=%s).",
+                self.account_label,
+                self.client_code or "MISSING",
+            )
+            return False
 
-                # Ensure clientPublicIP is dynamically resolved or configured
-                client_ip = self._resolve_client_public_ip(child=False)
-                if client_ip:
-                    self._smart_api.clientPublicIp = client_ip
-                    self._smart_api.clientPublicIP = client_ip
+        try:
+            totp = pyotp.TOTP(self.totp_key).now()
+            new_smart_api = SmartConnect(api_key=self.api_key, timeout=12)
 
-                session_resp = self._smart_api.generateSession(self.client_code, self.pin, totp)
+            # Ensure clientPublicIP is dynamically resolved or configured
+            client_ip = self._resolve_client_public_ip()
+            if client_ip:
+                new_smart_api.clientPublicIp = client_ip
+                new_smart_api.clientPublicIP = client_ip
 
-                if isinstance(session_resp, dict) and session_resp.get("status"):
-                    self._auth_data = session_resp
-                    self._last_auth_time = datetime.now()
-                    # Ensure GTT OCO endpoints use production base route without invalid /gtt-service prefix
-                    if hasattr(self._smart_api, "_routes"):
-                        for rk in ["api.gtt.create", "api.gtt.modify", "api.gtt.cancel"]:
-                            if rk in self._smart_api._routes:
-                                self._smart_api._routes[rk] = self._smart_api._routes[rk].replace("/gtt-service", "")
-                    logger.info("Angel One SmartAPI authenticated successfully for %s", self.client_code)
-                    master_logged_in = True
-                else:
-                    err = session_resp.get("message") if isinstance(session_resp, dict) else str(session_resp)
-                    logger.error("Angel One login failed: %s", err)
-            except Exception as e:
-                logger.error("Angel One login exception: %s", e)
+            session_resp = new_smart_api.generateSession(self.client_code, self.pin, totp)
 
-        # Login child account if enabled
-        if self.copy_enabled:
-            self.login_child()
-
-        return master_logged_in
+            if isinstance(session_resp, dict) and session_resp.get("status"):
+                self._smart_api = new_smart_api
+                self._auth_data = session_resp
+                self._last_auth_time = datetime.now()
+                # Ensure GTT OCO endpoints use production base route without invalid /gtt-service prefix
+                if hasattr(self._smart_api, "_routes"):
+                    for rk in ["api.gtt.create", "api.gtt.modify", "api.gtt.cancel"]:
+                        if rk in self._smart_api._routes:
+                            self._smart_api._routes[rk] = self._smart_api._routes[rk].replace("/gtt-service", "")
+                logger.info("%s authenticated successfully for %s", self.account_label, self.client_code)
+                return True
+            else:
+                err = session_resp.get("message") if isinstance(session_resp, dict) else str(session_resp)
+                logger.error("%s login failed: %s", self.account_label, err)
+                return False
+        except Exception as e:
+            logger.error("%s login exception: %s", self.account_label, e)
+            return False
 
     def ensure_authenticated(self, *args: Any, **kwargs: Any) -> bool:
-        """Re-authenticates Master and Child if session has expired or is not yet initialized."""
-        master_ok = True
+        """Re-authenticates this account if session has expired or is not yet initialized."""
         if self.is_connected():
             if not self._last_auth_time or (datetime.now() - self._last_auth_time).total_seconds() >= 28800:
-                master_ok = self.login()
-        else:
-            master_ok = self.login()
-
-        if self.copy_enabled and (not self.is_child_connected() or not self._child_last_auth_time or (datetime.now() - self._child_last_auth_time).total_seconds() >= 28800):
-            self.login_child()
-
-        return master_ok
-
-    def get_child_balance(self) -> Optional[GatewayBalance]:
-        """Fetches account funds and margin for Account 2 (Child)."""
-        if not (self.copy_enabled and self.is_child_connected() and self._child_smart_api):
-            return None
-        try:
-            resp = self._child_smart_api.rmsLimit()
-            if isinstance(resp, dict) and resp.get("status") and "data" in resp:
-                data = resp["data"]
-                net_avail = float(data.get("net", 0.0) or 0.0)
-                available_cash = float(data.get("availablecash", net_avail) or net_avail)
-                collateral = float(data.get("collateral", 0.0) or 0.0)
-                utilized_margin = float(data.get("utiliseddebits", data.get("utilizeddebits", 0.0)) or 0.0)
-                tot = available_cash + collateral
-                return GatewayBalance(
-                    gateway=f"ANGELONE-CHILD-{self.child_client_code}",
-                    available_margin=round(max(0.0, net_avail), 2),
-                    used_margin=round(utilized_margin, 2),
-                    total_capital=round(tot if tot > 0 else max(100000.0, net_avail), 2),
-                    currency="INR",
-                )
-        except Exception as e:
-            logger.debug("Angel One Child balance query note: %s", e)
-        return None
+                return self.login()
+            return True
+        return self.login()
 
     def get_connection_info(self) -> Dict[str, Any]:
         """Provides gateway connectivity status, latency, and active broker details."""
@@ -331,31 +293,22 @@ class AngelOneGateway(BaseBrokerGateway):
         status_text = "CONNECTED" if connected else ("MOCK_READY" if not self.api_key else "DISCONNECTED")
         client_display = f"{self.client_code[:2]}***{self.client_code[-2:]}" if len(self.client_code) >= 4 else self.client_code
 
-        child_conn = self.is_child_connected()
-        child_display = f"{self.child_client_code[:2]}***{self.child_client_code[-2:]}" if len(self.child_client_code) >= 4 else self.child_client_code
-        child_status = "CONNECTED" if child_conn else ("AWAITING_CREDENTIALS" if not self.child_api_key else "DISCONNECTED")
-
         return {
             "gateway": "Angel One SmartAPI",
             "gateway_name": "ANGELONE",
+            "account_name": self.account_name,
+            "account_profile": self.account_profile,
+            "account_label": self.account_label,
             "connected": connected,
             "status": status_text,
             "client_id": client_display or "AWAITING_AUTH",
+            "client_code": self.client_code,
+            "api_app_name": self.api_app_name,
             "default_product": self.default_product,
             "latency_ms": 32 if connected else 0,
             "brokerage_plan": "iTrade Prime (₹20 per executed order)",
             "live_order_routing": self.live_order_routing,
-            "client_public_ip": self._resolved_public_ip or os.getenv("ANGEL_CLIENT_PUBLIC_IP", "").strip(),
-            "copy_trading": {
-                "enabled": self.copy_enabled,
-                "connected": child_conn,
-                "status": child_status,
-                "child_client_id": child_display,
-                "child_client_code": self.child_client_code,
-                "child_name": self.child_name,
-                "multiplier": self.child_multiplier,
-                "last_error": self._last_child_error,
-            },
+            "client_public_ip": self._resolved_public_ip or self._configured_public_ip(),
         }
 
     # ==============================================================================
@@ -511,7 +464,7 @@ class AngelOneGateway(BaseBrokerGateway):
                 "quantity": str(quantity),
             }
             try:
-                resp = self._smart_api.placeOrder(order_params)
+                resp = self._place_order_sdk(order_params)
                 if isinstance(resp, str) and resp:
                     order_id = f"ANGEL-LIVE-{resp}"
                 elif isinstance(resp, dict) and (resp.get("status") is True or resp.get("success") is True):
@@ -520,10 +473,20 @@ class AngelOneGateway(BaseBrokerGateway):
                         raise RuntimeError(f"Angel One Market Order rejected: No orderid returned ({resp})")
                     order_id = f"ANGEL-LIVE-{data_oid}"
                 else:
-                    err = resp.get("message") if isinstance(resp, dict) else str(resp)
-                    logger.warning("Angel One Market Order rejected: %s", err)
-                    raise RuntimeError(f"Angel One Market Order rejected: {err}")
+                    if isinstance(resp, dict):
+                        ec = resp.get("errorCode") or resp.get("errorcode") or ""
+                        em = resp.get("message") or str(resp)
+                        err = f"[{ec}] {em}".strip() if ec else em
+                    else:
+                        err = str(resp)
+                    msg = self._format_order_error("Angel One Market Order", err)
+                    logger.warning("%s", msg)
+                    raise RuntimeError(msg)
             except Exception as e:
+                if "AG7002 IP Whitelist Mismatch" not in str(e) and ("ag7002" in str(e).lower() or "not a registered ip" in str(e).lower()):
+                    msg = self._format_order_error("Angel One Market Order", e)
+                    logger.error("%s", msg)
+                    raise RuntimeError(msg) from e
                 logger.error("Angel One Market Order execution failed: %s", e)
                 raise
 
@@ -791,7 +754,7 @@ class AngelOneGateway(BaseBrokerGateway):
                 order_params["trailingStopLoss"] = f"{round(trailing_sl_points, 2):.2f}"
 
             try:
-                resp = self._smart_api.placeOrder(order_params)
+                resp = self._place_order_sdk(order_params)
                 if isinstance(resp, str) and resp:
                     order_id = f"ANGEL-LIVE-ROBO-{resp}"
                 elif isinstance(resp, dict) and (resp.get("status") is True or resp.get("success") is True):
@@ -800,10 +763,20 @@ class AngelOneGateway(BaseBrokerGateway):
                         raise RuntimeError(f"Angel One ROBO Order rejected: No orderid returned ({resp})")
                     order_id = f"ANGEL-LIVE-ROBO-{data_oid}"
                 else:
-                    err = resp.get("message") if isinstance(resp, dict) else str(resp)
-                    logger.warning("Angel One ROBO Order rejected: %s", err)
-                    raise RuntimeError(f"Angel One ROBO Order rejected: {err}")
+                    if isinstance(resp, dict):
+                        ec = resp.get("errorCode") or resp.get("errorcode") or ""
+                        em = resp.get("message") or str(resp)
+                        err = f"[{ec}] {em}".strip() if ec else em
+                    else:
+                        err = str(resp)
+                    msg = self._format_order_error("Angel One ROBO Order", err)
+                    logger.warning("%s", msg)
+                    raise RuntimeError(msg)
             except Exception as e:
+                if "AG7002 IP Whitelist Mismatch" not in str(e) and ("ag7002" in str(e).lower() or "not a registered ip" in str(e).lower()):
+                    msg = self._format_order_error("Angel One ROBO Order", e)
+                    logger.error("%s", msg)
+                    raise RuntimeError(msg) from e
                 logger.error("Angel One ROBO Order error: %s", e)
                 raise
 
@@ -879,41 +852,11 @@ class AngelOneGateway(BaseBrokerGateway):
             if is_live and (not robo_order or getattr(robo_order, "status", "") == "REJECTED" or not str(getattr(robo_order, "order_id", "")).startswith("ANGEL-LIVE")):
                 raise RuntimeError(f"Angel One ROBO Order placement failed (order: {getattr(robo_order, 'order_id', 'N/A')})")
 
-            # Parallel Copy to Child Account 2 (S51865338) in BO / ROBO mode
-            child_robo_order = None
-            child_qty = 0
-            if self.copy_enabled and is_live:
-                if not self.is_child_connected():
-                    self.login_child()
-                if self.is_child_connected():
-                    try:
-                        child_qty = max(1, int(round(quantity * self.child_multiplier)))
-                        child_robo_order = self.place_child_robo_bracket_order(
-                            symbol=symbol,
-                            side=side,
-                            quantity=quantity,
-                            price=ref_p,
-                            stoploss_points=round(round(sl_diff / 0.05) * 0.05, 2),
-                            target_points=round(round(tgt_diff / 0.05) * 0.05, 2),
-                            isin=isin,
-                            instrument_key=instrument_key,
-                        )
-                    except Exception as ce:
-                        self._last_child_error = str(ce)
-                        logger.error("Angel One Copy Trading (BO/ROBO) child order execution failed: %s", ce)
-                else:
-                    self._last_child_error = f"Child account {self.child_client_code} not authenticated"
-                    logger.error("Angel One Copy Trading skipped in BO mode: %s", self._last_child_error)
-
             return {
                 "status": "SUCCESS" if robo_order and getattr(robo_order, "status", "") != "REJECTED" else "FAILED",
                 "entry_order": robo_order,
                 "sl_order": robo_order,
                 "target_order": robo_order,
-                "child_entry_order": child_robo_order,
-                "child_robo_order_id": getattr(child_robo_order, "order_id", None) if child_robo_order else None,
-                "child_quantity": child_qty if child_robo_order else 0,
-                "child_error": self._last_child_error if (self.copy_enabled and is_live and not child_robo_order) else None,
                 "symbol": symbol,
                 "side": side,
                 "quantity": quantity,
@@ -1016,28 +959,6 @@ class AngelOneGateway(BaseBrokerGateway):
                 except Exception as te:
                     logger.warning("Angel One automated Target order placement note: %s", te)
 
-        # 3. Parallel Copy to Child Account 2 (S51865338)
-        child_res = {}
-        if self.copy_enabled and is_live:
-            if not self.is_child_connected():
-                self.login_child()
-            if self.is_child_connected():
-                try:
-                    child_res = self._execute_child_regular_flow(
-                        symbol=symbol,
-                        side=side,
-                        quantity=quantity,
-                        stoploss_price=stoploss_price,
-                        target_price=target_price,
-                        product=cf_product,
-                    )
-                except Exception as ce:
-                    self._last_child_error = str(ce)
-                    logger.error("Angel One Copy Trading child order execution failed: %s", ce)
-            else:
-                self._last_child_error = f"Child account {self.child_client_code} not authenticated"
-                logger.error("Angel One Copy Trading skipped: %s", self._last_child_error)
-
         is_success = entry_order is not None and getattr(entry_order, "status", "") != "REJECTED"
         return {
             "status": "SUCCESS" if is_success else "FAILED",
@@ -1046,10 +967,6 @@ class AngelOneGateway(BaseBrokerGateway):
             "target_order": target_order,
             "oco_order": oco_order,
             "oco_rule_id": oco_rule_id,
-            "child_entry_order": child_res.get("child_entry"),
-            "child_oco_rule_id": child_res.get("child_oco_rule_id"),
-            "child_quantity": child_res.get("child_quantity", 0),
-            "child_error": self._last_child_error if (self.copy_enabled and is_live and not child_res.get("child_entry")) else None,
             "symbol": symbol,
             "side": side,
             "quantity": quantity,
@@ -1157,13 +1074,12 @@ class AngelOneGateway(BaseBrokerGateway):
         product: Optional[str] = "CARRYFORWARD",
         isin: Optional[str] = None,
         instrument_key: Optional[str] = None,
-        child_rule_id: Optional[str] = None,
         *args: Any,
         **kwargs: Any,
     ) -> bool:
         """
         Modifies (trails) an active GTT OCO rule on Angel One SmartAPI with new Stop Loss and Target conditions.
-        Corresponds to Angel One portal 'CONFIRM EDIT ORDER' modal. Also modifies Child Account 2 in parallel.
+        Corresponds to Angel One portal 'CONFIRM EDIT ORDER' modal.
         """
         clean_id = (
             str(rule_id)
@@ -1205,21 +1121,6 @@ class AngelOneGateway(BaseBrokerGateway):
                 logger.error("Angel One gttModifyRule error for %s: %s", clean_id, e)
                 master_ok = False
 
-        # Modify Child Account 2 GTT OCO rule in parallel
-        c_id = child_rule_id or kwargs.get("child_oco_rule_id")
-        if c_id and self.copy_enabled and self.is_child_connected():
-            try:
-                self.modify_child_oco_rule(
-                    rule_id=str(c_id),
-                    symbol=symbol,
-                    quantity=quantity,
-                    stoploss_price=stoploss_price,
-                    target_price=target_price,
-                    product=product,
-                )
-            except Exception as ce:
-                logger.error("Angel One Child gttModifyRule error for %s: %s", c_id, ce)
-
         # Paper update
         for o in self._orders:
             if clean_id in o.order_id:
@@ -1234,11 +1135,10 @@ class AngelOneGateway(BaseBrokerGateway):
         symbol: Optional[str] = None,
         isin: Optional[str] = None,
         instrument_key: Optional[str] = None,
-        child_rule_id: Optional[str] = None,
         *args: Any,
         **kwargs: Any,
     ) -> bool:
-        """Cancels an active GTT OCO rule on Angel One SmartAPI (Master and Child accounts)."""
+        """Cancels an active GTT OCO rule on Angel One SmartAPI."""
         clean_id = (
             str(rule_id)
             .replace("ANGEL-LIVE-OCO-", "")
@@ -1262,335 +1162,11 @@ class AngelOneGateway(BaseBrokerGateway):
             except Exception as e:
                 logger.warning("Angel One gttCancelRule note for %s: %s", clean_id, e)
 
-        # Cancel Child Account 2 GTT OCO rule in parallel
-        c_id = child_rule_id or kwargs.get("child_oco_rule_id")
-        if c_id and self.copy_enabled and self.is_child_connected():
-            try:
-                self.cancel_child_oco_rule(rule_id=str(c_id), symbol=symbol)
-            except Exception as ce:
-                logger.warning("Angel One Child gttCancelRule note for %s: %s", c_id, ce)
-
         for o in self._orders:
             if clean_id in o.order_id:
                 o.status = "CANCELLED"
                 return True
         return True
-
-    # ==============================================================================
-    # COPY TRADING (ACCOUNT 2 - CHILD EXECUTION)
-    # ==============================================================================
-
-    def place_child_market_order(
-        self,
-        symbol: str,
-        side: str,
-        quantity: int,
-        product: Optional[str] = None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Optional[GatewayOrder]:
-        """Executes a market order on Child Account 2 (Copy Trading) with strict broker response validation."""
-        if not (self.copy_enabled and getattr(self, "live_order_routing", False)):
-            return None
-        if not self.is_child_connected():
-            if not self.login_child():
-                return None
-        child_qty = max(1, int(round(quantity * self.child_multiplier)))
-        seg = self._detect_segment(symbol)
-        token = self._resolve_token(symbol, seg)
-        angel_sym = self.to_angel_symbol(symbol)
-        raw_prod = self._map_product_type(product or self.default_product)
-        # SmartAPI restriction: variety 'NORMAL' cannot use producttype 'BO'
-        mkt_prod = "CARRYFORWARD" if raw_prod == "BO" else raw_prod
-        order_params = {
-            "variety": "NORMAL",
-            "tradingsymbol": angel_sym,
-            "symboltoken": str(token),
-            "transactiontype": "BUY" if side.upper() == "BUY" else "SELL",
-            "exchange": seg,
-            "ordertype": "MARKET",
-            "producttype": mkt_prod,
-            "duration": "DAY",
-            "price": "0",
-            "quantity": str(child_qty),
-        }
-        try:
-            resp = self._child_smart_api.placeOrder(order_params)
-            data_oid = None
-            if isinstance(resp, str) and resp.strip():
-                data_oid = resp.strip()
-            elif isinstance(resp, dict) and (resp.get("status") is True or resp.get("success") is True):
-                data_block = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-                data_oid = data_block.get("orderid") or resp.get("orderid")
-
-            if not data_oid:
-                err_msg = resp.get("message") if isinstance(resp, dict) else (str(resp) if resp is not None else "Empty/None response from Angel One SmartAPI (check AG7002 registered IP or margin)")
-                err_code = resp.get("errorCode") or resp.get("errorcode") if isinstance(resp, dict) else ""
-                full_err = f"{err_code + ': ' if err_code else ''}{err_msg}"
-                self._last_child_error = full_err
-                logger.error("Angel One Child (%s - %s) Market Order REJECTED: %s", self.child_client_code, self.child_name, full_err)
-                return None
-
-            self._last_child_error = None
-            logger.info("Angel One Child (%s - %s) Market Order placed: %s", self.child_client_code, self.child_name, data_oid)
-            return GatewayOrder(
-                order_id=f"ANGEL-CHILD-LIVE-{data_oid}",
-                gateway=f"ANGELONE-CHILD-{self.child_client_code}",
-                symbol=symbol,
-                side=side,
-                order_type="MARKET",
-                quantity=child_qty,
-                price=0.0,
-                status="FILLED",
-                timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                fill_price=0.0,
-                fill_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            )
-        except Exception as e:
-            self._last_child_error = str(e)
-            logger.error("Angel One Child (%s) Market Order error: %s", self.child_client_code, e)
-            return None
-
-    def place_child_robo_bracket_order(
-        self,
-        symbol: str,
-        side: str,
-        quantity: int,
-        price: float,
-        stoploss_points: float,
-        target_points: float,
-        trailing_sl_points: float = 0.0,
-        isin: Optional[str] = None,
-        instrument_key: Optional[str] = None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Optional[GatewayOrder]:
-        """Places a ROBO Bracket Order on Child Account 2 (Copy Trading) in BO mode."""
-        if not (self.copy_enabled and getattr(self, "live_order_routing", False)):
-            return None
-        if not self.is_child_connected():
-            if not self.login_child():
-                return None
-
-        child_qty = max(1, int(round(quantity * self.child_multiplier)))
-        p_rounded = round(round(price / 0.05) * 0.05, 2)
-        sl_diff = round(round(stoploss_points / 0.05) * 0.05, 2)
-        tgt_diff = round(round(target_points / 0.05) * 0.05, 2)
-
-        seg = self._detect_segment(symbol, instrument_key or isin)
-        token = kwargs.get("token") or self._resolve_token(symbol, seg, instrument_key or isin)
-        angel_sym = self.to_angel_symbol(symbol)
-
-        order_params = {
-            "variety": "ROBO",
-            "tradingsymbol": angel_sym,
-            "symboltoken": str(token),
-            "transactiontype": "BUY" if side.upper() == "BUY" else "SELL",
-            "exchange": seg,
-            "ordertype": "LIMIT" if p_rounded > 0 else "MARKET",
-            "producttype": "BO",
-            "duration": "DAY",
-            "price": f"{p_rounded:.2f}" if p_rounded > 0 else "0",
-            "squareoff": f"{tgt_diff:.2f}",
-            "stoploss": f"{sl_diff:.2f}",
-            "quantity": str(child_qty),
-        }
-        if trailing_sl_points and trailing_sl_points > 0:
-            order_params["trailingStopLoss"] = f"{round(trailing_sl_points, 2):.2f}"
-
-        try:
-            resp = self._child_smart_api.placeOrder(order_params)
-            data_oid = None
-            if isinstance(resp, str) and resp.strip():
-                data_oid = resp.strip()
-            elif isinstance(resp, dict) and (resp.get("status") is True or resp.get("success") is True):
-                data_block = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-                data_oid = data_block.get("orderid") or resp.get("orderid")
-
-            if not data_oid:
-                err_msg = resp.get("message") if isinstance(resp, dict) else (str(resp) if resp is not None else "Empty/None ROBO response (check AG7002 registered IP or margin)")
-                err_code = resp.get("errorCode") or resp.get("errorcode") if isinstance(resp, dict) else ""
-                full_err = f"{err_code + ': ' if err_code else ''}{err_msg}"
-                self._last_child_error = full_err
-                logger.error("Angel One Child (%s - %s) ROBO Order REJECTED: %s", self.child_client_code, self.child_name, full_err)
-                return None
-
-            self._last_child_error = None
-            logger.info("Angel One Child (%s - %s) ROBO Order placed: %s", self.child_client_code, self.child_name, data_oid)
-            now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            return GatewayOrder(
-                order_id=f"ANGEL-CHILD-LIVE-ROBO-{data_oid}",
-                gateway=f"ANGELONE-CHILD-{self.child_client_code}",
-                symbol=symbol,
-                side=side,
-                order_type="ROBO_BRACKET",
-                quantity=child_qty,
-                price=p_rounded,
-                status="PENDING",
-                timestamp=now_ts,
-                fill_price=p_rounded,
-                fill_time=now_ts,
-                charges=20.0,
-                reason=f"CHILD_ROBO_BRACKET(TGT:+{tgt_diff},SL:-{sl_diff})",
-            )
-        except Exception as e:
-            self._last_child_error = str(e)
-            logger.error("Angel One Child (%s) ROBO Order error: %s", self.child_client_code, e)
-            return None
-
-    def create_child_oco_rule(
-        self,
-        symbol: str,
-        side: str,
-        quantity: int,
-        stoploss_price: float,
-        target_price: float,
-        product: Optional[str] = "CARRYFORWARD",
-        *args: Any,
-        **kwargs: Any,
-    ) -> Optional[str]:
-        """Creates protective GTT OCO rule on Child Account 2 (Copy Trading)."""
-        if not (self.copy_enabled and self.is_child_connected() and getattr(self, "live_order_routing", False)):
-            return None
-        child_qty = max(1, int(round(quantity * self.child_multiplier)))
-        seg = self._detect_segment(symbol)
-        token = self._resolve_token(symbol, seg)
-        angel_sym = self.to_angel_symbol(symbol)
-        prod_val = "CARRYFORWARD" if product == "CARRYFORWARD" else "INTRADAY"
-        tgt_rounded = round(round(target_price / 0.05) * 0.05, 2)
-        sl_rounded = round(round(stoploss_price / 0.05) * 0.05, 2)
-
-        gtt_params = {
-            "tradingsymbol": angel_sym,
-            "symboltoken": str(token),
-            "exchange": seg,
-            "transactiontype": "SELL" if side.upper() == "SELL" else "BUY",
-            "producttype": prod_val,
-            "price": tgt_rounded,
-            "qty": int(child_qty),
-            "triggerprice": tgt_rounded,
-            "disclosedqty": 0,
-            "timeperiod": 365,
-            "gttType": "OCO",
-            "stoplossprice": sl_rounded,
-            "stoplosstriggerprice": sl_rounded,
-        }
-        try:
-            resp = self._child_smart_api.gttCreateRule(gtt_params)
-            if not resp or (isinstance(resp, dict) and (resp.get("status") is False or resp.get("success") is False)):
-                err_msg = resp.get("message") if isinstance(resp, dict) else f"Empty/rejected GTT OCO response: {resp}"
-                self._last_child_error = str(err_msg)
-                logger.error("Angel One Child (%s - %s) GTT OCO rule REJECTED: %s", self.child_client_code, self.child_name, err_msg)
-                return None
-            logger.info("Angel One Child (%s - %s) GTT OCO rule created: %s", self.child_client_code, self.child_name, resp)
-            return str(resp)
-        except Exception as e:
-            self._last_child_error = str(e)
-            logger.error("Angel One Child (%s) gttCreateRule error: %s", self.child_client_code, e)
-            return None
-
-    def modify_child_oco_rule(
-        self,
-        rule_id: str,
-        symbol: str,
-        quantity: int,
-        stoploss_price: float,
-        target_price: float,
-        product: Optional[str] = "CARRYFORWARD",
-    ) -> bool:
-        """Modifies (trails) GTT OCO rule on Child Account 2 (Copy Trading)."""
-        if not (self.copy_enabled and self.is_child_connected() and getattr(self, "live_order_routing", False)):
-            return False
-        child_qty = max(1, int(round(quantity * self.child_multiplier)))
-        clean_id = (
-            str(rule_id)
-            .replace("ANGEL-CHILD-LIVE-OCO-", "")
-            .replace("ANGEL-LIVE-OCO-", "")
-            .replace("ANGEL-LIVE-", "")
-            .replace("ANGEL-", "")
-        )
-        seg = self._detect_segment(symbol)
-        token = self._resolve_token(symbol, seg)
-        angel_sym = self.to_angel_symbol(symbol)
-        tgt_rounded = round(round(target_price / 0.05) * 0.05, 2)
-        sl_rounded = round(round(stoploss_price / 0.05) * 0.05, 2)
-
-        modify_params = {
-            "id": int(clean_id) if clean_id.isdigit() else clean_id,
-            "symboltoken": str(token),
-            "exchange": seg,
-            "tradingsymbol": angel_sym,
-            "price": tgt_rounded,
-            "qty": int(child_qty),
-            "triggerprice": tgt_rounded,
-            "disclosedqty": 0,
-            "timeperiod": 365,
-            "gttType": "OCO",
-            "stoplossprice": sl_rounded,
-            "stoplosstriggerprice": sl_rounded,
-        }
-        try:
-            resp = self._child_smart_api.gttModifyRule(modify_params)
-            logger.info("Angel One Child (%s) gttModifyRule response for %s: %s", self.child_client_code, clean_id, resp)
-            return True
-        except Exception as e:
-            logger.error("Angel One Child (%s) gttModifyRule error for %s: %s", self.child_client_code, clean_id, e)
-            return False
-
-    def cancel_child_oco_rule(self, rule_id: str, symbol: Optional[str] = None) -> bool:
-        """Cancels GTT OCO rule on Child Account 2."""
-        if not (self.copy_enabled and self.is_child_connected() and getattr(self, "live_order_routing", False)):
-            return False
-        clean_id = (
-            str(rule_id)
-            .replace("ANGEL-CHILD-LIVE-OCO-", "")
-            .replace("ANGEL-LIVE-OCO-", "")
-            .replace("ANGEL-LIVE-", "")
-            .replace("ANGEL-", "")
-        )
-        seg = self._detect_segment(symbol or "")
-        token = self._resolve_token(symbol or "", seg) if symbol else "99926000"
-        try:
-            cancel_params = {
-                "id": int(clean_id) if clean_id.isdigit() else clean_id,
-                "symboltoken": str(token),
-                "exchange": seg,
-            }
-            resp = self._child_smart_api.gttCancelRule(cancel_params)
-            logger.info("Angel One Child (%s) gttCancelRule response for %s: %s", self.child_client_code, clean_id, resp)
-            return True
-        except Exception as e:
-            logger.debug("Angel One Child (%s) gttCancelRule error: %s", self.child_client_code, e)
-            return False
-
-    def _execute_child_regular_flow(
-        self,
-        symbol: str,
-        side: str,
-        quantity: int,
-        stoploss_price: float,
-        target_price: float,
-        product: str = "CARRYFORWARD",
-    ) -> Dict[str, Any]:
-        """Submits entry market order + protective GTT OCO order on Child Account 2 in parallel."""
-        child_qty = max(1, int(round(quantity * self.child_multiplier)))
-        child_entry = self.place_child_market_order(symbol=symbol, side=side, quantity=child_qty, product=product)
-        child_oco_id = None
-        opp_side = "SELL" if side.upper() == "BUY" else "BUY"
-        if child_entry and stoploss_price > 0 and target_price > 0:
-            child_oco_id = self.create_child_oco_rule(
-                symbol=symbol,
-                side=opp_side,
-                quantity=child_qty,
-                stoploss_price=stoploss_price,
-                target_price=target_price,
-                product=product,
-            )
-        return {
-            "child_entry": child_entry,
-            "child_oco_rule_id": child_oco_id,
-            "child_quantity": child_qty,
-        }
 
     def cancel_order(self, order_id: str, *args: Any, **kwargs: Any) -> bool:
         """Cancels an open order or GTT OCO rule on Angel One SmartAPI or paper book."""
@@ -1599,7 +1175,6 @@ class AngelOneGateway(BaseBrokerGateway):
                 rule_id=order_id,
                 symbol=kwargs.get("symbol"),
                 token=kwargs.get("token"),
-                child_rule_id=kwargs.get("child_rule_id") or kwargs.get("child_oco_rule_id"),
             )
 
         clean_id = (
@@ -1775,62 +1350,6 @@ class AngelOneGateway(BaseBrokerGateway):
             except Exception as e:
                 logger.warning("Failed to modify live Angel order %s: %s", target_order_id, e)
 
-        # Mirror ROBO SL/Target leg modification to Child Account 2 if active
-        if is_robo and self.live_order_routing and self.copy_enabled and self.is_child_connected() and self._child_smart_api:
-            try:
-                c_master = kwargs.get("child_robo_order_id")
-                clean_c_master = (
-                    str(c_master)
-                    .replace("ANGEL-CHILD-LIVE-ROBO-", "")
-                    .replace("ANGEL-LIVE-ROBO-", "")
-                    .replace("ANGEL-", "")
-                    if c_master
-                    else None
-                )
-                c_ob = self._child_smart_api.orderBook()
-                c_leg_id = None
-                if isinstance(c_ob, dict) and c_ob.get("status") and "data" in c_ob:
-                    for co in (c_ob["data"] or []):
-                        co_stat = str(co.get("orderstatus", "")).lower()
-                        if co_stat not in ("open", "trigger pending", "pending", "validation pending"):
-                            continue
-                        if str(co.get("variety", "")).upper() != "ROBO" and str(co.get("producttype", "")).upper() != "BO":
-                            continue
-                        co_sym = str(co.get("tradingsymbol", ""))
-                        if angel_sym and co_sym != angel_sym and symbol and co_sym != symbol:
-                            continue
-                        co_parent = str(co.get("parentorderid", "")).strip()
-                        if clean_c_master and co_parent and co_parent != clean_c_master:
-                            continue
-                        co_type = str(co.get("ordertype", "")).upper()
-                        co_trig = float(co.get("triggerprice", 0.0) or 0.0)
-                        if is_sl and ("STOPLOSS" in co_type or co_trig > 0):
-                            c_leg_id = str(co.get("orderid", ""))
-                            break
-                        elif not is_sl and co_type == "LIMIT":
-                            c_leg_id = str(co.get("orderid", ""))
-                            break
-                if c_leg_id:
-                    c_qty = max(1, int(round((quantity or 1) * self.child_multiplier)))
-                    c_mod_params = {
-                        "variety": "ROBO",
-                        "orderid": c_leg_id,
-                        "ordertype": actual_ordertype,
-                        "producttype": "BO",
-                        "duration": "DAY",
-                        "price": f"{price:.2f}" if price is not None else "0",
-                        "quantity": str(c_qty),
-                        "tradingsymbol": angel_sym,
-                        "symboltoken": str(token),
-                        "exchange": seg,
-                    }
-                    if trigger_price is not None and trigger_price > 0:
-                        c_mod_params["triggerprice"] = f"{trigger_price:.2f}"
-                    c_resp = self._child_smart_api.modifyOrder(c_mod_params)
-                    logger.info("Angel One Child (%s) ROBO modifyOrder response for %s: %s", self.child_client_code, c_leg_id, c_resp)
-            except Exception as ce:
-                logger.warning("Failed to modify Child ROBO order: %s", ce)
-
         # Update in local simulated orders cache
         for o in self._orders:
             if o.order_id == order_id or clean_id in o.order_id or target_order_id in o.order_id:
@@ -1878,21 +1397,6 @@ class AngelOneGateway(BaseBrokerGateway):
         for o in self._orders:
             if o.status == "PENDING":
                 self.cancel_order(o.order_id)
-
-        # Square off Child Account 2 positions if connected
-        if self.copy_enabled and self.is_child_connected() and getattr(self, "live_order_routing", False):
-            try:
-                c_pos_resp = self._child_smart_api.position()
-                if isinstance(c_pos_resp, dict) and c_pos_resp.get("status") and "data" in c_pos_resp:
-                    for cp in (c_pos_resp["data"] or []):
-                        c_net = int(cp.get("netqty", 0) or 0)
-                        if c_net != 0:
-                            c_opp = "SELL" if c_net > 0 else "BUY"
-                            c_sym = str(cp.get("tradingsymbol", ""))
-                            self.place_child_market_order(symbol=c_sym, side=c_opp, quantity=abs(c_net))
-                            logger.info("Emergency square-off Child (%s) position: %s %d", self.child_client_code, c_sym, abs(c_net))
-            except Exception as ce:
-                logger.error("Failed to square off child positions: %s", ce)
 
         self._positions.clear()
         return {
@@ -1996,49 +1500,55 @@ class AngelOneGateway(BaseBrokerGateway):
                 return cached_df.copy()
 
         if self.is_connected() and self._smart_api:
-            for attempt in range(2):
-                try:
-                    s_str = pd.to_datetime(start_date).strftime("%Y-%m-%d 09:15")
-                    e_str = pd.to_datetime(end_date).strftime("%Y-%m-%d 15:30")
-                    params = {
-                        "exchange": seg,
-                        "symboltoken": str(token),
-                        "interval": interval_str,
-                        "fromdate": s_str,
-                        "todate": e_str,
-                    }
-                    resp = self._smart_api.getCandleData(params)
-                    if isinstance(resp, dict) and resp.get("status") and "data" in resp:
-                        records = resp["data"]
-                        if records:
-                            df = pd.DataFrame(records, columns=["timestamp", "open", "high", "low", "close", "volume"])
-                            df["timestamp"] = pd.to_datetime(df["timestamp"])
-                            for c in ["open", "high", "low", "close", "volume"]:
-                                df[c] = pd.to_numeric(df[c], errors="coerce")
-                            res_df = df.sort_values("timestamp").reset_index(drop=True)
-                            if not hasattr(self, "_candle_cache"):
-                                self._candle_cache = {}
-                            self._candle_cache[cache_key] = (time.time(), res_df)
-                            return res_df
-                    # If rate-limited (AB1021) or server error, retain existing cache if present and back off for 15s
-                    if isinstance(resp, dict) and not resp.get("status"):
-                        err_code = str(resp.get("errorcode", ""))
-                        if "AB1021" in err_code or "rate" in str(resp.get("message", "")).lower():
-                            logger.warning("Angel One candle rate limit (AB1021). Backing off candle requests for 15s.")
+            # Skip live API query before market open (prevents AB1012: From datetime > current datetime)
+            now_dt = datetime.now()
+            start_dt = pd.to_datetime(start_date).to_pydatetime().replace(hour=9, minute=15, second=0, microsecond=0)
+            end_dt = pd.to_datetime(end_date).to_pydatetime().replace(hour=15, minute=30, second=0, microsecond=0)
+            if start_dt <= now_dt:
+                eff_end_dt = min(end_dt, now_dt) if end_dt.date() == now_dt.date() else end_dt
+                s_str = start_dt.strftime("%Y-%m-%d %H:%M")
+                e_str = eff_end_dt.strftime("%Y-%m-%d %H:%M")
+                for attempt in range(2):
+                    try:
+                        params = {
+                            "exchange": seg,
+                            "symboltoken": str(token),
+                            "interval": interval_str,
+                            "fromdate": s_str,
+                            "todate": e_str,
+                        }
+                        resp = self._smart_api.getCandleData(params)
+                        if isinstance(resp, dict) and resp.get("status") and "data" in resp:
+                            records = resp["data"]
+                            if records:
+                                df = pd.DataFrame(records, columns=["timestamp", "open", "high", "low", "close", "volume"])
+                                df["timestamp"] = pd.to_datetime(df["timestamp"])
+                                for c in ["open", "high", "low", "close", "volume"]:
+                                    df[c] = pd.to_numeric(df[c], errors="coerce")
+                                res_df = df.sort_values("timestamp").reset_index(drop=True)
+                                if not hasattr(self, "_candle_cache"):
+                                    self._candle_cache = {}
+                                self._candle_cache[cache_key] = (time.time(), res_df)
+                                return res_df
+                        # If rate-limited (AB1021) or server error, retain existing cache if present and back off for 15s
+                        if isinstance(resp, dict) and not resp.get("status"):
+                            err_code = str(resp.get("errorcode", ""))
+                            if "AB1021" in err_code or "rate" in str(resp.get("message", "")).lower():
+                                logger.warning("Angel One candle rate limit (AB1021). Backing off candle requests for 15s.")
+                                if hasattr(self, "_candle_cache") and cache_key in self._candle_cache:
+                                    old_ts, old_df = self._candle_cache[cache_key]
+                                    self._candle_cache[cache_key] = (time.time() + 15.0, old_df)
+                                    return old_df.copy()
+                        break
+                    except Exception as e:
+                        err_s = str(e).lower()
+                        if "exceeding access rate" in err_s or "too many requests" in err_s:
+                            logger.warning("Angel One candle rate limit exception: %s. Backing off.", e)
                             if hasattr(self, "_candle_cache") and cache_key in self._candle_cache:
                                 old_ts, old_df = self._candle_cache[cache_key]
                                 self._candle_cache[cache_key] = (time.time() + 15.0, old_df)
                                 return old_df.copy()
-                    break
-                except Exception as e:
-                    err_s = str(e).lower()
-                    if "exceeding access rate" in err_s or "too many requests" in err_s:
-                        logger.warning("Angel One candle rate limit exception: %s. Backing off.", e)
-                        if hasattr(self, "_candle_cache") and cache_key in self._candle_cache:
-                            old_ts, old_df = self._candle_cache[cache_key]
-                            self._candle_cache[cache_key] = (time.time() + 15.0, old_df)
-                            return old_df.copy()
-                    break
+                        break
 
         # Fallback to local cache in data/
         cache_paths = [

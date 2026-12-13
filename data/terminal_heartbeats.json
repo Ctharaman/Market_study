@@ -1,0 +1,28 @@
+{
+  "paper": {
+    "terminal_type": "paper",
+    "broker": "\ud83d\udd35 Kotak Neo Live Priority",
+    "strategy": "Rolling+50",
+    "is_running": false,
+    "status": "STANDBY",
+    "last_ping_ts": 1797092069.9018178,
+    "last_ping_iso": "2026-12-12T21:44:29.901817",
+    "last_ping_str": "21:44:29",
+    "pnl": 0.0,
+    "details": "\ud83d\udd35 Kotak Neo Live Priority Paper Simulation: STANDBY",
+    "extra": {}
+  },
+  "live": {
+    "terminal_type": "live",
+    "broker": "ANGELONE - Seetha",
+    "strategy": "Rolling+50",
+    "is_running": false,
+    "status": "STANDBY",
+    "last_ping_ts": 1797150893.3470192,
+    "last_ping_iso": "2026-12-13T14:04:53.347019",
+    "last_ping_str": "14:04:53",
+    "pnl": 0.0,
+    "details": "ANGELONE - Seetha Live Routing: STANDBY",
+    "extra": {}
+  }
+}

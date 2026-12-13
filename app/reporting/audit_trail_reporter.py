@@ -82,9 +82,11 @@ def get_oi_pulse_daily_summary(
     db_path: str = "data/backtest.db",
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    underlying: str = "NIFTY",
 ) -> pd.DataFrame:
     """
-    Queries SQLite oi_strength table and returns a tabular report of OI pulse data
+    Queries SQLite index-specific OI Pulse table (`oi_strength` for NIFTY,
+    `oi_strength_sensex` for SENSEX) and returns a tabular report of OI pulse data
     with the number of rows captured on a daily basis with date and expiry status.
     """
     db_p = Path(db_path)
@@ -94,12 +96,23 @@ def get_oi_pulse_daily_summary(
     if not db_p.exists():
         return pd.DataFrame(columns=["Date", "Day", "Nifty_Expiry", "rows_captured", "start_time", "end_time"])
 
+    und = str(underlying or "NIFTY").strip().upper()
+    is_sensex = (und == "SENSEX")
+    table_name = "oi_strength_sensex" if is_sensex else "oi_strength"
+    ltp_clause = "CAST(LTP AS REAL) >= 50000.0" if is_sensex else "CAST(LTP AS REAL) >= 10000.0 AND CAST(LTP AS REAL) <= 45000.0"
+
     try:
         conn = sqlite3.connect(str(db_p))
-        query = """
+        cur_chk = conn.cursor()
+        cur_chk.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
+        if not cur_chk.fetchone():
+            conn.close()
+            return pd.DataFrame(columns=["Date", "Day", "Nifty_Expiry", "rows_captured", "start_time", "end_time"])
+
+        query = f"""
             SELECT Date, count(1) AS rows_captured, min(Time) AS start_time, max(Time) AS end_time, min(id) as first_id
-            FROM oi_strength
-            WHERE Time != 'EOD'
+            FROM {table_name}
+            WHERE Time != 'EOD' AND {ltp_clause}
             GROUP BY Date
             ORDER BY first_id DESC
         """

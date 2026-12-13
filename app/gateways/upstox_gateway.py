@@ -43,7 +43,7 @@ class UpstoxGateway(BaseBrokerGateway):
         return {
             "gateway": "Upstox Pro v2",
             "connected": connected,
-            "status": "Online" if connected else "Token Missing / Sandbox Mode",
+            "status": "Online" if connected else "Token Missing / Standby",
             "token_preview": token_preview,
             "latency_ms": 42 if connected else 0,
             "supported_segments": ["NSE_EQ", "NSE_FO", "BSE_EQ"],

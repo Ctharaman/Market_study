@@ -311,10 +311,12 @@ def test_resolve_oipulse_option_holiday_expiry_symbol():
 
 def test_sensex_oipulse_wednesday_and_expiry_contract_validation():
     """
-    Verifies SENSEX OIPulse Mode resolves valid 100-multiple BSE strikes across all weekdays
-    and that 5-char weekly expiry codes (e.g. 26D03) never merge day digits into strike.
+    Verifies SENSEX OIPulse Mode ALWAYS resolves rolling ATM 100-multiple BSE strikes
+    across ALL weekdays and Expiry Day (no day-based offset adjustments),
+    taking CE/PE strictly according to OI strength, and that 5-char weekly expiry codes
+    (e.g. 26D03) never merge day digits into strike.
     """
-    # Wednesday 2026-12-02 (1 day before Thu expiry 03-DEC-2026): adjustment = 0 (ATM)
+    # Wednesday 2026-12-02: spot 83649.52 -> ATM 83600 PE (OI strength -80% < -20%)
     res_wed_pe = resolve_oipulse_option(
         "SENSEX",
         datetime(2026, 12, 2, 9, 27, 0),
@@ -339,7 +341,7 @@ def test_sensex_oipulse_wednesday_and_expiry_contract_validation():
     assert not ok_bad
     assert "83250" in msg_bad and "383250" not in msg_bad
 
-    # Thursday 2026-12-03 (SENSEX Expiry Day): adjustment = -100 (ITM)
+    # Thursday 2026-12-03 (SENSEX Expiry Day): STILL ATM 83600 (NO -100 day offset!)
     res_thu_pe = resolve_oipulse_option(
         "SENSEX",
         datetime(2026, 12, 3, 10, 0, 0),
@@ -349,8 +351,272 @@ def test_sensex_oipulse_wednesday_and_expiry_contract_validation():
         pe_strength=-20.0,
     )
     assert res_thu_pe["is_expiry_day"] is True
-    assert res_thu_pe["strike"] == 83700
+    assert res_thu_pe["option_type"] == "PE"
+    assert res_thu_pe["strike"] == 83600
     assert res_thu_pe["is_valid_symbol"] is True
-    assert res_thu_pe["resolved_symbol"] == "SENSEX26D0383700PE"
+    assert res_thu_pe["resolved_symbol"] == "SENSEX26D0383600PE"
+
+
+def test_sensex_oipulse_always_atm_all_weekdays_and_rolling_spot():
+    """
+    Enhancement-2 verification:
+    - SENSEX OIPulse Mode ignores day-of-week / expiry-day offset concepts on Mon-Fri & Expiry.
+    - Rolling spot price immediately rolls ATM strike (nearest 100) for CE (> ce_strength) and PE (< pe_strength).
+    - Neutral OI strength still returns No Signal / strike=None.
+    """
+    test_dates = [
+        datetime(2026, 11, 30, 10, 0, 0),  # Monday
+        datetime(2026, 12, 1, 10, 0, 0),   # Tuesday
+        datetime(2026, 12, 2, 10, 0, 0),   # Wednesday
+        datetime(2026, 12, 3, 10, 0, 0),   # Thursday (Expiry)
+        datetime(2026, 12, 4, 10, 0, 0),   # Friday
+    ]
+    for dt in test_dates:
+        # Spot 83640 -> ATM 83600 for both CE and PE regardless of day
+        r_ce = resolve_oipulse_option("SENSEX", dt, live_ltp=83640.0, live_strength=45.0, ce_strength=20.0, pe_strength=-20.0)
+        assert r_ce["option_type"] == "CE"
+        assert r_ce["strike"] == 83600
+        assert r_ce["resolved_symbol"].endswith("83600CE")
+
+        r_pe = resolve_oipulse_option("SENSEX", dt, live_ltp=83640.0, live_strength=-45.0, ce_strength=20.0, pe_strength=-20.0)
+        assert r_pe["option_type"] == "PE"
+        assert r_pe["strike"] == 83600
+        assert r_pe["resolved_symbol"].endswith("83600PE")
+
+        # Rolling spot moves to 83660 -> ATM rolls immediately to 83700
+        r_roll_ce = resolve_oipulse_option("SENSEX", dt, live_ltp=83660.0, live_strength=55.0, ce_strength=20.0, pe_strength=-20.0)
+        assert r_roll_ce["option_type"] == "CE"
+        assert r_roll_ce["strike"] == 83700
+        assert r_roll_ce["resolved_symbol"].endswith("83700CE")
+
+        # Neutral OI strength -> No Signal
+        r_neu = resolve_oipulse_option("SENSEX", dt, live_ltp=83660.0, live_strength=10.0, ce_strength=20.0, pe_strength=-20.0)
+        assert r_neu["option_type"] == "No Signal"
+        assert r_neu["strike"] is None
+        assert r_neu["has_signal"] is False
+
+
+def test_dual_index_oipulse_db_and_cache_isolation(tmp_path):
+    """
+    Verifies strict isolation between NIFTY (`oi_strength`, `oipulse_live_cache.json`)
+    and SENSEX (`oi_strength_sensex`, `oipulse_sensex_live_cache.json`), automatic
+    migration of misplaced SENSEX rows out of `oi_strength`, and Backtest Studio
+    index-LTP isolation.
+    """
+    import sqlite3
+    from scripts.schedule_oipulse_strength import (
+        classify_oipulse_index,
+        ensure_db_schema,
+        save_record_to_db,
+        get_latest_oipulse_row,
+    )
+    from app.strategy.oipulse_resolver import get_oipulse_record_from_db
+
+    assert classify_oipulse_index("NIFTY", 83427.08) == "SENSEX"
+    assert classify_oipulse_index("SENSEX", 25648.50) == "NIFTY"
+    assert classify_oipulse_index("NIFTY", 25648.50) == "NIFTY"
+    assert classify_oipulse_index("SENSEX", 83427.08) == "SENSEX"
+
+    db_file = tmp_path / "backtest.db"
+    # Seed a polluted oi_strength table containing both NIFTY and SENSEX rows
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE oi_strength (id INTEGER PRIMARY KEY AUTOINCREMENT, Date TEXT, Time TEXT, LTP REAL, Strength TEXT, Trigger_Time TEXT, Trigger_Count INTEGER)")
+    conn.execute("INSERT INTO oi_strength (Date, Time, LTP, Strength, Trigger_Time, Trigger_Count) VALUES ('02-12-2026', '09:30:00', 25600.0, '-70%', '2026-12-02 09:30:14', 1)")
+    conn.execute("INSERT INTO oi_strength (Date, Time, LTP, Strength, Trigger_Time, Trigger_Count) VALUES ('02-12-2026', '09:30:00', 83580.0, '-85%', '2026-12-02 09:30:14', 2)")
+    conn.commit()
+    conn.close()
+
+    # ensure_db_schema must migrate the 83580 SENSEX row into oi_strength_sensex
+    ensure_db_schema(db_file)
+
+    dt = datetime(2026, 12, 2, 9, 30, 0)
+    n_ltp, n_str = get_oipulse_record_from_db(dt, db_path=str(db_file), underlying="NIFTY")
+    s_ltp, s_str = get_oipulse_record_from_db(dt, db_path=str(db_file), underlying="SENSEX")
+    assert n_ltp == 25600.0 and n_str == -70.0
+    assert s_ltp == 83580.0 and s_str == -85.0
+
+    # Save fresh records for both tabs and verify independent cache files & DB reads
+    save_record_to_db({"Date": "03-12-2026", "Time": "10:00:00", "LTP": "25650.0", "Strength": "+45%", "Index": "NIFTY"}, db_path=db_file, underlying="NIFTY")
+    save_record_to_db({"Date": "03-12-2026", "Time": "10:00:00", "LTP": "83400.0", "Strength": "-60%", "Index": "SENSEX"}, db_path=db_file, underlying="SENSEX")
+
+    assert (tmp_path / "oipulse_live_cache.json").exists()
+    assert (tmp_path / "oipulse_sensex_live_cache.json").exists()
+
+    latest_n = get_latest_oipulse_row(db_file, underlying="NIFTY")
+    latest_s = get_latest_oipulse_row(db_file, underlying="SENSEX")
+    assert latest_n["LTP"] == 25650.0 and latest_n["Strength"] == "+45%"
+    assert latest_s["LTP"] == 83400.0 and latest_s["Strength"] == "-60%"
+
+
+def test_oipulse_active_index_scoping_and_silent_cdp(tmp_path, monkeypatch):
+    """
+    Verifies:
+    1. Active index strictly follows Live Studio strategy (Rolling+50 -> NIFTY, Sensex-Momentum -> SENSEX).
+    2. OIPulseDriver uses silent CDP Runtime.evaluate ONLY on the active index tab (never touching the
+       inactive tab, never calling Page.bringToFront / Target.activateTarget, and silently switching a
+       single tab's index dropdown when only 1 tab is open).
+    """
+    from scripts.schedule_oipulse_strength import (
+        OIPulseDriver,
+        ActiveSchedulerConfig,
+        set_active_oipulse_index,
+        get_active_oipulse_index,
+        resolve_strategy_underlying,
+    )
+
+    assert resolve_strategy_underlying("Rolling+50", data_dir=tmp_path) == "NIFTY"
+    assert resolve_strategy_underlying("Sensex-Momentum", data_dir=tmp_path) == "SENSEX"
+
+    # 1. Live Studio on Rolling+50 (NIFTY)
+    set_active_oipulse_index("NIFTY", strategy_name="Rolling+50", data_dir=tmp_path)
+    assert get_active_oipulse_index(data_dir=tmp_path) == "NIFTY"
+
+    # 2. Live Studio switches to Sensex-Momentum (SENSEX)
+    set_active_oipulse_index("SENSEX", strategy_name="Sensex-Momentum", data_dir=tmp_path)
+    assert get_active_oipulse_index(data_dir=tmp_path) == "SENSEX"
+
+    # 3. With 2 open trending-oi tabs (NIFTY + SENSEX), ONLY the active index tab is refreshed
+    driver = OIPulseDriver()
+    fake_pages = [
+        {"id": "tab-nifty", "type": "page", "url": "https://oipulse.com/app/options-analysis/trending-oi", "webSocketDebuggerUrl": "ws://nifty"},
+        {"id": "tab-sensex", "type": "page", "url": "https://oipulse.com/app/options-analysis/trending-oi", "webSocketDebuggerUrl": "ws://sensex"},
+    ]
+    monkeypatch.setattr(driver, "_list_cdp_pages", lambda: fake_pages)
+
+    go_clicked_ws = []
+    cdp_methods = []
+
+    def fake_cdp_eval(ws_url, expression, timeout=5.0):
+        if "indexOf('NIFTY')" in expression and "selectedIndex !== j" not in expression:
+            return "NIFTY" if ws_url == "ws://nifty" else "SENSEX"
+        if "goBtn.click()" in expression:
+            go_clicked_ws.append(ws_url)
+            return True
+        if "strength-pill__num" in expression:
+            if ws_url == "ws://nifty":
+                return {"Row": "1", "Date": "04-12-2026", "Time": "10:50:00", "LTP": "25780.30", "Strength": "+72%"}
+            return {"Row": "1", "Date": "04-12-2026", "Time": "10:50:00", "LTP": "84096.48", "Strength": "+70%"}
+        return True
+
+    def fake_cdp_cmd(ws_url, method, params=None, timeout=5.0):
+        cdp_methods.append(method)
+        return None
+
+    monkeypatch.setattr(driver, "_cdp_eval", fake_cdp_eval)
+    monkeypatch.setattr(driver, "_cdp_command", fake_cdp_cmd)
+
+    # NIFTY active -> ONLY ws://nifty is refreshed
+    res_n = driver.fetch_active_index(target_index="NIFTY", max_retries=1, retry_delay=0.0)
+    assert list(res_n.keys()) == ["NIFTY"]
+    assert go_clicked_ws == ["ws://nifty"]
+    assert "Page.bringToFront" not in cdp_methods
+    assert "Target.activateTarget" not in cdp_methods
+
+    # SENSEX active -> ONLY ws://sensex is refreshed
+    go_clicked_ws.clear()
+    res_s = driver.fetch_active_index(target_index="SENSEX", max_retries=1, retry_delay=0.0)
+    assert list(res_s.keys()) == ["SENSEX"]
+    assert go_clicked_ws == ["ws://sensex"]
+
+    # 4. Single-tab auto-switch: 1 tab currently on NIFTY silently switches to SENSEX
+    single_tab_state = {"idx": "NIFTY"}
+    monkeypatch.setattr(driver, "_list_cdp_pages", lambda: [fake_pages[0]])
+
+    def fake_single_eval(ws_url, expression, timeout=5.0):
+        if "selectedIndex !== j" in expression:
+            if '"SENSEX"' in expression:
+                single_tab_state["idx"] = "SENSEX"
+            elif '"NIFTY"' in expression:
+                single_tab_state["idx"] = "NIFTY"
+            return True
+        if "indexOf('NIFTY')" in expression:
+            return single_tab_state["idx"]
+        if "goBtn.click()" in expression:
+            return True
+        if "strength-pill__num" in expression:
+            if single_tab_state["idx"] == "SENSEX":
+                return {"Row": "1", "Date": "04-12-2026", "Time": "10:51:00", "LTP": "84100.00", "Strength": "+68%"}
+            return {"Row": "1", "Date": "04-12-2026", "Time": "10:51:00", "LTP": "25785.00", "Strength": "+74%"}
+        return True
+
+    monkeypatch.setattr(driver, "_cdp_eval", fake_single_eval)
+    res_sw = driver.fetch_active_index(target_index="SENSEX", max_retries=1, retry_delay=0.0)
+    assert single_tab_state["idx"] == "SENSEX"
+    assert list(res_sw.keys()) == ["SENSEX"]
+    assert float(res_sw["SENSEX"]["LTP"]) == 84100.0
+
+    # Reset ActiveSchedulerConfig.active_index so other tests start clean
+    ActiveSchedulerConfig.active_index = None
+
+
+def test_ensure_chrome_running_restores_previous_focus(monkeypatch):
+    """
+    Verifies that when OI Pulse Chrome is auto-launched, the previously active
+    application/browser window handle is captured beforehand and focus is automatically
+    restored back to it once Chrome starts.
+    """
+    import scripts.schedule_oipulse_strength as sched
+
+    sched._LAST_CHROME_LAUNCH_TIME = 0.0
+    port_checks = iter([False, True, True])
+    monkeypatch.setattr(sched, "is_port_open", lambda port=9222, host="127.0.0.1": next(port_checks, True))
+    monkeypatch.setattr(sched, "get_chrome_executable", lambda: r"C:\Fake\chrome.exe")
+
+    launched_cmds = []
+    monkeypatch.setattr(sched.subprocess, "Popen", lambda cmd, **kwargs: launched_cmds.append((cmd, kwargs)))
+    monkeypatch.setattr(sched, "_get_foreground_window", lambda: 987654)
+
+    watcher_calls = []
+    restore_calls = []
+    monkeypatch.setattr(sched, "_restore_focus_after_chrome_launch", lambda hwnd, watch_seconds=6.0: watcher_calls.append((hwnd, watch_seconds)))
+    monkeypatch.setattr(sched, "_restore_foreground_window", lambda hwnd: (restore_calls.append(hwnd) or True))
+    monkeypatch.setattr(sched.time, "sleep", lambda _s: None)
+
+    ok = sched.ensure_chrome_running(url=sched.OIPULSE_TRENDING_OI_URL, port=9222, timeout=2.0)
+    assert ok is True
+    assert len(launched_cmds) == 1
+    assert watcher_calls and watcher_calls[0][0] == 987654
+    assert 987654 in restore_calls
+
+
+def test_cross_index_strike_leakage_guard():
+    """Verifies that SENSEX spot (~84,500) cannot leak into NIFTY contracts and vice versa."""
+    from datetime import date
+    from app.strategy.oipulse_resolver import (
+        calculate_oipulse_strike_and_type,
+        is_valid_spot_for_underlying,
+        resolve_dual_ce_pe_watchlist,
+        validate_oipulse_contract_symbol,
+    )
+
+    assert is_valid_spot_for_underlying(25935.0, "NIFTY") is True
+    assert is_valid_spot_for_underlying(84500.0, "NIFTY") is False
+    assert is_valid_spot_for_underlying(84500.0, "SENSEX") is True
+    assert is_valid_spot_for_underlying(25935.0, "SENSEX") is False
+
+    # Contract symbol validation rejects cross-index strikes
+    ok_bad_nifty, _ = validate_oipulse_contract_symbol("NIFTY26D1584500CE", underlying="NIFTY")
+    assert ok_bad_nifty is False
+    ok_bad_sensex, _ = validate_oipulse_contract_symbol("SENSEX26D1025900CE", underlying="SENSEX")
+    assert ok_bad_sensex is False
+    ok_good_nifty, _ = validate_oipulse_contract_symbol("NIFTY26D1526250CE", underlying="NIFTY")
+    assert ok_good_nifty is True
+    ok_good_sensex, _ = validate_oipulse_contract_symbol("SENSEX26D1084400CE", underlying="SENSEX")
+    assert ok_good_sensex is True
+
+    # Strike & dual watchlist reject polluted cross-index spot LTP
+    strike_bad, opt_bad = calculate_oipulse_strike_and_type(
+        84500.0, "Wednesday", 50.0, underlying="NIFTY", candle_date=date(2026, 12, 9)
+    )
+    assert (strike_bad, opt_bad) == (None, "No Signal")
+
+    dw_bad = resolve_dual_ce_pe_watchlist(ltp=84500.0, underlying="NIFTY", candle_date=date(2026, 12, 9))
+    assert dw_bad["ce_symbol"] is None and dw_bad["pe_symbol"] is None
+    assert dw_bad["ce_valid"] is False and dw_bad["pe_valid"] is False
+
+
+
+
+
 
 

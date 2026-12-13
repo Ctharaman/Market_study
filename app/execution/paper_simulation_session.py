@@ -10,6 +10,12 @@ from app.execution.broker_interface import BUY, FILLED, MARKET, SELL
 from app.execution.market_feed import HistoricalReplayFeed
 from app.execution.paper_broker import PaperBroker
 from app.execution.streaming_strategy_engine import StreamingSignal, StreamingStrategyEngine
+from app.risk.position_sizing import (
+    BASE_CAPITAL_SLAB,
+    BASE_TRADE_MARGIN_PCT,
+    calculate_slab_quantity,
+    compute_trade_margin_budget,
+)
 from app.strategy.strategy_store import get_strategy
 
 logger = logging.getLogger(__name__)
@@ -86,8 +92,15 @@ class PaperSimulationSession:
         self.entry_end = self._parse_time(self.risk_cfg.get("entry_end"), time(15, 0))
         self.square_off_time = self._parse_time(self.risk_cfg.get("square_off_time"), time(15, 15))
 
+        from app.risk.position_sizing import get_default_stoploss_pct
+        _default_sl_pct = get_default_stoploss_pct(
+            symbol=self.symbol,
+            underlying=(self.strategy_record.get("instrument") or {}).get("underlying") if isinstance(getattr(self, "strategy_record", None), dict) else None,
+            strategy_name=self.strategy_name,
+            default_non_sensex=2.0,
+        )
         self.target_pct = float(self.ind_cfg.get("fixed_target_pct", self.risk_cfg.get("fixed_target_pct", 3.0)))
-        self.stoploss_pct = float(self.ind_cfg.get("fixed_stoploss_pct", self.risk_cfg.get("fixed_stoploss_pct", 2.0)))
+        self.stoploss_pct = float(self.ind_cfg.get("fixed_stoploss_pct", self.risk_cfg.get("fixed_stoploss_pct", _default_sl_pct)))
         self.trailing_sl_enabled = bool(self.ind_cfg.get("trailing_sl_enabled", self.risk_cfg.get("trailing_sl_enabled", False)))
         self.trail_beyond_target = bool(self.ind_cfg.get("trail_beyond_target", self.risk_cfg.get("trail_beyond_target", False)))
 
@@ -377,11 +390,11 @@ class PaperSimulationSession:
         if not (self.entry_start <= c_time <= self.entry_end):
             return
 
-        # Dynamic capital multiplier & scaled daily loss limit
+        # Dynamic capital slab multiplier (20% margin per ₹1L base slab) & scaled daily loss limit
         bal = self.broker.get_balance()
-        base_capital = float(self.initial_capital or 100_000.0)
+        base_capital = float(self.initial_capital or BASE_CAPITAL_SLAB)
         curr_equity = float(bal.get("equity", bal.get("cash", base_capital)))
-        capital_mult = max(1, int(curr_equity // base_capital))
+        capital_mult, trade_margin_budget = compute_trade_margin_budget(curr_equity)
         eff_max_daily_loss = abs(self.max_daily_loss) * capital_mult
 
         # Check Daily Loss Circuit Breaker: total daily loss (not offset by profits)
@@ -392,21 +405,23 @@ class PaperSimulationSession:
         if decision not in ("LONG", "SHORT"):
             return
 
-        # Position Sizing
+        # Position Sizing (20% margin per ₹1L base slab × slab multiplier, capped by available cash)
         curr_cash = max(0.0, bal["cash"])
         if curr_cash < 5000.0:
             return
 
-        risk_amount = curr_cash * self.risk_per_trade_pct * capital_mult
-        sl_points = close_p * (self.stoploss_pct / 100.0)
-        calc_qty = max(1, int(risk_amount / max(sl_points, 1.0)))
         unit_lot = self.lot_size if decision == "LONG" else self.short_lot_size
-        lot = unit_lot * capital_mult
-        qty = max(lot, (calc_qty // unit_lot) * unit_lot * capital_mult)
-
-        # Cap by available cash
-        max_possible = max(1, int(curr_cash / close_p))
-        qty = min(qty, max_possible)
+        qty, capital_mult, trade_margin_budget = calculate_slab_quantity(
+            current_capital=curr_equity,
+            entry=close_p,
+            lot_size=unit_lot,
+            base_slab=BASE_CAPITAL_SLAB,
+            margin_pct=BASE_TRADE_MARGIN_PCT,
+            available_cash=curr_cash,
+            min_one_lot_fallback=(unit_lot > 1),
+        )
+        if qty <= 0:
+            return
 
         order_side = BUY if decision == "LONG" else SELL
         order = self.broker.place_order(self.symbol, order_side, qty, order_type=MARKET)

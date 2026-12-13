@@ -63,6 +63,14 @@ class StreamingStrategyEngine:
 
         ind = strat_dict.get("indicators", {})
         risk = strat_dict.get("risk", {})
+        inst = strat_dict.get("instrument", {}) or {}
+        from app.risk.position_sizing import get_default_stoploss_pct
+        default_sl_pct = get_default_stoploss_pct(
+            symbol=symbol,
+            underlying=inst.get("underlying"),
+            strategy_name=strategy_name,
+            default_non_sensex=2.0,
+        )
 
         custom_cfg = CustomStrategyConfig(
             name=strategy_name,
@@ -126,8 +134,8 @@ class StreamingStrategyEngine:
             supertrend_weight=int(ind.get("supertrend_weight", 1)),
             long_threshold=ind.get("long_threshold", 5),
             short_threshold=ind.get("short_threshold", -5),
-            fixed_target_pct=float(ind.get("fixed_target_pct", 3)),
-            fixed_stoploss_pct=float(ind.get("fixed_stoploss_pct", 2)),
+            fixed_target_pct=float(ind.get("fixed_target_pct", risk.get("fixed_target_pct", 3))),
+            fixed_stoploss_pct=float(ind.get("fixed_stoploss_pct", risk.get("fixed_stoploss_pct", default_sl_pct))),
             trailing_sl_enabled=bool(ind.get("trailing_sl_enabled", False)),
             trail_beyond_target=bool(ind.get("trail_beyond_target", False)),
         )

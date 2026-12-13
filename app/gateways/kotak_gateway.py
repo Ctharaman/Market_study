@@ -1,7 +1,9 @@
 import base64
+import ipaddress
 import logging
 import os
 import re
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
@@ -116,6 +118,8 @@ class KotakGateway(BaseBrokerGateway):
         self._ucc = ucc or _get_val("KOTAK_UCC")
         self._mpin = mpin or _get_val("KOTAK_MPIN")
         self._totp_secret = totp_secret or _get_val("KOTAK_TOTP_SECRET")
+        self.account_name = _get_val("KOTAK_ACCOUNT_NAME") or "SEETHA"
+        self.account_label = f"KOTAK - {self.account_name}"
         self._authenticated = bool(self._access_token and len(self._access_token) > 10)
 
         self._client: Optional[Any] = None
@@ -153,6 +157,10 @@ class KotakGateway(BaseBrokerGateway):
         self._symbol_token_cache: Dict[str, Tuple[str, str]] = {}
         self._quote_ohlc_cache: Dict[str, Dict[str, float]] = {}
         self._candles_cache: Dict[Tuple[str, str, str, str], Tuple[float, pd.DataFrame]] = {}
+        self._last_sync_ts: float = 0.0
+        self._sync_backoff_until: float = 0.0
+        self._sync_ttl_sec: float = 6.0
+        self._balance_cache: Optional[Tuple[float, GatewayBalance]] = None
 
     @property
     def gateway_name(self) -> str:
@@ -204,6 +212,11 @@ class KotakGateway(BaseBrokerGateway):
                     os.environ["KOTAK_SESSION_ID"] = str(self._session_id)
                 try:
                     env_file = os.path.join(os.getcwd(), ".env")
+                    if not os.path.exists(env_file):
+                        env_file = os.path.join(
+                            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                            ".env",
+                        )
                     if os.path.exists(env_file):
                         with open(env_file, "r", encoding="utf-8") as ef:
                             lines = ef.readlines()
@@ -243,7 +256,12 @@ class KotakGateway(BaseBrokerGateway):
                 return True
             st_code = lim.get("stCode") if isinstance(lim, dict) else None
             err_msg = str(lim.get("errMsg", "")).lower() if isinstance(lim, dict) else ""
-            if st_code in (100022, 100008, 401) or "invalid session" in err_msg or "unauthorized" in err_msg:
+            if (
+                st_code in (100022, 100010, 100008, 1037, 401)
+                or "invalid session" in err_msg
+                or "unauthorized" in err_msg
+                or "session ip" in err_msg
+            ):
                 logger.info("Kotak Neo session expired (stCode=%s). Auto re-authenticating...", st_code)
                 return self.login()
         except Exception as e:
@@ -255,11 +273,13 @@ class KotakGateway(BaseBrokerGateway):
     @staticmethod
     def get_current_public_ip() -> str:
         """Fetches current outbound public IPv4 address seen by external servers."""
-        for url in ("https://api.ipify.org", "https://checkip.amazonaws.com", "https://icanhazip.com"):
+        for url in ("https://api.ipify.org", "https://checkip.amazonaws.com", "https://ipv4.icanhazip.com"):
             try:
                 resp = requests.get(url, timeout=3)
                 if resp.status_code == 200 and resp.text.strip():
-                    return resp.text.strip()
+                    ip_val = resp.text.strip()
+                    ipaddress.IPv4Address(ip_val)
+                    return ip_val
             except Exception:
                 continue
         return "Unknown"
@@ -275,34 +295,67 @@ class KotakGateway(BaseBrokerGateway):
     def get_connection_info(self) -> Dict[str, Any]:
         connected = self.is_connected()
         key_preview = f"{self._consumer_key[:4]}...{self._consumer_key[-3:]}" if self._consumer_key else "Not set"
-        ucc_preview = self._ucc or "Sandbox"
+        ucc_preview = self._ucc or "Live Terminal"
         return {
             "gateway": "Kotak Neo API",
+            "gateway_name": "KOTAK",
+            "account_name": self.account_name,
+            "account_label": self.account_label,
             "connected": connected,
-            "status": f"Online (Kotak Neo - {ucc_preview})" if connected else "Sandbox / Paper Mode Active",
+            "status": f"Online (Kotak Neo - {ucc_preview})" if connected else "Awaiting 2FA Authentication",
             "consumer_key": key_preview,
             "ucc": ucc_preview,
+            "client_id": ucc_preview,
             "brokerage_plan": "Kotak Trade Free (Rs. 0 Intraday Brokerage)",
             "latency_ms": 38 if connected else 0,
             "supported_segments": ["NSE_CASH", "NSE_FO", "BSE_CASH"],
         }
 
+    @staticmethod
+    def _is_rate_limit_response(resp: Any) -> bool:
+        """Detects HTTP 429 / Too Many Requests rate-limit payloads or exceptions."""
+        if resp is None:
+            return False
+        if isinstance(resp, dict):
+            st_code = resp.get("stCode") or resp.get("status_code") or resp.get("code")
+            if str(st_code) == "429":
+                return True
+            msg = " ".join(str(resp.get(k, "")) for k in ("errMsg", "message", "stat", "error")).lower()
+            if "429" in msg or "too many requests" in msg or "rate limit" in msg:
+                return True
+            return False
+        s = str(resp).lower()
+        return ("429" in s) or ("too many requests" in s) or ("rate limit" in s)
+
     def get_balance(self) -> GatewayBalance:
+        now_ts = time.time()
+        if getattr(self, "_balance_cache", None) is not None:
+            cached_ts, cached_bal = self._balance_cache
+            if (now_ts - cached_ts) < 10.0:
+                return cached_bal
+
         # 1. Try official SDK client.limits() if authenticated
         if self._client and self._authenticated:
             try:
                 limits_data = self._client.limits()
-                if isinstance(limits_data, dict) and limits_data.get("stat") == "Ok":
+                if self._is_rate_limit_response(limits_data):
+                    if getattr(self, "_balance_cache", None) is not None:
+                        return self._balance_cache[1]
+                elif isinstance(limits_data, dict) and limits_data.get("stat") == "Ok":
                     net_avail = float(limits_data.get("Net", 0.0))
                     used = float(limits_data.get("MarginUsed", 0.0))
                     cap = net_avail + used if (net_avail + used) > 0 else self._capital
-                    return GatewayBalance(
+                    bal = GatewayBalance(
                         gateway="KOTAK",
                         available_margin=net_avail if net_avail > 0 else self._capital,
                         used_margin=used,
                         total_capital=cap,
                     )
+                    self._balance_cache = (now_ts, bal)
+                    return bal
             except Exception as e:
+                if self._is_rate_limit_response(e) and getattr(self, "_balance_cache", None) is not None:
+                    return self._balance_cache[1]
                 logger.debug("Kotak client.limits() note: %s", e)
 
         # 2. Try REST limits if token exists
@@ -336,13 +389,28 @@ class KotakGateway(BaseBrokerGateway):
             total_capital=self._capital,
         )
 
-    def sync_live_broker_records(self) -> None:
-        """Syncs real-time orders and open positions directly from Kotak Neo SDK endpoints."""
+    def sync_live_broker_records(self, force: bool = False) -> None:
+        """Syncs real-time orders and open positions directly from Kotak Neo SDK endpoints
+        with TTL caching (6s) and HTTP 429 rate-limit backoff (30s) to prevent API flooding."""
         if not (self._client and self._authenticated):
             return
+        now_ts = time.time()
+        backoff_until = float(getattr(self, "_sync_backoff_until", 0.0) or 0.0)
+        last_sync_ts = float(getattr(self, "_last_sync_ts", 0.0) or 0.0)
+        sync_ttl = float(getattr(self, "_sync_ttl_sec", 6.0) or 6.0)
+        if not force:
+            if now_ts < backoff_until:
+                return
+            if last_sync_ts > 0.0 and (now_ts - last_sync_ts) < sync_ttl:
+                return
+
         # 1. Sync live orders from order_report()
         try:
             ord_rep = self._client.order_report()
+            if self._is_rate_limit_response(ord_rep):
+                self._sync_backoff_until = time.time() + 30.0
+                logger.warning("Kotak order_report rate-limited (429). Backing off sync for 30s.")
+                return
             raw_list = []
             if isinstance(ord_rep, dict) and "data" in ord_rep and isinstance(ord_rep["data"], list):
                 raw_list = ord_rep["data"]
@@ -375,37 +443,58 @@ class KotakGateway(BaseBrokerGateway):
                         reason=ro.get("rejRsn", ""),
                     ))
         except Exception as e:
+            if self._is_rate_limit_response(e):
+                self._sync_backoff_until = time.time() + 30.0
+                logger.warning("Kotak order_report rate-limited (429). Backing off sync for 30s.")
+                return
             logger.debug("Kotak order_report sync note: %s", e)
 
         # 2. Sync live positions from positions()
         try:
             pos_resp = self._client.positions()
+            if self._is_rate_limit_response(pos_resp):
+                self._sync_backoff_until = time.time() + 30.0
+                logger.warning("Kotak positions() rate-limited (429). Backing off sync for 30s and retaining cached positions.")
+                return
+            pos_valid = False
             pos_list = []
             if isinstance(pos_resp, dict) and "data" in pos_resp and isinstance(pos_resp["data"], list):
                 pos_list = pos_resp["data"]
+                pos_valid = True
             elif isinstance(pos_resp, list):
                 pos_list = pos_resp
+                pos_valid = True
+            elif isinstance(pos_resp, dict) and (pos_resp.get("stCode") == 5203 or str(pos_resp.get("stat", "")).lower() in ("ok", "success")):
+                pos_list = []
+                pos_valid = True
 
-            new_positions = {}
-            for rp in pos_list:
-                sym = str(rp.get("trdSym") or rp.get("tradingSymbol") or "")
-                net_qty = int(float(rp.get("netQty", 0) or rp.get("flBuyQty", 0) - float(rp.get("flSellQty", 0) or 0)))
-                if sym and net_qty != 0:
-                    avg_p = float(rp.get("buyAvgPrc", 0.0) or rp.get("avgPrc", 0.0) or 0.0)
-                    ltp = float(rp.get("mktPrc", 0.0) or avg_p)
-                    pnl = float(rp.get("urmtom", 0.0) or rp.get("totalPnl", 0.0) or 0.0)
-                    new_positions[sym] = GatewayPosition(
-                        symbol=sym,
-                        gateway="KOTAK",
-                        quantity=net_qty,
-                        avg_price=avg_p,
-                        ltp=ltp,
-                        pnl=pnl,
-                        side="LONG" if net_qty > 0 else "SHORT",
-                    )
-            self._positions = new_positions
+            if pos_valid:
+                new_positions = {}
+                for rp in pos_list:
+                    sym = str(rp.get("trdSym") or rp.get("tradingSymbol") or "")
+                    net_qty = int(float(rp.get("netQty", 0) or float(rp.get("flBuyQty", 0) or 0) - float(rp.get("flSellQty", 0) or 0)))
+                    if sym and net_qty != 0:
+                        avg_p = float(rp.get("buyAvgPrc", 0.0) or rp.get("avgPrc", 0.0) or 0.0)
+                        ltp = float(rp.get("mktPrc", 0.0) or avg_p)
+                        pnl = float(rp.get("urmtom", 0.0) or rp.get("totalPnl", 0.0) or 0.0)
+                        new_positions[sym] = GatewayPosition(
+                            symbol=sym,
+                            gateway="KOTAK",
+                            quantity=net_qty,
+                            avg_price=avg_p,
+                            ltp=ltp,
+                            pnl=pnl,
+                            side="LONG" if net_qty > 0 else "SHORT",
+                        )
+                self._positions = new_positions
         except Exception as e:
+            if self._is_rate_limit_response(e):
+                self._sync_backoff_until = time.time() + 30.0
+                logger.warning("Kotak positions() rate-limited (429). Backing off sync for 30s and retaining cached positions.")
+                return
             logger.debug("Kotak positions sync note: %s", e)
+
+        self._last_sync_ts = time.time()
 
     def get_positions(self) -> List[GatewayPosition]:
         if getattr(self, "live_order_routing", False):
@@ -622,7 +711,12 @@ class KotakGateway(BaseBrokerGateway):
             t0 = _t.time()
             lim = self._client.limits()
             ms = int((_t.time() - t0) * 1000)
-            if isinstance(lim, dict) and (lim.get("stCode") == 100022 or lim.get("code") == 401):
+            if isinstance(lim, dict) and (
+                lim.get("stCode") in (100022, 100010, 100008, 1037)
+                or lim.get("code") == 401
+                or "invalid session" in str(lim.get("errMsg", "")).lower()
+                or "session ip" in str(lim.get("errMsg", "")).lower()
+            ):
                 self.login()
                 lim = self._client.limits()
             stat = "ONLINE" if isinstance(lim, dict) and (lim.get("stat") == "Ok" or "Net" in lim) else "ERROR"
@@ -1105,7 +1199,7 @@ class KotakGateway(BaseBrokerGateway):
 
             # If response returned unauthorized or session IP mismatch status, retry once after 2FA login
             if isinstance(resp, dict) and (
-                resp.get("stCode") in (100008, 100022, 1037, 401, 403)
+                resp.get("stCode") in (100008, 100010, 100022, 1037, 401, 403)
                 or "unauthorized" in str(resp.get("errMsg", "")).lower()
                 or "invalid session" in str(resp.get("errMsg", "")).lower()
                 or "session ip" in str(resp.get("errMsg", "")).lower()
@@ -1240,6 +1334,73 @@ class KotakGateway(BaseBrokerGateway):
             except Exception as e:
                 logger.debug("Kotak live cancel_order error: %s", e)
         return False
+
+    def modify_order(
+        self,
+        order_id: str,
+        price: Optional[float] = None,
+        quantity: Optional[int] = None,
+        trigger_price: Optional[float] = None,
+        order_type: Optional[str] = None,
+        symbol: Optional[str] = None,
+        product: Optional[str] = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> bool:
+        """
+        Modifies an open pending Target or Stop Loss order in Kotak Neo Live API.
+        Enables dynamic real-time broker trailing SL and milestone target modifications.
+        """
+        clean_id = (
+            order_id.replace("KOTAK-LIVE-TGT-", "")
+            .replace("KOTAK-LIVE-SL-", "")
+            .replace("KOTAK-LIVE-", "")
+            .replace("KOTAK-TGT-", "")
+            .replace("KOTAK-SL-", "")
+            .strip()
+        )
+        for ord_rec in self._orders:
+            if ord_rec.order_id == order_id:
+                if price is not None:
+                    ord_rec.price = round(price, 2)
+                if quantity is not None:
+                    ord_rec.quantity = int(quantity)
+                break
+
+        if self._client and getattr(self, "live_order_routing", False) and self.is_connected():
+            if not clean_id.isdigit():
+                return False
+            is_sl = ("SL" in order_id) or (trigger_price is not None and trigger_price > 0)
+            p_rounded = round(round((price or 0.0) / 0.05) * 0.05, 2)
+            trig_rounded = round(round((trigger_price or 0.0) / 0.05) * 0.05, 2) if trigger_price else 0.0
+
+            if is_sl:
+                o_type = "SL"
+                price_str = f"{p_rounded:.2f}" if p_rounded > 0 else f"{trig_rounded * 0.98:.2f}"
+                trig_str = f"{trig_rounded:.2f}"
+            else:
+                o_type = "L"
+                price_str = f"{p_rounded:.2f}"
+                trig_str = "0"
+
+            qty_str = str(int(quantity)) if quantity else "0"
+            try:
+                resp = self._client.modify_order(
+                    order_id=clean_id,
+                    price=price_str,
+                    order_type=o_type,
+                    quantity=qty_str,
+                    validity="DAY",
+                    trigger_price=trig_str,
+                    disclosed_quantity="0",
+                    amo="NO",
+                )
+                logger.info("Kotak Neo Live modify_order [%s]: %s", clean_id, resp)
+                return True
+            except Exception as e:
+                logger.warning("Kotak Neo Live modify_order [%s] error: %s", clean_id, e)
+                return False
+        return True
 
     def place_target_order(
         self,
@@ -1415,7 +1576,7 @@ class KotakGateway(BaseBrokerGateway):
         """
         is_live = getattr(self, "live_order_routing", False)
         if is_live:
-            self.sync_live_broker_records()
+            self.sync_live_broker_records(force=True)
 
         positions = self.get_positions()
         squared_off_list = []
@@ -1612,7 +1773,7 @@ class KotakGateway(BaseBrokerGateway):
                     elif isinstance(res, dict) and (res.get("code") == 429 or "429" in str(res) or "rate limit" in str(res).lower()):
                         _t.sleep(1.25 + attempt * 0.75)
                         continue
-                    elif isinstance(res, dict) and (res.get("stCode") == 100022 or "invalid session" in str(res).lower() or res.get("status") == 401 or res.get("code") == 401):
+                    elif isinstance(res, dict) and (res.get("stCode") in (100022, 100010, 100008, 1037) or "invalid session" in str(res).lower() or "session ip" in str(res).lower() or res.get("status") == 401 or res.get("code") == 401):
                         logger.info("Kotak session token expired, attempting auto-relogin...")
                         if self.login():
                             _t.sleep(0.5)

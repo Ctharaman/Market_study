@@ -90,9 +90,9 @@ def test_target_trade_full_audit_trail():
     trades = db.query("SELECT * FROM trades")
     assert len(trades) == 1
     r = trades[0]
-    assert (r["side"], r["quantity"], r["exit_reason"]) == ("LONG", 40, "TARGET")
+    assert (r["side"], r["quantity"], r["exit_reason"]) == ("LONG", 8, "TARGET")
     assert (r["entry_price"], r["exit_price"]) == (2500.0, 2528.0)
-    assert r["gross_pnl"] == 1120.0 and r["net_pnl"] == 1120.0     # (2528-2500) x 40
+    assert r["gross_pnl"] == 224.0 and r["net_pnl"] == 224.0       # (2528-2500) x 8 (20% of ₹1L)
     assert (r["strategy_version"], r["score"]) == ("strategy_v1", 8)
     assert json.loads(r["indicators_json"])["atr"] == 10.0
     assert json.loads(r["risk_json"])["stop_loss"] == 2485.0
@@ -100,7 +100,7 @@ def test_target_trade_full_audit_trail():
     assert db.query("SELECT COUNT(*) AS n FROM executions")[0]["n"] == 2
     assert db.query("SELECT COUNT(*) AS n FROM signals WHERE signal='LONG'")[0]["n"] == 1
     assert db.query("SELECT approved FROM risk_events")[0]["approved"] == 1
-    assert broker.get_balance()["net_realized_pnl"] == 1120.0      # broker and trades agree
+    assert broker.get_balance()["net_realized_pnl"] == 224.0       # broker and trades agree
     assert broker.get_positions() == []
 
 
@@ -113,7 +113,7 @@ def test_stop_exit_fills_next_open_not_stop_price():
     r = db.query("SELECT * FROM trades")[0]
     assert r["exit_reason"] == "STOP"
     assert r["exit_price"] == 2470.0
-    assert r["net_pnl"] == -1200.0        # the backtester would have exited at 2485 for -600
+    assert r["net_pnl"] == -240.0         # (2470-2500) x 8
 
 
 def test_square_off_exit():
@@ -124,7 +124,7 @@ def test_square_off_exit():
     rows.append(candle("2026-08-03 15:20", 2503, 2505, 2500, 2503))   # ...and filled at this open
     r = run_rows(rows)[2].query("SELECT * FROM trades")[0]
     assert r["exit_reason"] == "SQUARE_OFF"
-    assert (r["exit_price"], r["gross_pnl"]) == (2503.0, 120.0)
+    assert (r["exit_price"], r["gross_pnl"]) == (2503.0, 24.0)
 
 
 def test_rejected_signal_is_recorded_and_no_order_placed():

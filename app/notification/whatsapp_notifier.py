@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 # Default recipient requested by user
 DEFAULT_WHATSAPP_PHONE = "+919884123987"
+_LOCAL_DESKTOP_LOCK = threading.Lock()
 
 TERMINAL_STATE_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -122,16 +123,17 @@ def _send_local_desktop(phone: str, text: str, wait_seconds: float = 1.8) -> Dic
     encoded_text = urllib.parse.quote(text)
     uri = f"whatsapp://send?phone={clean_phone}&text={encoded_text}"
     try:
-        os.startfile(uri)
-        time.sleep(wait_seconds)
-        
-        # Press Enter key (VK_RETURN = 0x0D) to send the pre-filled message
-        VK_RETURN = 0x0D
-        KEYEVENTF_KEYUP = 0x0002
-        user32 = ctypes.windll.user32
-        user32.keybd_event(VK_RETURN, 0, 0, 0)
-        time.sleep(0.05)
-        user32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
+        with _LOCAL_DESKTOP_LOCK:
+            os.startfile(uri)
+            time.sleep(wait_seconds)
+            
+            # Press Enter key (VK_RETURN = 0x0D) to send the pre-filled message
+            VK_RETURN = 0x0D
+            KEYEVENTF_KEYUP = 0x0002
+            user32 = ctypes.windll.user32
+            user32.keybd_event(VK_RETURN, 0, 0, 0)
+            time.sleep(0.05)
+            user32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
         logger.info("WhatsApp alert dispatched via Local WhatsApp Desktop app to %s", phone)
         return {"success": True, "provider": "local_desktop", "phone": phone}
     except Exception as e:
@@ -268,16 +270,53 @@ def send_whatsapp_message(
         return {"success": True, "status": "dispatched_async", "phone": target_phone, "provider": active_provider}
 
 
-def _format_gateway_name(gateway: str) -> str:
-    """Formats gateway identifier into a clear, human-readable broker label."""
-    gw_u = str(gateway or "").strip().upper()
-    if "ANGEL" in gw_u:
-        return "Angel One SmartAPI"
+def _resolve_broker_and_account(gateway: Optional[str], account_name: Optional[str] = None) -> tuple:
+    """
+    Resolves (top_account_label, broker_detail_label) from a gateway key/label and optional account_name.
+    Examples:
+      ("ANGELONE_SEETHA", None)      -> ("ANGELONE - Seetha", "Angel One SmartAPI (Seetha)")
+      ("ANGELONE_DEVILAKSHMI", None) -> ("ANGELONE - DEVILAKSHMI", "Angel One SmartAPI (DEVILAKSHMI)")
+      ("KOTAK_SEETHA", None)         -> ("KOTAK - SEETHA", "Kotak Neo Live API (SEETHA)")
+    """
+    raw = str(gateway or "").strip()
+    gw_u = raw.upper()
+    acc = str(account_name or "").strip()
+
+    if "ANGEL" in gw_u or "DEVILAKSHMI" in gw_u or "S51865338" in gw_u:
+        if not acc:
+            if any(tok in gw_u for tok in ("DEVILAKSHMI", "S51865338", "CHILD", "SECONDARY")):
+                acc = "DEVILAKSHMI"
+            else:
+                acc = "Seetha"
+        return f"ANGELONE - {acc}", f"Angel One SmartAPI ({acc})"
+
     if "KOTAK" in gw_u:
-        return "Kotak Neo Live API"
+        if not acc:
+            acc = "SEETHA"
+        return f"KOTAK - {acc}", f"Kotak Neo Live API ({acc})"
+
     if "UPSTOX" in gw_u:
-        return "Upstox Pro v2"
-    return str(gateway or "LIVE BROKER").strip().upper()
+        top = f"UPSTOX - {acc}" if acc else "UPSTOX"
+        detail = f"Upstox Pro v2 ({acc})" if acc else "Upstox Pro v2"
+        return top, detail
+
+    if raw:
+        top = f"{raw} - {acc}" if (acc and acc.upper() not in gw_u) else raw
+        return top, top
+
+    return "LIVE BROKER", "LIVE BROKER"
+
+
+def _format_account_top_header(gateway: Optional[str], account_name: Optional[str] = None) -> str:
+    """Builds the top-of-message broker + account identification line for WhatsApp alerts."""
+    top_label, _ = _resolve_broker_and_account(gateway, account_name=account_name)
+    return f"🏦 *{top_label}*"
+
+
+def _format_gateway_name(gateway: str, account_name: Optional[str] = None) -> str:
+    """Formats gateway identifier into a clear, human-readable broker + account label."""
+    _, detail_label = _resolve_broker_and_account(gateway, account_name=account_name)
+    return detail_label
 
 
 def send_trade_entry_alert(
@@ -296,10 +335,12 @@ def send_trade_entry_alert(
     phone: Optional[str] = None,
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
+    account_name: Optional[str] = None,
 ) -> None:
     """Dispatches a formatted WhatsApp alert when a live trade entry executes."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    gw_name = _format_gateway_name(gateway)
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
     oid_text = f"🆔 *Order ID:* `{order_id}`\n" if order_id else ""
     idx_text = f"📊 *Index LTP:* {index_ltp:,.2f}\n" if index_ltp else ""
     prod_text = f"🏷️ *Product:* {product}\n" if product else ""
@@ -310,6 +351,7 @@ def send_trade_entry_alert(
     tgt_pct = abs((target - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
 
     msg = (
+        f"{top_header}\n"
         f"🚀 *LIVE TRADE ENTRY TRIGGERED*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name} Live Studio\n"
@@ -344,16 +386,19 @@ def send_trade_exit_alert(
     phone: Optional[str] = None,
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
+    account_name: Optional[str] = None,
 ) -> None:
     """Dispatches a formatted WhatsApp alert when a live trade exits."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    gw_name = _format_gateway_name(gateway)
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
     
     pnl_emoji = "🎉 🟢" if net_pnl >= 0 else "🔻 🔴"
     pnl_sign = "+" if net_pnl >= 0 else ""
     pnl_pct = ((exit_price - entry_price) / entry_price * 100.0) if (side.upper() == "LONG" and entry_price > 0) else (((entry_price - exit_price) / entry_price * 100.0) if entry_price > 0 else 0.0)
 
     msg = (
+        f"{top_header}\n"
         f"⏹️ *LIVE TRADE EXIT COMPLETED*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name} Live Studio\n"
@@ -379,11 +424,14 @@ def send_emergency_square_off_alert(
     phone: Optional[str] = None,
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
+    account_name: Optional[str] = None,
 ) -> None:
     """Dispatches an emergency alert when positions are squared off."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    gw_name = _format_gateway_name(gateway)
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
     msg = (
+        f"{top_header}\n"
         f"🚨 *EMERGENCY SQUARE OFF ALERT*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name}\n"
@@ -407,10 +455,12 @@ def send_live_trade_connected_alert(
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
     sync: bool = False,
+    account_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Dispatches a notification when the Live Trading Terminal connects & starts live order routing."""
     now_str = connected_time or datetime.now().strftime("%H:%M:%S")
-    gw_name = _format_gateway_name(gateway)
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
 
     standby_block = ""
     if standby_from and standby_to:
@@ -418,6 +468,7 @@ def send_live_trade_connected_alert(
         standby_block = f"⏸️ *Standby Period:* From {standby_from} to {standby_to} IST{dur_txt}\n"
 
     msg = (
+        f"{top_header}\n"
         f"🟢 *LIVE TRADE CONNECTED*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name}\n"
@@ -444,10 +495,12 @@ def send_live_trade_disconnected_alert(
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
     sync: bool = False,
+    account_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Dispatches a notification when the Live Trading Terminal disconnects & enters standby mode."""
     now_str = disconnected_time or datetime.now().strftime("%H:%M:%S")
-    gw_name = _format_gateway_name(gateway)
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
 
     session_block = ""
     if session_from and session_to:
@@ -458,6 +511,7 @@ def send_live_trade_disconnected_alert(
     reason_txt = f"ℹ️ *Reason:* {reason}\n" if reason else ""
 
     msg = (
+        f"{top_header}\n"
         f"⏸️ *LIVE TRADE DISCONNECTED / STANDBY*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name}\n"
@@ -493,13 +547,15 @@ def send_trade_modification_alert(
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
     sync: bool = False,
+    account_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Dispatches a WhatsApp alert whenever a live trade's Stop Loss (SL) and/or Target
     is dynamically updated (works for Angel One ROBO/OCO/CF, Kotak Neo, and Upstox).
     """
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    gw_name = _format_gateway_name(gateway)
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
 
     sl_updated = new_sl is not None and (old_sl is None or abs(float(new_sl) - float(old_sl)) >= 0.01)
     tgt_updated = new_target is not None and (old_target is None or abs(float(new_target) - float(old_target)) >= 0.01)
@@ -567,6 +623,7 @@ def send_trade_modification_alert(
         sync_text = "⚠️ *Broker Order:* Local level updated (broker sync pending)\n"
 
     msg = (
+        f"{top_header}\n"
         f"{header}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name}\n"
@@ -603,6 +660,7 @@ def send_active_trade_periodic_update(
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
     sync: bool = False,
+    account_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Dispatches a structured progress update every 3 minutes while an active trade is open.
@@ -610,7 +668,8 @@ def send_active_trade_periodic_update(
     """
     now_dt = datetime.now()
     now_str = now_dt.strftime("%H:%M:%S")
-    gw_name = _format_gateway_name(gateway)
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
 
     side_u = str(side).upper()
     side_emoji = "🟢" if side_u in ("LONG", "BUY") else "🔴"
@@ -641,6 +700,7 @@ def send_active_trade_periodic_update(
     tgt_pct = abs((target - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
 
     msg = (
+        f"{top_header}\n"
         f"📊 *LIVE TRADE UPDATE (EVERY 3 MINS)*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name}\n"
@@ -660,6 +720,102 @@ def send_active_trade_periodic_update(
     return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
 
 
+def send_oi_rolling_option_periodic_update(
+    gateway: str,
+    strategy: str,
+    underlying: str,
+    underlying_ltp: float,
+    oi_strength_str: str = "0%",
+    ce_symbol: Optional[str] = None,
+    ce_strike: Optional[Any] = None,
+    ce_ltp: Optional[float] = None,
+    ce_signal: Optional[str] = None,
+    ce_score: Optional[int] = None,
+    pe_symbol: Optional[str] = None,
+    pe_strike: Optional[Any] = None,
+    pe_ltp: Optional[float] = None,
+    pe_signal: Optional[str] = None,
+    pe_score: Optional[int] = None,
+    active_oi_symbol: Optional[str] = None,
+    active_oi_option_type: Optional[str] = None,
+    expiry_display: Optional[str] = None,
+    weekday_adj_label: Optional[str] = None,
+    session_status: str = "LIVE ACTIVE",
+    direction_mode: Optional[str] = None,
+    active_trade_symbol: Optional[str] = None,
+    interval_minutes: int = 2,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    sync: bool = False,
+    account_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Dispatches a periodic WhatsApp update (default every 2 minutes) summarizing the
+    current OI rolling option CE/PE instrument(s) tracked in Live Studio.
+    """
+    now_str = datetime.now().strftime("%H:%M:%S")
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
+    interval_val = max(1, int(interval_minutes or 2))
+
+    meta_parts = []
+    if expiry_display:
+        meta_parts.append(f"Expiry: {expiry_display}")
+    if weekday_adj_label:
+        meta_parts.append(f"Adj: {weekday_adj_label}")
+    if direction_mode:
+        meta_parts.append(f"Dir: {str(direction_mode).upper()}")
+    meta_line = f"📅 *Setup:* {' | '.join(meta_parts)}\n" if meta_parts else ""
+
+    open_sym_u = str(active_trade_symbol or "").strip().upper()
+
+    def _fmt_leg(label_icon: str, label_name: str, sym: Optional[str], stk: Optional[Any], ltp: Optional[float], sig: Optional[str], score: Optional[int]) -> str:
+        if not sym:
+            return ""
+        sym_clean = str(sym).strip()
+        active_tag = " ⚡[OPEN TRADE]" if (open_sym_u and sym_clean.upper() == open_sym_u) else ""
+        stk_txt = f" ({stk} {label_name})" if stk is not None and str(stk).strip() != "" else ""
+        detail_bits = []
+        if ltp is not None and float(ltp) > 0:
+            detail_bits.append(f"LTP: ₹{float(ltp):,.2f}")
+        if sig:
+            detail_bits.append(f"Sig: {str(sig).upper()}")
+        if score is not None:
+            detail_bits.append(f"Score: {int(score):+d}")
+        detail_line = f"   └ {' | '.join(detail_bits)}\n" if detail_bits else ""
+        return f"{label_icon} *{label_name}:* `{sym_clean}`{stk_txt}{active_tag}\n{detail_line}"
+
+    ce_block = _fmt_leg("🟢", "CE", ce_symbol, ce_strike, ce_ltp, ce_signal, ce_score)
+    pe_block = _fmt_leg("🔴", "PE", pe_symbol, pe_strike, pe_ltp, pe_signal, pe_score)
+
+    oi_bias_line = ""
+    if active_oi_symbol:
+        opt_t = str(active_oi_option_type or "").strip().upper()
+        opt_suffix = f" ({opt_t})" if opt_t else ""
+        oi_bias_line = f"🎯 *OI Active Instrument:* `{str(active_oi_symbol).strip()}`{opt_suffix}\n"
+
+    spot_str = f"₹{float(underlying_ltp):,.2f}" if underlying_ltp and float(underlying_ltp) > 0 else "N/A"
+    und_name = str(underlying or "NIFTY").strip().upper()
+
+    msg = (
+        f"{top_header}\n"
+        f"📡 *OI ROLLING OPTION UPDATE (EVERY {interval_val} MINS)*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏦 *Broker:* {gw_name} Live Studio\n"
+        f"📈 *Strategy:* {strategy} ({session_status})\n"
+        f"📊 *{und_name} Spot:* {spot_str} | *OI Strength:* {oi_strength_str or '0%'}\n"
+        f"{meta_line}"
+        f"{ce_block}"
+        f"{pe_block}"
+        f"{oi_bias_line}"
+        f"⏰ *Time:* {now_str} IST\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📱 *Market Live Trading Terminal*"
+    )
+    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+
+
 def send_standby_summary_alert(
     gateway: str,
     strategy: str,
@@ -671,10 +827,13 @@ def send_standby_summary_alert(
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
     sync: bool = True,
+    account_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Sends an on-demand summary of the engine standby mode interval."""
-    gw_name = _format_gateway_name(gateway)
+    top_header = _format_account_top_header(gateway, account_name=account_name)
+    gw_name = _format_gateway_name(gateway, account_name=account_name)
     msg = (
+        f"{top_header}\n"
         f"💤 *LIVE TERMINAL STANDBY REPORT*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏦 *Broker:* {gw_name}\n"
@@ -692,13 +851,19 @@ def send_test_whatsapp_alert(
     phone: Optional[str] = None,
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
+    gateway: Optional[str] = None,
+    account_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Sends an immediate test message to verify WhatsApp connectivity."""
     target_phone = phone or DEFAULT_WHATSAPP_PHONE
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    top_line = f"{_format_account_top_header(gateway, account_name=account_name)}\n" if gateway else ""
+    broker_line = f"🏦 *Broker:* {_format_gateway_name(gateway, account_name=account_name)}\n" if gateway else ""
     test_msg = (
+        f"{top_line}"
         f"🧪 *TEST ALERT: Market Live Trading Studio*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
+        f"{broker_line}"
         f"✅ WhatsApp notifications are successfully connected!\n"
         f"📱 *Recipient:* {target_phone}\n"
         f"⏰ *Timestamp:* {now_str} IST\n"

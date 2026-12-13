@@ -12,6 +12,7 @@ start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugg
 echo Chrome launched successfully!
 echo.
 echo Please log in manually in the opened Chrome window.
-echo Once logged in, open the Trending OI page and let the scheduler fetch Row 1.
+echo Once logged in, open the Trending OI page and minimize Chrome.
+echo The scheduler will fetch Row 1 silently in the background without popping Chrome up.
 echo.
 pause

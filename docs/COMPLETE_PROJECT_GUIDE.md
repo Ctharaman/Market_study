@@ -43,7 +43,7 @@ Signal-Bar Close Gate: Wait for newly completed 1m candle close (never mid-candl
 14-Indicator Consensus Scoring + Mandatory Gates (Volume / Higher High / Lower Low)
         │
         ▼
-Option Long Score Gate: Strictly requires Signal == "LONG" AND Total Score > +6 (i.e. ≥ +7)
+Option Long Score Gate: Strictly requires Signal == "LONG" AND Total Score > +5 (i.e. ≥ +6)
         │
         ▼
 Order Placement: Master Order (Entry + SL + Target via ROBO / GTT OCO / NRML) + Parallel Copy to Sankar (Child 1)
@@ -145,8 +145,8 @@ Defined in `app/strategy/custom_strategy.py` (`score_custom_row` & `generate_cus
 #### Option Long Score Gate (`is_option_long_signal_valid` in `live_trade_app.py`)
 - In OIPulse Mode (and CE/PE option buying), **every CE or PE Long (BUY) entry strictly requires:**
   - `latest_signal == "LONG"` (never `SHORT` or `HOLD`), **AND**
-  - `Total Score > +6` (i.e., **≥ +7**) and `>= long_threshold`.
-  - In `Rolling+50` (8 active bullish indicators max `+8` pts: EMA, RSI, MACD, VWAP, ADX, Higher High, HMA, Supertrend), at least **7 out of 8 bullish indicators** must align simultaneously!
+  - `Total Score > +5` (i.e., **≥ +6**) and `>= long_threshold`.
+  - In `Rolling+50` (8 active bullish indicators max `+8` pts: EMA, RSI, MACD, VWAP, ADX, Higher High, HMA, Supertrend), at least **6 out of 8 bullish indicators** must align simultaneously!
 
 ---
 

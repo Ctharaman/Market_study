@@ -280,7 +280,6 @@ def test_angel_gateway_live_order_routing():
 def test_angel_regular_order_with_sl_target_workflow():
     from app.gateways.angel_gateway import AngelOneGateway
     gw = AngelOneGateway()
-    gw.copy_enabled = False
     mock_api = MagicMock()
     # Force fallback to individual SL/Target orders for this 3-order workflow test
     mock_api.gttCreateRule.return_value = None
@@ -388,7 +387,6 @@ def test_angel_modify_order_trailing_sl_and_target():
 def test_angel_single_robo_bracket_order():
     from app.gateways.angel_gateway import AngelOneGateway
     gw = AngelOneGateway()
-    gw.copy_enabled = False
     mock_api = MagicMock()
     mock_api.placeOrder.return_value = {"status": True, "data": {"orderid": "261125_ROBO_SINGLE_01"}}
     gw._smart_api = mock_api
@@ -427,7 +425,6 @@ def test_angel_single_robo_bracket_order():
 def test_angel_robo_order_modification():
     from app.gateways.angel_gateway import AngelOneGateway
     gw = AngelOneGateway()
-    gw.copy_enabled = False
     mock_api = MagicMock()
     mock_api.modifyOrder.return_value = {"status": True, "message": "SUCCESS"}
     mock_api.orderBook.return_value = {
@@ -496,38 +493,63 @@ def test_angel_robo_order_modification():
     assert float(params_tgt["price"]) == 160.0
 
 
-def test_angel_child_copy_trading_rejects_ag7002_and_copies_bo():
+def test_live_terminal_three_standalone_accounts_without_copy_trading(monkeypatch):
+    from app.gateways.gateway_factory import (
+        LIVE_BROKER_ACCOUNTS,
+        _GATEWAY_INSTANCES,
+        get_gateway,
+        resolve_live_broker_account,
+    )
     from app.gateways.angel_gateway import AngelOneGateway
-    gw = AngelOneGateway()
-    gw.copy_enabled = True
-    gw.live_order_routing = True
-    gw.is_connected = MagicMock(return_value=True)
-    gw.ensure_authenticated = MagicMock(return_value=True)
-    gw.is_child_connected = MagicMock(return_value=True)
+    from app.gateways.kotak_gateway import KotakGateway
 
-    master_api = MagicMock()
-    master_api.placeOrder.return_value = {"status": True, "data": {"orderid": "M_ROBO_01"}}
-    child_api = MagicMock()
-    gw._smart_api = master_api
-    gw._child_smart_api = child_api
+    monkeypatch.setenv("ANGEL_CLIENT_CODE", "S1773124")
+    monkeypatch.setenv("ANGEL_API_KEY", "seetha_key")
+    monkeypatch.setenv("ANGEL_CHILD1_CLIENT_CODE", "S51865338")
+    monkeypatch.setenv("ANGEL_CHILD1_API_KEY", "devilakshmi_key")
+    _GATEWAY_INSTANCES.clear()
 
-    # 1. Child AG7002 rejection must return None, store _last_child_error, and NOT create OCO
-    child_api.placeOrder.return_value = {
-        "success": False,
-        "message": "49.206.98.86 is not a registered IP, please check your registered IP.",
-        "errorCode": "AG7002",
-        "data": "",
-    }
-    child_ord = gw.place_child_market_order("NIFTY01DEC2626000PE", "BUY", 65, product="BO")
-    assert child_ord is None
-    assert "AG7002" in (gw._last_child_error or "")
-    # Verify BO mapped to CARRYFORWARD for NORMAL market order
-    c_params = child_api.placeOrder.call_args[0][0]
-    assert c_params["producttype"] == "CARRYFORWARD"
+    # Exactly 3 selectable accounts in the live terminal combo box
+    assert [a["display_name"] for a in LIVE_BROKER_ACCOUNTS] == [
+        "ANGELONE - Seetha",
+        "ANGELONE - DEVILAKSHMI",
+        "KOTAK - SEETHA",
+    ]
+    assert resolve_live_broker_account("🔴 ANGELONE - Seetha")["key"] == "ANGELONE_SEETHA"
+    assert resolve_live_broker_account("🟠 ANGELONE - DEVILAKSHMI")["key"] == "ANGELONE_DEVILAKSHMI"
+    assert resolve_live_broker_account("🔵 KOTAK - SEETHA")["key"] == "KOTAK_SEETHA"
+    assert resolve_live_broker_account("S51865338")["key"] == "ANGELONE_DEVILAKSHMI"
 
-    # 2. BO (ROBO) mode must mirror to Child Account 2 when child accepts order
-    child_api.placeOrder.return_value = {"status": True, "data": {"orderid": "C_ROBO_01"}}
-    res_bo = gw.place_regular_order_with_sl_target(
+    gw_seetha = get_gateway("ANGELONE_SEETHA")
+    gw_devi = get_gateway("ANGELONE_DEVILAKSHMI")
+    gw_kotak = get_gateway("KOTAK_SEETHA")
+
+    assert isinstance(gw_seetha, AngelOneGateway)
+    assert isinstance(gw_devi, AngelOneGateway)
+    assert isinstance(gw_kotak, KotakGateway)
+    assert gw_seetha is not gw_devi
+    assert gw_seetha.client_code == "S1773124"
+    assert gw_devi.client_code == "S51865338"
+    assert gw_seetha.account_label == "ANGELONE - Seetha"
+    assert gw_devi.account_label == "ANGELONE - DEVILAKSHMI"
+    assert gw_kotak.account_label == "KOTAK - SEETHA"
+
+    # Copy trading is completely removed
+    assert not hasattr(gw_seetha, "copy_enabled")
+    assert not hasattr(gw_seetha, "login_child")
+    assert not hasattr(gw_seetha, "place_child_market_order")
+    assert "copy_trading" not in gw_seetha.get_connection_info()
+    assert "copy_trading" not in gw_devi.get_connection_info()
+
+    # DEVILAKSHMI (S51865338) executes directly as a standalone primary account
+    devi_api = MagicMock()
+    devi_api.placeOrder.return_value = {"status": True, "data": {"orderid": "DEVI_ROBO_01"}}
+    gw_devi._smart_api = devi_api
+    gw_devi.live_order_routing = True
+    gw_devi.is_connected = MagicMock(return_value=True)
+    gw_devi.ensure_authenticated = MagicMock(return_value=True)
+
+    res_bo = gw_devi.place_regular_order_with_sl_target(
         symbol="NIFTY01DEC2626000PE",
         side="BUY",
         quantity=65,
@@ -537,12 +559,135 @@ def test_angel_child_copy_trading_rejects_ag7002_and_copies_bo():
         product="BO",
     )
     assert res_bo["status"] == "SUCCESS"
-    assert res_bo["child_robo_order_id"] == "ANGEL-CHILD-LIVE-ROBO-C_ROBO_01"
-    assert res_bo["child_quantity"] == 65
-    assert res_bo["child_error"] is None
-    bo_child_params = child_api.placeOrder.call_args[0][0]
-    assert bo_child_params["variety"] == "ROBO"
-    assert bo_child_params["producttype"] == "BO"
+    assert res_bo["entry_order"].order_id == "ANGEL-LIVE-ROBO-DEVI_ROBO_01"
+    assert "child_entry_order" not in res_bo
+    assert "child_robo_order_id" not in res_bo
+    assert devi_api.placeOrder.call_count == 1
+    bo_params = devi_api.placeOrder.call_args[0][0]
+    assert bo_params["variety"] == "ROBO"
+    assert bo_params["producttype"] == "BO"
+
+
+def test_angel_app_name_and_ipv4_public_ip_resolution(monkeypatch):
+    from unittest.mock import patch
+    from app.gateways.angel_gateway import AngelOneGateway
+
+    monkeypatch.setenv("ANGEL_APP_NAME", "")
+    monkeypatch.setenv("ANGEL_CLIENT_PUBLIC_IP", "183.82.205.6")
+    gw = AngelOneGateway(account_profile="SEETHA")
+    assert gw.api_app_name == "TradingStudioLive3"
+    assert gw.get_connection_info()["api_app_name"] == "TradingStudioLive3"
+    assert gw._configured_public_ip() == "183.82.205.6"
+
+    # _detect_live_public_ip skips IPv6 responses and accepts valid IPv4
+    fake_responses = [
+        MagicMock(status_code=200, text="2406:7400:bb:6a34:f541:76e5:c1ce:4acc\n"),
+        MagicMock(status_code=200, text="183.82.205.6\n"),
+    ]
+    with patch("requests.get", side_effect=fake_responses):
+        gw._live_public_ip_cache = None
+        assert gw._detect_live_public_ip() == "183.82.205.6"
+
+
+def test_kotak_reauth_on_session_ip_mismatch_and_ipv4_only(monkeypatch):
+    from unittest.mock import patch
+    from app.gateways.kotak_gateway import KotakGateway
+
+    gw = KotakGateway(access_token="dummy_session_token_123456")
+    gw._authenticated = True
+    gw._client = MagicMock()
+    gw.login = MagicMock(return_value=True)
+
+    # stCode 1037 (session IP mismatch) triggers automatic re-authentication
+    gw._client.limits.return_value = {"stCode": 1037, "errMsg": "session ip doesnt match with request ip"}
+    assert gw.ensure_authenticated() is True
+    assert gw.login.call_count == 1
+
+    # stCode 100010 (invalid session token) triggers automatic re-authentication
+    gw._client.limits.return_value = {"stCode": 100010, "errMsg": "invalid session token"}
+    assert gw.ensure_authenticated() is True
+    assert gw.login.call_count == 2
+
+    # get_current_public_ip skips IPv6 responses and accepts valid IPv4
+    fake_responses = [
+        MagicMock(status_code=200, text="2406:7400:bb:6a34:f541:76e5:c1ce:4acc\n"),
+        MagicMock(status_code=200, text="183.82.205.6\n"),
+    ]
+    with patch("requests.get", side_effect=fake_responses):
+        assert KotakGateway.get_current_public_ip() == "183.82.205.6"
+
+
+def test_kotak_sync_ttl_and_429_backoff_preserves_positions():
+    """Verifies Kotak sync_live_broker_records caches within TTL, backs off on 429, and never wipes positions on error."""
+    from app.gateways.kotak_gateway import KotakGateway
+    from app.gateways.base_gateway import GatewayPosition
+
+    gw = KotakGateway(access_token="dummy_session_token_123456")
+    gw._authenticated = True
+    gw._client = MagicMock()
+    gw._client.order_report.return_value = {"data": []}
+    gw._client.positions.return_value = {
+        "data": [{"trdSym": "NIFTY26D1526250CE", "netQty": "65", "buyAvgPrc": "100.0", "mktPrc": "105.0"}]
+    }
+
+    # First sync hits API and populates positions
+    gw.sync_live_broker_records()
+    assert gw._client.positions.call_count == 1
+    assert "NIFTY26D1526250CE" in gw._positions
+
+    # Second call immediately within 6s TTL is served from cache (0 extra API calls)
+    gw.sync_live_broker_records()
+    assert gw._client.positions.call_count == 1
+
+    # Forced sync hits 429 rate limit -> sets 30s backoff and preserves existing cached positions!
+    gw._client.positions.return_value = {"stCode": 429, "errMsg": "Too Many Requests"}
+    gw.sync_live_broker_records(force=True)
+    assert gw._client.positions.call_count == 2
+    assert "NIFTY26D1526250CE" in gw._positions
+    assert gw._sync_backoff_until > 0
+
+    # Subsequent non-forced call during backoff skips API completely
+    gw.sync_live_broker_records()
+    assert gw._client.positions.call_count == 2
+
+
+def test_angel_premarket_candle_guard_and_ag7002_diagnostic(monkeypatch):
+    """Verifies AngelOne skips future pre-market getCandleData (preventing AB1012) and enriches AG7002 errors."""
+    from datetime import date, datetime, timedelta
+    from app.gateways.angel_gateway import AngelOneGateway
+
+    monkeypatch.setenv("ANGEL_API_KEY", "Ba9bt0JC")
+    monkeypatch.setenv("ANGEL_APP_NAME", "TradingStudioLive3")
+    monkeypatch.setenv("ANGEL_CLIENT_PUBLIC_IP", "183.82.29.136")
+
+    gw = AngelOneGateway(account_profile="SEETHA")
+    gw._smart_api = MagicMock()
+    gw._auth_data = {"status": True}
+    gw._last_auth_time = datetime.now()
+    gw.live_order_routing = True
+
+    # Future date (start_dt > now) skips getCandleData so AB1012 is never triggered
+    tomorrow = date.today() + timedelta(days=1)
+    gw.fetch_historical_candles("NIFTY", "NSE_INDEX|NIFTY", 1, tomorrow, tomorrow)
+    assert gw._smart_api.getCandleData.call_count == 0
+
+    # AG7002 rejection includes API key, App name, and Outbound IP remediation details
+    gw._resolved_public_ip = "183.82.29.136"
+    gw._live_public_ip_cache = (9e12, "183.82.29.136")
+    gw._smart_api.placeOrder.return_value = {
+        "success": False,
+        "message": "183.82.29.136 is not a registered IP, please check your registered IP.",
+        "errorCode": "AG7002",
+    }
+    with pytest.raises(RuntimeError) as exc_info:
+        gw.place_market_order("NIFTY26D1526250CE", "BUY", 65, reference_price=100.0, token="52830")
+    err_txt = str(exc_info.value)
+    assert "AG7002" in err_txt
+    assert "Ba9bt0JC" in err_txt
+    assert "TradingStudioLive3" in err_txt
+    assert "183.82.29.136" in err_txt
+
+
 
 
 

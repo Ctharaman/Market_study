@@ -482,6 +482,31 @@ class LiveTradeDatabase:
                     ),
                 )
 
+    def get_trades_for_date(
+        self,
+        session_date: str,
+        gateway: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieves all real live trades (excluding NO_TRADE) for a specific session date."""
+        date_str = str(session_date)[:10]
+        query = (
+            "SELECT * FROM live_trades "
+            "WHERE COALESCE(status, 'CLOSED') != 'NO_TRADE' "
+            "AND (session_date = ? OR (session_date IS NULL AND entry_time LIKE ?))"
+        )
+        params: List[Any] = [date_str, f"{date_str}%"]
+        if gateway:
+            query += " AND gateway = ?"
+            params.append(gateway)
+        if strategy_name:
+            query += " AND strategy_name = ?"
+            params.append(strategy_name)
+        query += " ORDER BY id ASC"
+        with self._get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [dict(r) for r in rows]
+
     def get_accumulated_trades_for_strategy(
         self,
         strategy_name: str,
@@ -489,6 +514,7 @@ class LiveTradeDatabase:
         max_days: int = 30,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        gateway: Optional[str] = None,
         *args: Any,
         **kwargs: Any,
     ) -> List[Dict[str, Any]]:
@@ -513,6 +539,9 @@ class LiveTradeDatabase:
         if symbol and symbol != "ALL":
             query += " AND symbol = ?"
             params.append(symbol)
+        if gateway:
+            query += " AND gateway = ?"
+            params.append(gateway)
         query += " ORDER BY session_date DESC, id DESC"
 
         with self._get_connection() as conn:

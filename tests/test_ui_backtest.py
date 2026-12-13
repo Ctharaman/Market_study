@@ -599,13 +599,14 @@ def test_backtest_with_fixed_target_profit_and_stoploss():
     assert t_row["stop_loss"] == 98.0
     assert t_row["exit_reason"] == "TARGET"
     assert t_row["exit_price"] == 103.0
-    assert t_row["gross_pnl"] == pytest.approx(1500.0, abs=0.01)
-    assert t_row["net_pnl"] == pytest.approx(1460.0, abs=0.01)
+    assert t_row["quantity"] == 198       # floor(20% of ₹1L / 101.0) = 198
+    assert t_row["gross_pnl"] == pytest.approx(594.0, abs=0.01)
+    assert t_row["net_pnl"] == pytest.approx(554.0, abs=0.01)
 
     # 2. LONG hits 2% Stoploss
     # Entry at 100.0, candle 2 drops to 97.5 (below 98.0 stop) -> exits at 98.0 (STOP).
-    # Gross loss = (98.0 - 100.0) * 500 = -1000.0 (exactly -2% of 50,000 trade value).
-    # Net profit = -1000.0 - 40.0 = -1040.0.
+    # Gross loss = (98.0 - 100.0) * 198 = -396.0.
+    # Net profit = -396.0 - 40.0 = -436.0.
     df_sl = pd.DataFrame({
         "timestamp": pd.to_datetime(["2026-09-02 09:20", "2026-09-02 09:25", "2026-09-02 09:30"]),
         "open": [100.0, 100.0, 100.0],
@@ -623,8 +624,8 @@ def test_backtest_with_fixed_target_profit_and_stoploss():
     assert t_sl_row["entry_price"] == 100.0
     assert t_sl_row["exit_reason"] == "STOP"
     assert t_sl_row["exit_price"] == 98.0
-    assert t_sl_row["gross_pnl"] == pytest.approx(-1000.0, abs=0.01)
-    assert t_sl_row["net_pnl"] == pytest.approx(-1040.0, abs=0.01)
+    assert t_sl_row["gross_pnl"] == pytest.approx(-396.0, abs=0.01)
+    assert t_sl_row["net_pnl"] == pytest.approx(-436.0, abs=0.01)
 
     # 3. SHORT hits 3% Target
     # Entry at 100.0, target 97.0, stop 102.0. Low reaches 96.5 -> exits at 97.0 (TARGET).
@@ -647,8 +648,9 @@ def test_backtest_with_fixed_target_profit_and_stoploss():
     assert t_st_row["stop_loss"] == 102.0
     assert t_st_row["exit_reason"] == "TARGET"
     assert t_st_row["exit_price"] == 97.0
-    assert t_st_row["gross_pnl"] == pytest.approx(1500.0, abs=0.01)
-    assert t_st_row["net_pnl"] == pytest.approx(1460.0, abs=0.01)
+    assert t_st_row["quantity"] == 202    # floor(20% of ₹1L / 99.0) = 202
+    assert t_st_row["gross_pnl"] == pytest.approx(606.0, abs=0.01)
+    assert t_st_row["net_pnl"] == pytest.approx(566.0, abs=0.01)
 
 
 # ---------------- 12. NIFTY Search and Matching Options Tests ----------------
