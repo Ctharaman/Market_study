@@ -39,7 +39,23 @@ logger = logging.getLogger(__name__)
 
 # Default recipient requested by user
 DEFAULT_WHATSAPP_PHONE = "+919884123987"
+DEFAULT_WHATSAPP_RETURN_DELAY_SECONDS = 3.0
 _LOCAL_DESKTOP_LOCK = threading.Lock()
+
+_STREAMLIT_WINDOW_KEYWORDS = (
+    "ai auto-trading suite",
+    "[live •",
+    "live trading terminal",
+    "live terminal",
+    "standby:",
+    "ai paper trading",
+    "paper trading studio",
+    "strategy backtesting",
+    "localhost:8501",
+    "127.0.0.1:8501",
+    "streamlit",
+)
+_BROWSER_WINDOW_KEYWORDS = ("edge", "chrome", "firefox", "brave")
 
 TERMINAL_STATE_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -114,28 +130,216 @@ def get_whatsapp_config() -> Dict[str, Any]:
     }
 
 
-def _send_local_desktop(phone: str, text: str, wait_seconds: float = 1.8) -> Dict[str, Any]:
+def _get_window_title(user32: Any, hwnd: int) -> str:
+    """Returns the Win32 window title for a given HWND."""
+    if not hwnd:
+        return ""
+    try:
+        length = int(user32.GetWindowTextLengthW(hwnd) or 0)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return (buf.value or "").strip()
+    except Exception:
+        return ""
+
+
+def _list_visible_windows(user32: Any) -> list[tuple[int, str]]:
+    """Enumerates all visible top-level Win32 windows as (hwnd, title) tuples."""
+    from ctypes import wintypes
+
+    windows: list[tuple[int, str]] = []
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lparam):
+        try:
+            if user32.IsWindowVisible(hwnd):
+                title = _get_window_title(user32, hwnd)
+                if title:
+                    windows.append((int(hwnd), title))
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(_cb), 0)
+    return windows
+
+
+def _select_streamlit_target_window(
+    windows: list[tuple[int, str]],
+    prev_hwnd: Optional[int] = None,
+    prev_title: str = "",
+) -> Optional[tuple[int, str]]:
     """
-    Sends message using locally running Windows WhatsApp Desktop app via whatsapp:// protocol.
+    Picks the best window handle to bring back to the foreground after sending WhatsApp:
+    1. Exact Streamlit / AI Auto-Trading Suite browser window title match.
+    2. Previously active non-WhatsApp browser window (e.g. Edge/Chrome with Streamlit tab).
+    3. Any visible Microsoft Edge window (primary Streamlit browser, excluding WhatsApp).
+    4. Previously active non-WhatsApp window.
+    5. Any non-OIPulse Chrome/Firefox/Brave browser window.
+    """
+    visible_non_wa = [
+        (hwnd, title)
+        for hwnd, title in windows
+        if hwnd and title and "whatsapp" not in title.lower() and "phone link" not in title.lower()
+    ]
+
+    # 1. Explicit Streamlit / Trading Suite window title match
+    for hwnd, title in visible_non_wa:
+        low = title.lower()
+        if any(kw in low for kw in _STREAMLIT_WINDOW_KEYWORDS):
+            return hwnd, title
+
+    # 2. Previously focused browser window (when user had Streamlit in Edge/Chrome)
+    if prev_hwnd:
+        prev_low = (prev_title or "").lower()
+        if (
+            prev_low
+            and "whatsapp" not in prev_low
+            and "phone link" not in prev_low
+            and any(b in prev_low for b in _BROWSER_WINDOW_KEYWORDS)
+        ):
+            for hwnd, title in visible_non_wa:
+                if hwnd == prev_hwnd:
+                    return hwnd, title
+
+    # 3. Any visible Edge browser window (default local Streamlit browser)
+    for hwnd, title in visible_non_wa:
+        if "edge" in title.lower():
+            return hwnd, title
+
+    # 4. Fall back to previously active non-WhatsApp window
+    if prev_hwnd:
+        for hwnd, title in visible_non_wa:
+            if hwnd == prev_hwnd:
+                return hwnd, title
+
+    # 5. Any other non-OIPulse browser window
+    for hwnd, title in visible_non_wa:
+        low = title.lower()
+        if any(b in low for b in _BROWSER_WINDOW_KEYWORDS) and "oi pulse" not in low:
+            return hwnd, title
+
+    return None
+
+
+def _switch_back_to_streamlit_window(prev_hwnd: Optional[int] = None, prev_title: str = "") -> bool:
+    """Restores focus to the Streamlit browser window on Windows after a WhatsApp Desktop send."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        windows = _list_visible_windows(user32)
+        chosen = _select_streamlit_target_window(windows, prev_hwnd=prev_hwnd, prev_title=prev_title)
+        if not chosen:
+            logger.debug("No Streamlit/browser window found to restore focus after WhatsApp alert.")
+            return False
+
+        target_hwnd, target_title = chosen
+        SW_SHOW = 5
+        SW_RESTORE = 9
+        VK_MENU = 0x12
+        KEYEVENTF_KEYUP = 0x0002
+
+        if user32.IsIconic(target_hwnd):
+            user32.ShowWindow(target_hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(target_hwnd, SW_SHOW)
+
+        fg_hwnd = user32.GetForegroundWindow()
+        if int(fg_hwnd or 0) == target_hwnd:
+            return True
+
+        kernel32 = ctypes.windll.kernel32
+        curr_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        target_tid = user32.GetWindowThreadProcessId(target_hwnd, None)
+
+        attached_fg = False
+        attached_target = False
+        try:
+            if fg_tid and fg_tid != curr_tid:
+                attached_fg = bool(user32.AttachThreadInput(curr_tid, fg_tid, True))
+            if target_tid and target_tid != curr_tid and target_tid != fg_tid:
+                attached_target = bool(user32.AttachThreadInput(curr_tid, target_tid, True))
+
+            # Brief Alt key tap unlocks SetForegroundWindow from background threads on Windows
+            user32.keybd_event(VK_MENU, 0, 0, 0)
+            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+
+            user32.BringWindowToTop(target_hwnd)
+            ok = bool(user32.SetForegroundWindow(target_hwnd))
+            focused = ok or (int(user32.GetForegroundWindow() or 0) == target_hwnd)
+            logger.info("Switched focus back to Streamlit screen ('%s', focused=%s)", target_title, focused)
+            return focused
+        finally:
+            if attached_target:
+                user32.AttachThreadInput(curr_tid, target_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(curr_tid, fg_tid, False)
+    except Exception as e:
+        logger.debug("Could not switch focus back to Streamlit window: %s", e)
+        return False
+
+
+def _send_local_desktop(
+    phone: str,
+    text: str,
+    wait_seconds: float = 1.8,
+    return_delay_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Sends message using locally running Windows WhatsApp Desktop app via whatsapp:// protocol,
+    then waits `return_delay_seconds` (default 3.0s) and switches focus back to the Streamlit screen.
     No API key or external gateway required.
     """
     clean_phone = phone.replace("+", "").replace(" ", "").replace("-", "")
     encoded_text = urllib.parse.quote(text)
     uri = f"whatsapp://send?phone={clean_phone}&text={encoded_text}"
+    if return_delay_seconds is None:
+        try:
+            return_delay_seconds = float(
+                os.getenv("WHATSAPP_RETURN_DELAY_SECONDS", str(DEFAULT_WHATSAPP_RETURN_DELAY_SECONDS))
+            )
+        except Exception:
+            return_delay_seconds = DEFAULT_WHATSAPP_RETURN_DELAY_SECONDS
+    return_delay_seconds = max(0.0, float(return_delay_seconds))
+
     try:
         with _LOCAL_DESKTOP_LOCK:
+            user32 = ctypes.windll.user32
+            prev_hwnd = None
+            prev_title = ""
+            try:
+                prev_hwnd = int(user32.GetForegroundWindow() or 0) or None
+                prev_title = _get_window_title(user32, prev_hwnd) if prev_hwnd else ""
+            except Exception:
+                prev_hwnd = None
+                prev_title = ""
+
             os.startfile(uri)
             time.sleep(wait_seconds)
-            
+
             # Press Enter key (VK_RETURN = 0x0D) to send the pre-filled message
             VK_RETURN = 0x0D
             KEYEVENTF_KEYUP = 0x0002
-            user32 = ctypes.windll.user32
             user32.keybd_event(VK_RETURN, 0, 0, 0)
             time.sleep(0.05)
             user32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
+
+            # Wait 3 seconds after sending, then switch focus back to the Streamlit screen
+            if return_delay_seconds > 0:
+                time.sleep(return_delay_seconds)
+            returned_to_streamlit = _switch_back_to_streamlit_window(prev_hwnd=prev_hwnd, prev_title=prev_title)
+
         logger.info("WhatsApp alert dispatched via Local WhatsApp Desktop app to %s", phone)
-        return {"success": True, "provider": "local_desktop", "phone": phone}
+        return {
+            "success": True,
+            "provider": "local_desktop",
+            "phone": phone,
+            "returned_to_streamlit": returned_to_streamlit,
+        }
     except Exception as e:
         logger.error("Failed to send via Local WhatsApp Desktop: %s", e)
         return {"success": False, "provider": "local_desktop", "error": str(e)}
@@ -270,6 +474,71 @@ def send_whatsapp_message(
         return {"success": True, "status": "dispatched_async", "phone": target_phone, "provider": active_provider}
 
 
+def _dispatch_alert_channels(
+    message: str,
+    phone: Optional[str] = None,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    sync: bool = False,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Dispatches a formatted trade alert to WhatsApp and/or Windows Phone Link Mobile SMS.
+    - WhatsApp runs whenever `wa_enabled` is not explicitly False.
+    - Mobile SMS runs when `sms_enabled=True`, or when `sms_enabled is None` and Live Studio
+      has activated runtime SMS mirroring via `set_sms_runtime_config(enabled=True)`.
+    """
+    send_wa = True if wa_enabled is None else bool(wa_enabled)
+
+    if sms_enabled is None:
+        try:
+            from app.notification.phone_link_sms_notifier import is_sms_mirror_active
+            send_sms = is_sms_mirror_active()
+        except Exception:
+            send_sms = False
+    else:
+        send_sms = bool(sms_enabled)
+
+    wa_res: Optional[Dict[str, Any]] = None
+    sms_res: Optional[Dict[str, Any]] = None
+
+    if send_wa:
+        wa_res = send_whatsapp_message(
+            message,
+            phone=phone,
+            api_key=api_key,
+            provider=provider,
+            sync=sync,
+        )
+
+    if send_sms:
+        try:
+            from app.notification.phone_link_sms_notifier import send_sms_message
+            sms_res = send_sms_message(
+                message,
+                phone=sms_phone,
+                sync=sync,
+                format_for_sms=True,
+                force_enabled=(sms_enabled is True),
+            )
+        except Exception as sms_err:
+            logger.warning("Mobile SMS mirror dispatch error: %s", sms_err)
+            sms_res = {"success": False, "provider": "phone_link", "error": str(sms_err)}
+
+    if wa_res is not None and sms_res is not None:
+        combined = dict(wa_res)
+        combined["sms_result"] = sms_res
+        combined["success"] = bool(wa_res.get("success") or sms_res.get("success"))
+        return combined
+    if wa_res is not None:
+        return wa_res
+    if sms_res is not None:
+        return sms_res
+    return {"success": False, "reason": "all_channels_disabled"}
+
+
 def _resolve_broker_and_account(gateway: Optional[str], account_name: Optional[str] = None) -> tuple:
     """
     Resolves (top_account_label, broker_detail_label) from a gateway key/label and optional account_name.
@@ -336,8 +605,11 @@ def send_trade_entry_alert(
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> None:
-    """Dispatches a formatted WhatsApp alert when a live trade entry executes."""
+    """Dispatches a formatted WhatsApp / Mobile SMS alert when a live trade entry executes."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     top_header = _format_account_top_header(gateway, account_name=account_name)
     gw_name = _format_gateway_name(gateway, account_name=account_name)
@@ -369,7 +641,16 @@ def send_trade_entry_alert(
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=False)
+    _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=False,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_trade_exit_alert(
@@ -387,8 +668,11 @@ def send_trade_exit_alert(
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> None:
-    """Dispatches a formatted WhatsApp alert when a live trade exits."""
+    """Dispatches a formatted WhatsApp / Mobile SMS alert when a live trade exits."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     top_header = _format_account_top_header(gateway, account_name=account_name)
     gw_name = _format_gateway_name(gateway, account_name=account_name)
@@ -414,7 +698,16 @@ def send_trade_exit_alert(
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=False)
+    _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=False,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_emergency_square_off_alert(
@@ -425,6 +718,9 @@ def send_emergency_square_off_alert(
     api_key: Optional[str] = None,
     provider: Optional[str] = None,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> None:
     """Dispatches an emergency alert when positions are squared off."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -441,7 +737,16 @@ def send_emergency_square_off_alert(
         f"⏰ *Time:* {now_str} IST\n"
         f"━━━━━━━━━━━━━━━━━━"
     )
-    send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=False)
+    _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=False,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_live_trade_connected_alert(
@@ -456,6 +761,9 @@ def send_live_trade_connected_alert(
     provider: Optional[str] = None,
     sync: bool = False,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Dispatches a notification when the Live Trading Terminal connects & starts live order routing."""
     now_str = connected_time or datetime.now().strftime("%H:%M:%S")
@@ -479,7 +787,16 @@ def send_live_trade_connected_alert(
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+    return _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=sync,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_live_trade_disconnected_alert(
@@ -496,6 +813,9 @@ def send_live_trade_disconnected_alert(
     provider: Optional[str] = None,
     sync: bool = False,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Dispatches a notification when the Live Trading Terminal disconnects & enters standby mode."""
     now_str = disconnected_time or datetime.now().strftime("%H:%M:%S")
@@ -523,7 +843,16 @@ def send_live_trade_disconnected_alert(
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+    return _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=sync,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_trade_modification_alert(
@@ -548,9 +877,12 @@ def send_trade_modification_alert(
     provider: Optional[str] = None,
     sync: bool = False,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Dispatches a WhatsApp alert whenever a live trade's Stop Loss (SL) and/or Target
+    Dispatches a WhatsApp / Mobile SMS alert whenever a live trade's Stop Loss (SL) and/or Target
     is dynamically updated (works for Angel One ROBO/OCO/CF, Kotak Neo, and Upstox).
     """
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -641,7 +973,16 @@ def send_trade_modification_alert(
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+    return _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=sync,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_active_trade_periodic_update(
@@ -661,6 +1002,9 @@ def send_active_trade_periodic_update(
     provider: Optional[str] = None,
     sync: bool = False,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Dispatches a structured progress update every 3 minutes while an active trade is open.
@@ -717,7 +1061,16 @@ def send_active_trade_periodic_update(
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+    return _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=sync,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_oi_rolling_option_periodic_update(
@@ -749,9 +1102,12 @@ def send_oi_rolling_option_periodic_update(
     provider: Optional[str] = None,
     sync: bool = False,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Dispatches a periodic WhatsApp update (default every 2 minutes) summarizing the
+    Dispatches a periodic WhatsApp / Mobile SMS update (default every 2 minutes) summarizing the
     current OI rolling option CE/PE instrument(s) tracked in Live Studio.
     """
     now_str = datetime.now().strftime("%H:%M:%S")
@@ -813,7 +1169,16 @@ def send_oi_rolling_option_periodic_update(
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+    return _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=sync,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_standby_summary_alert(
@@ -828,6 +1193,9 @@ def send_standby_summary_alert(
     provider: Optional[str] = None,
     sync: bool = True,
     account_name: Optional[str] = None,
+    wa_enabled: Optional[bool] = None,
+    sms_enabled: Optional[bool] = None,
+    sms_phone: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Sends an on-demand summary of the engine standby mode interval."""
     top_header = _format_account_top_header(gateway, account_name=account_name)
@@ -844,7 +1212,16 @@ def send_standby_summary_alert(
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📱 *Market Live Trading Terminal*"
     )
-    return send_whatsapp_message(msg, phone=phone, api_key=api_key, provider=provider, sync=sync)
+    return _dispatch_alert_channels(
+        msg,
+        phone=phone,
+        api_key=api_key,
+        provider=provider,
+        sync=sync,
+        wa_enabled=wa_enabled,
+        sms_enabled=sms_enabled,
+        sms_phone=sms_phone,
+    )
 
 
 def send_test_whatsapp_alert(

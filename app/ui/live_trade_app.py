@@ -63,6 +63,7 @@ from app.risk.position_sizing import (
 from app.strategy.custom_strategy import (
     CustomStrategyConfig,
     calculate_custom_indicators,
+    evaluate_live_hh_ll_signal,
     generate_custom_signal,
     score_custom_row,
 )
@@ -94,6 +95,13 @@ from app.notification.whatsapp_notifier import (
     get_terminal_state,
     update_terminal_state,
     format_duration,
+)
+from app.notification.phone_link_sms_notifier import (
+    DEFAULT_SMS_PHONE,
+    check_phone_link_status,
+    get_sms_config,
+    send_test_sms_alert,
+    set_sms_runtime_config,
 )
 from app.monitoring.terminal_heartbeat import (
     record_terminal_heartbeat,
@@ -270,6 +278,7 @@ def maybe_send_oi_rolling_whatsapp_update(
     sess_status = "🟢 LIVE ACTIVE" if is_live_running else "⏸️ STANDBY WATCH"
     open_sym = str((active_open_trade or {}).get("symbol") or "").strip() or None
     dispatch_fn = notifier_fn or send_oi_rolling_option_periodic_update
+    channel_extra = {} if notifier_fn is not None else {"wa_enabled": True, "sms_enabled": False}
 
     res = dispatch_fn(
         gateway=gateway,
@@ -300,6 +309,179 @@ def maybe_send_oi_rolling_whatsapp_update(
         provider=session_state.get("wa_prov"),
         sync=bool(force),
         account_name=account_name,
+        **channel_extra,
+    )
+    session_state[timer_key] = curr_ts
+    return {
+        "sent": True,
+        "result": res,
+        "ce_symbol": ce_sym,
+        "pe_symbol": pe_sym,
+        "active_oi_symbol": active_oi_sym,
+    }
+
+
+def any_live_alert_channel_enabled(session_state: Dict[str, Any]) -> bool:
+    """Returns True if either WhatsApp or Mobile SMS (Phone Link) trade alerts are enabled."""
+    wa_on = bool(session_state.get("wa_enabled", True))
+    sms_default = bool(get_sms_config().get("enabled", True))
+    sms_on = bool(session_state.get("sms_enabled", sms_default))
+    return wa_on or sms_on
+
+
+def build_live_alert_channel_kwargs(session_state: Dict[str, Any]) -> Dict[str, Any]:
+    """Builds unified WhatsApp + Phone Link Mobile SMS channel arguments for Live Studio alerts."""
+    sms_cfg = get_sms_config()
+    return {
+        "phone": session_state.get("wa_phone"),
+        "api_key": session_state.get("wa_apikey"),
+        "provider": session_state.get("wa_prov"),
+        "wa_enabled": bool(session_state.get("wa_enabled", True)),
+        "sms_enabled": bool(session_state.get("sms_enabled", sms_cfg.get("enabled", True))),
+        "sms_phone": session_state.get("sms_phone") or sms_cfg.get("phone", DEFAULT_SMS_PHONE),
+    }
+
+
+def maybe_send_oi_rolling_sms_update(
+    session_state: Dict[str, Any],
+    broker_key: str,
+    gateway: str,
+    strategy: str,
+    underlying: str,
+    underlying_ltp: float,
+    oi_status: Optional[Dict[str, Any]] = None,
+    dual_watchlist: Optional[Dict[str, Any]] = None,
+    ce_snap: Optional[Dict[str, Any]] = None,
+    pe_snap: Optional[Dict[str, Any]] = None,
+    active_instrument: Optional[str] = None,
+    live_ltp: Optional[float] = None,
+    latest_signal: Optional[str] = None,
+    latest_score: Optional[int] = None,
+    active_open_trade: Optional[Dict[str, Any]] = None,
+    is_live_running: bool = False,
+    is_mkt_open: bool = True,
+    direction_mode: Optional[str] = None,
+    account_name: Optional[str] = None,
+    interval_seconds: float = OI_ROLLING_WHATSAPP_INTERVAL_SECONDS,
+    now_ts: Optional[float] = None,
+    force: bool = False,
+    notifier_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Dispatches a Mobile SMS update (via Windows Phone Link) every 2 minutes (120s)
+    for the active OI rolling option instrument(s) (CE and/or PE) tracked in Live Studio.
+    """
+    if not force:
+        if not session_state.get("sms_enabled", True):
+            return {"sent": False, "reason": "sms_disabled"}
+        if not session_state.get("sms_oi_rolling_enabled", True):
+            return {"sent": False, "reason": "oi_rolling_sms_disabled"}
+        if not (is_mkt_open or is_live_running):
+            return {"sent": False, "reason": "market_closed"}
+
+    oi_st = oi_status or {}
+    dw = dual_watchlist or {}
+
+    ce_sym = (ce_snap or {}).get("symbol") or dw.get("ce_symbol")
+    ce_stk = (ce_snap or {}).get("strike") if ce_snap else dw.get("ce_strike")
+    ce_ltp_val = (ce_snap or {}).get("live_ltp") if ce_snap else None
+    ce_sig_val = ((ce_snap or {}).get("sig_disp") or (ce_snap or {}).get("latest_signal")) if ce_snap else None
+    ce_score_val = (ce_snap or {}).get("latest_score") if ce_snap else None
+
+    pe_sym = (pe_snap or {}).get("symbol") or dw.get("pe_symbol")
+    pe_stk = (pe_snap or {}).get("strike") if pe_snap else dw.get("pe_strike")
+    pe_ltp_val = (pe_snap or {}).get("live_ltp") if pe_snap else None
+    pe_sig_val = ((pe_snap or {}).get("sig_disp") or (pe_snap or {}).get("latest_signal")) if pe_snap else None
+    pe_score_val = (pe_snap or {}).get("latest_score") if pe_snap else None
+
+    raw_oi_sym = str(
+        oi_st.get("active_instrument")
+        or oi_st.get("resolved_symbol")
+        or active_instrument
+        or ""
+    ).strip()
+    raw_oi_u = raw_oi_sym.upper()
+    active_oi_sym = raw_oi_sym if (raw_oi_u.endswith("CE") or raw_oi_u.endswith("PE")) else None
+    active_oi_opt_type = str(oi_st.get("option_type") or "").strip().upper() or (
+        "CE" if (active_oi_sym and active_oi_sym.upper().endswith("CE"))
+        else ("PE" if (active_oi_sym and active_oi_sym.upper().endswith("PE")) else None)
+    )
+
+    if not ce_sym and not pe_sym and active_oi_sym:
+        if active_oi_sym.upper().endswith("CE"):
+            ce_sym = active_oi_sym
+            ce_stk = oi_st.get("strike")
+            ce_ltp_val = live_ltp
+            ce_sig_val = latest_signal
+            ce_score_val = latest_score
+        elif active_oi_sym.upper().endswith("PE"):
+            pe_sym = active_oi_sym
+            pe_stk = oi_st.get("strike")
+            pe_ltp_val = live_ltp
+            pe_sig_val = latest_signal
+            pe_score_val = latest_score
+
+    if not (ce_sym or pe_sym or active_oi_sym):
+        return {"sent": False, "reason": "no_option_instrument"}
+
+    timer_key = f"sms_last_oi_rolling_update_{broker_key}"
+    curr_ts = float(now_ts if now_ts is not None else _time.time())
+    last_ts = float(session_state.get(timer_key) or 0.0)
+    interval_val = max(10.0, float(interval_seconds or OI_ROLLING_WHATSAPP_INTERVAL_SECONDS))
+    if not force and last_ts > 0.0 and (curr_ts - last_ts) < interval_val:
+        return {
+            "sent": False,
+            "reason": "throttled",
+            "next_in_sec": round(interval_val - (curr_ts - last_ts), 1),
+        }
+
+    und_u = str(underlying or "NIFTY").strip().upper()
+    expiry_disp = dw.get("expiry_display") or oi_st.get("expiry_display")
+    adj_val = dw.get("adjustment", oi_st.get("adjustment"))
+    if und_u == "SENSEX":
+        adj_label = "ATM (0)"
+    elif adj_val is not None:
+        try:
+            adj_int = int(adj_val)
+            adj_label = f"{adj_int:+d} pts" if adj_int != 0 else "ATM (0 pts)"
+        except Exception:
+            adj_label = str(adj_val)
+    else:
+        adj_label = None
+
+    sess_status = "LIVE ACTIVE" if is_live_running else "STANDBY WATCH"
+    open_sym = str((active_open_trade or {}).get("symbol") or "").strip() or None
+    dispatch_fn = notifier_fn or send_oi_rolling_option_periodic_update
+
+    res = dispatch_fn(
+        gateway=gateway,
+        strategy=strategy,
+        underlying=und_u,
+        underlying_ltp=float(underlying_ltp or 0.0),
+        oi_strength_str=str(oi_st.get("strength_str") or "0%"),
+        ce_symbol=ce_sym,
+        ce_strike=ce_stk,
+        ce_ltp=ce_ltp_val,
+        ce_signal=ce_sig_val,
+        ce_score=ce_score_val,
+        pe_symbol=pe_sym,
+        pe_strike=pe_stk,
+        pe_ltp=pe_ltp_val,
+        pe_signal=pe_sig_val,
+        pe_score=pe_score_val,
+        active_oi_symbol=active_oi_sym,
+        active_oi_option_type=active_oi_opt_type,
+        expiry_display=expiry_disp,
+        weekday_adj_label=adj_label,
+        session_status=sess_status,
+        direction_mode=direction_mode,
+        active_trade_symbol=open_sym,
+        interval_minutes=max(1, int(round(interval_val / 60.0))),
+        sync=bool(force),
+        account_name=account_name,
+        wa_enabled=False,
+        sms_enabled=True,
+        sms_phone=session_state.get("sms_phone") or DEFAULT_SMS_PHONE,
     )
     session_state[timer_key] = curr_ts
     return {
@@ -368,7 +550,9 @@ def select_dual_option_short_entry(
         sym = str(cand.get("symbol") or "").strip().upper()
         if not sym or sym in raw_indices or not sym.endswith(leg_type):
             continue
-        if not cand.get("is_signal_bar_close", True):
+        # Allow immediate intrabar SHORT entry when live price crosses below previous 35-bar LOW
+        # without waiting for the current 1-minute candle to close
+        if not (cand.get("is_signal_bar_close", True) or cand.get("live_ll_breakdown", False)):
             continue
         ltp = float(cand.get("ltp") or cand.get("live_ltp") or 0.0)
         if ltp <= 0.0:
@@ -1186,6 +1370,45 @@ def evaluate_live_broker_connection_health(
     }
 
 
+def should_auto_resume_live_execution(
+    term_state: Dict[str, Any],
+    is_mkt_open: bool,
+    now_dt: datetime,
+    strategy_sq_time: time,
+    auto_execute_env: bool = False,
+    manual_stopped: bool = False,
+) -> tuple[bool, str]:
+    """
+    Determines whether Live Trading Terminal should automatically start or resume execution
+    on a fresh/reconnected browser session.
+    Safety gates:
+    - Never resumes if user manually stopped the session (either in-session or persisted today).
+    - Never resumes outside NSE market hours or at/past the strategy square-off time.
+    - Resumes if persisted state is CONNECTED for today OR AUTO_EXECUTE_LIVE_TERMINAL=TRUE.
+    """
+    if manual_stopped:
+        return False, "manual_stop"
+    if not is_mkt_open:
+        return False, "market_closed"
+    if now_dt.time() >= strategy_sq_time:
+        return False, "past_square_off"
+
+    today_str = now_dt.strftime("%Y-%m-%d")
+    state = term_state if isinstance(term_state, dict) else {}
+
+    if state.get("connection_state") == "CONNECTED":
+        conn_iso = str(state.get("connected_start_time") or "")
+        if conn_iso.startswith(today_str):
+            return True, "recover_connected_session"
+
+    if auto_execute_env:
+        if str(state.get("auto_resume_blocked_date") or "") == today_str:
+            return False, "manual_stop_today"
+        return True, "auto_execute_enabled"
+
+    return False, "standby"
+
+
 def render_live_trade_module():
     # Record visit for auditing
     record_session_visit()
@@ -1201,16 +1424,20 @@ def render_live_trade_module():
     import app.gateways.angel_gateway as _ag_mod
     import app.gateways.gateway_factory as _gf_mod
     import app.notification.whatsapp_notifier as _wa_mod
+    import app.notification.phone_link_sms_notifier as _sms_mod
+    import app.risk.position_sizing as _ps_mod
     import app.ui.paper_trade_app as _pt_mod
-    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261213_v14":
+    if getattr(_cs_mod, "_VOL_FIX_VERSION", None) != "20261217_v17":
         importlib.reload(_vol_mod)
         importlib.reload(_hma_mod)
         importlib.reload(_cs_mod)
-        _cs_mod._VOL_FIX_VERSION = "20261213_v14"
+        _cs_mod._VOL_FIX_VERSION = "20261217_v17"
         importlib.reload(_oir_mod)
         importlib.reload(_kg_mod)
         importlib.reload(_ag_mod)
+        importlib.reload(_sms_mod)
         importlib.reload(_wa_mod)
+        importlib.reload(_ps_mod)
         importlib.reload(_pt_mod)
         _gf_mod.KotakGateway = _kg_mod.KotakGateway
         _gf_mod.AngelOneGateway = _ag_mod.AngelOneGateway
@@ -1247,10 +1474,51 @@ def render_live_trade_module():
             "get_terminal_state": _wa_mod.get_terminal_state,
             "update_terminal_state": _wa_mod.update_terminal_state,
             "format_duration": _wa_mod.format_duration,
+            "DEFAULT_SMS_PHONE": _sms_mod.DEFAULT_SMS_PHONE,
+            "check_phone_link_status": _sms_mod.check_phone_link_status,
+            "get_sms_config": _sms_mod.get_sms_config,
+            "send_test_sms_alert": _sms_mod.send_test_sms_alert,
+            "set_sms_runtime_config": _sms_mod.set_sms_runtime_config,
+            "calculate_nifty_or_pct_sl_target": _ps_mod.calculate_nifty_or_pct_sl_target,
+            "resolve_manual_or_auto_quantity": _ps_mod.resolve_manual_or_auto_quantity,
+            "evaluate_live_hh_ll_signal": _cs_mod.evaluate_live_hh_ll_signal,
+        })
+    if getattr(_wa_mod, "_SMS_CHANNEL_VERSION", None) != "20261219_sms_v1":
+        importlib.reload(_sms_mod)
+        importlib.reload(_wa_mod)
+        _wa_mod._SMS_CHANNEL_VERSION = "20261219_sms_v1"
+        globals().update({
+            "get_whatsapp_config": _wa_mod.get_whatsapp_config,
+            "send_emergency_square_off_alert": _wa_mod.send_emergency_square_off_alert,
+            "send_test_whatsapp_alert": _wa_mod.send_test_whatsapp_alert,
+            "send_trade_entry_alert": _wa_mod.send_trade_entry_alert,
+            "send_trade_exit_alert": _wa_mod.send_trade_exit_alert,
+            "send_trade_modification_alert": _wa_mod.send_trade_modification_alert,
+            "send_active_trade_periodic_update": _wa_mod.send_active_trade_periodic_update,
+            "send_oi_rolling_option_periodic_update": _wa_mod.send_oi_rolling_option_periodic_update,
+            "send_live_trade_connected_alert": _wa_mod.send_live_trade_connected_alert,
+            "send_live_trade_disconnected_alert": _wa_mod.send_live_trade_disconnected_alert,
+            "send_standby_summary_alert": _wa_mod.send_standby_summary_alert,
+            "get_terminal_state": _wa_mod.get_terminal_state,
+            "update_terminal_state": _wa_mod.update_terminal_state,
+            "format_duration": _wa_mod.format_duration,
+            "DEFAULT_SMS_PHONE": _sms_mod.DEFAULT_SMS_PHONE,
+            "check_phone_link_status": _sms_mod.check_phone_link_status,
+            "get_sms_config": _sms_mod.get_sms_config,
+            "send_test_sms_alert": _sms_mod.send_test_sms_alert,
+            "set_sms_runtime_config": _sms_mod.set_sms_runtime_config,
         })
 
+    persisted_term_state = get_terminal_state() or {}
     env_default = os.getenv("LIVE_DEFAULT_BROKER", os.getenv("DEFAULT_BROKER", "ANGELONE_SEETHA")).upper()
-    default_acct = resolve_live_broker_account(env_default)
+    if (
+        "live_selected_broker" not in st.session_state
+        and persisted_term_state.get("connection_state") == "CONNECTED"
+        and persisted_term_state.get("last_gateway")
+    ):
+        default_acct = resolve_live_broker_account(persisted_term_state["last_gateway"])
+    else:
+        default_acct = resolve_live_broker_account(env_default)
     raw_selected_broker = st.session_state.get("live_selected_broker", default_acct["label"])
     active_acct = resolve_live_broker_account(raw_selected_broker)
     selected_broker_label = active_acct["label"]
@@ -1319,7 +1587,11 @@ def render_live_trade_module():
     all_strats = [s for s in ALLOWED_STUDIO_STRATEGIES if s in available_strats] or list(ALLOWED_STUDIO_STRATEGIES)
 
     if "live_selected_strategy" not in st.session_state or st.session_state.live_selected_strategy not in all_strats:
-        st.session_state.live_selected_strategy = all_strats[0]
+        persisted_strat = persisted_term_state.get("last_strategy")
+        if persisted_strat in all_strats:
+            st.session_state.live_selected_strategy = persisted_strat
+        else:
+            st.session_state.live_selected_strategy = all_strats[0]
     if "live_sidebar_strat_select" in st.session_state and st.session_state.live_sidebar_strat_select not in all_strats:
         st.session_state.live_sidebar_strat_select = st.session_state.live_selected_strategy
 
@@ -1387,16 +1659,14 @@ def render_live_trade_module():
 
     is_broker_active = conn_health["is_broker_active"]
     if conn_health["should_alert_disconnect"]:
-        if st.session_state.get("wa_enabled", True):
+        if any_live_alert_channel_enabled(st.session_state):
             send_live_trade_disconnected_alert(
                 gateway=gw_display_name,
                 strategy=selected_strat,
                 disconnected_time=datetime.now().strftime("%H:%M:%S"),
                 reason="Broker API connection dropped or session token invalidated (auto re-authentication failed)",
-                phone=st.session_state.get("wa_phone"),
-                api_key=st.session_state.get("wa_apikey"),
-                provider=st.session_state.get("wa_prov"),
                 account_name=gw_account_name,
+                **build_live_alert_channel_kwargs(st.session_state),
             )
 
     # ---------------- High-Frequency Cross-Terminal Heartbeat & Tab Title ----------------
@@ -1536,7 +1806,7 @@ def render_live_trade_module():
         else:
             st.sidebar.caption("ℹ️ Blank input — using default **Auto** system lot size.")
     else:
-        st.sidebar.caption("🤖 **Auto Mode:** Uses system capital-slab lot sizing (20% margin & ₹650×slab risk cap for NIFTY 10-pt SL & SENSEX 10% SL).")
+        st.sidebar.caption("🤖 **Auto Mode:** Uses system capital-slab lot sizing (20% margin & ₹650×slab risk cap for NIFTY 5% SL & SENSEX 10% SL).")
 
     # WhatsApp Alerts Section in Sidebar
     wa_cfg = get_whatsapp_config()
@@ -1651,6 +1921,8 @@ def render_live_trade_module():
                         api_key=wa_apikey,
                         provider=wa_prov,
                         account_name=gw_account_name,
+                        wa_enabled=True,
+                        sms_enabled=False,
                     )
                     if sb_res.get("success"):
                         st.success(f"✅ Standby Report sent to {wa_phone}!")
@@ -1681,11 +1953,140 @@ def render_live_trade_module():
                         api_key=wa_apikey,
                         provider=wa_prov,
                         account_name=gw_account_name,
+                        wa_enabled=True,
+                        sms_enabled=False,
                     )
                     if sb_res.get("success"):
                         st.success(f"✅ Live Status Report sent to {wa_phone}!")
                     else:
                         st.error(f"❌ Failed: {sb_res.get('error', sb_res)}")
+
+    # Mobile SMS Trade Alerts Section in Sidebar (Windows Phone Link App)
+    sms_cfg = get_sms_config()
+    with st.sidebar.expander("💬 Mobile SMS Trade Alerts (Phone Link)", expanded=False):
+        sms_enabled = st.checkbox(
+            "Enable Mobile SMS Alerts",
+            value=st.session_state.get("sms_enabled", sms_cfg.get("enabled", True)),
+            key="sms_enabled_chk",
+            help="Mirrors all WhatsApp trade alerts (entry, exit, SL/Target updates, periodic updates, connected/disconnected & emergency exits) as normal mobile SMS via Windows Phone Link.",
+        )
+        st.session_state.sms_enabled = sms_enabled
+        sms_oi_rolling_enabled = st.checkbox(
+            "OI Rolling PE/CE SMS Updates (Every 2 Mins)",
+            value=st.session_state.get("sms_oi_rolling_enabled", True),
+            key="sms_oi_rolling_enabled_chk",
+            help="Automatically sends a normal mobile SMS snapshot every 2 minutes with the active OI rolling CE/PE option contract(s), LTP, signal, and score via Phone Link.",
+        )
+        st.session_state.sms_oi_rolling_enabled = sms_oi_rolling_enabled
+        sms_phone = st.text_input(
+            "SMS Recipient Phone",
+            value=st.session_state.get("sms_phone", sms_cfg.get("phone", DEFAULT_SMS_PHONE)),
+            key="sms_phone_inp",
+            help="Mobile number to receive SMS alerts via Phone Link, e.g. +919884123987",
+        )
+        st.session_state.sms_phone = sms_phone
+        set_sms_runtime_config(enabled=sms_enabled, phone=sms_phone)
+
+        st.caption(
+            "📲 **Windows Phone Link Mode:** Sends normal mobile SMS directly through your connected "
+            "**Phone Link** app on this PC (no API key required)."
+        )
+
+        if st.button("🔍 Check Phone Link Status", use_container_width=True, key="btn_check_phone_link"):
+            with st.spinner("Checking Windows Phone Link connection..."):
+                pl_st = check_phone_link_status()
+                if pl_st.get("running") and pl_st.get("connected"):
+                    dev_txt = f" ({pl_st.get('device_name')})" if pl_st.get("device_name") else ""
+                    st.success(f"🟢 Phone Link Connected{dev_txt} — Ready to send SMS to {sms_phone}")
+                elif pl_st.get("running"):
+                    st.warning(f"⚠️ Phone Link is open but status is '{pl_st.get('status_text')}'. Open Link to Windows on your phone.")
+                else:
+                    st.warning("⚠️ Phone Link app is not running. It will auto-launch when sending an SMS.")
+
+        if st.button("🧪 Send Test SMS Alert", use_container_width=True, key="btn_test_sms"):
+            with st.spinner(f"Dispatching test SMS via Phone Link to {sms_phone}..."):
+                sms_test_res = send_test_sms_alert(
+                    phone=sms_phone,
+                    gateway=gw_display_name,
+                    account_name=gw_account_name,
+                )
+                if sms_test_res.get("success"):
+                    dev_info = f" via {sms_test_res.get('device')}" if sms_test_res.get("device") else ""
+                    st.success(f"✅ Test SMS sent to {sms_phone}{dev_info} via Phone Link!")
+                else:
+                    st.error(f"❌ SMS Test failed: {sms_test_res.get('error', sms_test_res)}")
+
+        if st.button("📡 Send OI Rolling PE/CE SMS Now", use_container_width=True, key="btn_sms_oi_rolling_now"):
+            st.session_state[f"sms_force_oi_rolling_now_{broker_key}"] = True
+            st.info("📡 Dispatching current OI rolling CE/PE snapshot via Phone Link SMS...")
+
+        if st.button("📊 Send Standby / Session SMS Report", use_container_width=True, key="btn_sms_standby_report"):
+            term_state = get_terminal_state()
+            now_dt = datetime.now()
+            c_state = term_state.get("connection_state", "STANDBY" if not is_live_running else "CONNECTED")
+            if c_state == "STANDBY" or not is_live_running:
+                s_iso = term_state.get("standby_start_time")
+                if s_iso:
+                    try:
+                        s_dt = datetime.fromisoformat(s_iso)
+                        s_from = s_dt.strftime("%H:%M:%S")
+                        s_to = now_dt.strftime("%H:%M:%S")
+                        dur = format_duration((now_dt - s_dt).total_seconds())
+                    except Exception:
+                        s_from = "Session Stop"
+                        s_to = now_dt.strftime("%H:%M:%S")
+                        dur = "Ongoing"
+                else:
+                    s_from = "Terminal Start"
+                    s_to = now_dt.strftime("%H:%M:%S")
+                    dur = "Ongoing"
+                with st.spinner("Dispatching Standby Report via Phone Link SMS..."):
+                    sms_sb_res = send_standby_summary_alert(
+                        gateway=gw_display_name,
+                        strategy=selected_strat,
+                        standby_from=s_from,
+                        standby_to=s_to,
+                        duration_str=dur,
+                        status="Standby Mode (Awaiting Live Trade execution)",
+                        account_name=gw_account_name,
+                        wa_enabled=False,
+                        sms_enabled=True,
+                        sms_phone=sms_phone,
+                    )
+                    if sms_sb_res.get("success"):
+                        st.success(f"✅ Standby SMS Report sent to {sms_phone}!")
+                    else:
+                        st.error(f"❌ SMS Failed: {sms_sb_res.get('error', sms_sb_res)}")
+            else:
+                c_iso = term_state.get("connected_start_time")
+                if c_iso:
+                    try:
+                        c_dt = datetime.fromisoformat(c_iso)
+                        c_from = c_dt.strftime("%H:%M:%S")
+                        dur = format_duration((now_dt - c_dt).total_seconds())
+                    except Exception:
+                        c_from = st.session_state.get("live_kotak_start_time", "Unknown")
+                        dur = "Active"
+                else:
+                    c_from = st.session_state.get("live_kotak_start_time", "Unknown")
+                    dur = "Active"
+                with st.spinner("Dispatching Live Status via Phone Link SMS..."):
+                    sms_sb_res = send_standby_summary_alert(
+                        gateway=gw_display_name,
+                        strategy=selected_strat,
+                        standby_from=c_from,
+                        standby_to=now_dt.strftime("%H:%M:%S"),
+                        duration_str=dur,
+                        status="CONNECTED (Live Order Routing ACTIVE)",
+                        account_name=gw_account_name,
+                        wa_enabled=False,
+                        sms_enabled=True,
+                        sms_phone=sms_phone,
+                    )
+                    if sms_sb_res.get("success"):
+                        st.success(f"✅ Live Status SMS Report sent to {sms_phone}!")
+                    else:
+                        st.error(f"❌ SMS Failed: {sms_sb_res.get('error', sms_sb_res)}")
 
     st.sidebar.markdown("---")
     with st.sidebar.expander("⚠️ Danger Zone", expanded=False):
@@ -1795,7 +2196,7 @@ def render_live_trade_module():
                                 charges=20.0,
                                 peak_gain_pct=float(active_open_trade.get("peak_gain_pct", 0.0) or 0.0),
                             )
-                            if st.session_state.get("wa_enabled", True):
+                            if any_live_alert_channel_enabled(st.session_state):
                                 send_trade_exit_alert(
                                     gateway=gw_display_name,
                                     strategy=selected_strat,
@@ -1807,10 +2208,8 @@ def render_live_trade_module():
                                     net_pnl=round(grs - 20.0, 2),
                                     exit_reason=derived_exit_reason,
                                     peak_gain_pct=float(active_open_trade.get("peak_gain_pct", 0.0) or 0.0),
-                                    phone=st.session_state.get("wa_phone"),
-                                    api_key=st.session_state.get("wa_apikey"),
-                                    provider=st.session_state.get("wa_prov"),
                                     account_name=gw_account_name,
+                                    **build_live_alert_channel_kwargs(st.session_state),
                                 )
                             record_live_trade_exit(st.session_state, selected_strat)
                             st.session_state["consec_missing_pos"] = 0
@@ -2181,7 +2580,7 @@ def render_live_trade_module():
     short_lot_disp = f" | Short Lot Size = **{short_lot_size} Lot**" if side_val != "LONG" else ""
     snooze_disp = f" | Snooze = **{snooze_val} min**" if snooze_val > 0 else ""
     sl_level_disp = (
-        f"NIFTY Initial SL = **10 pts (₹650/lot)**"
+        f"NIFTY Initial SL = **{sl_val}%**"
         if is_nifty_instrument(active_instrument, underlying_name)
         else f"Fixed Stoploss = **{sl_val}%**"
     )
@@ -2331,9 +2730,63 @@ def render_live_trade_module():
     is_live_running = st.session_state.get("live_kotak_executing", False)
     gw.live_order_routing = bool(is_live_running)
 
-    # Initialize terminal standby state on startup if absent
-    term_state = get_terminal_state()
-    if not term_state.get("standby_start_time") and not is_live_running:
+    # Auto-resume / auto-execute live session on fresh/reconnected browser tabs during market hours
+    term_state = get_terminal_state() or {}
+    if not is_live_running and not st.session_state.get("_live_autoresume_checked", False):
+        now_auto_dt = datetime.now()
+        auto_exec_env = os.getenv("AUTO_EXECUTE_LIVE_TERMINAL", "").strip().upper() in ("1", "TRUE", "YES", "ON")
+        should_resume, resume_reason = should_auto_resume_live_execution(
+            term_state=term_state,
+            is_mkt_open=is_mkt_open,
+            now_dt=now_auto_dt,
+            strategy_sq_time=strategy_sq_time,
+            auto_execute_env=auto_exec_env,
+            manual_stopped=bool(st.session_state.get("live_manual_stopped", False)),
+        )
+        st.session_state._live_autoresume_checked = True
+        if should_resume:
+            if not date_is_current:
+                inst_cfg["start_date"] = today_str
+                inst_cfg["end_date"] = today_str
+                save_strategy(selected_strat, ind_cfg, risk_cfg, cost_cfg, instrument=inst_cfg)
+                date_is_current = True
+            if not gw.ensure_authenticated():
+                gw.login()
+            existing_conn_iso = term_state.get("connected_start_time")
+            if resume_reason == "recover_connected_session" and existing_conn_iso:
+                conn_start_iso = existing_conn_iso
+                try:
+                    start_time_str = datetime.fromisoformat(existing_conn_iso).strftime("%H:%M:%S")
+                except Exception:
+                    start_time_str = now_auto_dt.strftime("%H:%M:%S")
+            else:
+                conn_start_iso = now_auto_dt.isoformat()
+                start_time_str = now_auto_dt.strftime("%H:%M:%S")
+            update_terminal_state({
+                "connection_state": "CONNECTED",
+                "connected_start_time": conn_start_iso,
+                "standby_start_time": None,
+                "auto_resume_blocked_date": None,
+                "last_gateway": broker_key,
+                "last_strategy": selected_strat,
+            })
+            st.session_state.live_kotak_executing = True
+            st.session_state.live_kotak_start_time = start_time_str
+            st.session_state.live_manual_stopped = False
+            gw.live_order_routing = True
+            record_terminal_heartbeat(
+                terminal_type="live",
+                broker=gw_display_name,
+                strategy=selected_strat,
+                is_running=True,
+                pnl=float(st.session_state.get("live_current_total_pnl", 0.0)),
+                details=f"Live execution auto-resumed ({resume_reason})",
+            )
+            logger.info("Auto-resumed Live Trading Terminal (%s) for %s / %s", resume_reason, gw_display_name, selected_strat)
+            st.rerun()
+
+    # Initialize terminal standby state on startup if absent (without overwriting an active CONNECTED session)
+    if not term_state.get("standby_start_time") and not is_live_running and term_state.get("connection_state") != "CONNECTED":
         update_terminal_state({
             "connection_state": "STANDBY",
             "standby_start_time": datetime.now().isoformat(),
@@ -2384,11 +2837,12 @@ def render_live_trade_module():
                         "connection_state": "CONNECTED",
                         "connected_start_time": now_dt.isoformat(),
                         "standby_start_time": None,
+                        "auto_resume_blocked_date": None,
                         "last_gateway": broker_key,
                         "last_strategy": selected_strat,
                     })
 
-                    if st.session_state.get("wa_enabled", True):
+                    if any_live_alert_channel_enabled(st.session_state):
                         send_live_trade_connected_alert(
                             gateway=gw_display_name,
                             strategy=selected_strat,
@@ -2396,14 +2850,13 @@ def render_live_trade_module():
                             standby_from=sb_from,
                             standby_to=sb_to,
                             standby_duration_str=sb_dur,
-                            phone=st.session_state.get("wa_phone"),
-                            api_key=st.session_state.get("wa_apikey"),
-                            provider=st.session_state.get("wa_prov"),
                             account_name=gw_account_name,
+                            **build_live_alert_channel_kwargs(st.session_state),
                         )
 
                     st.session_state.live_kotak_executing = True
                     st.session_state.live_kotak_start_time = now_dt.strftime("%H:%M:%S")
+                    st.session_state.live_manual_stopped = False
                     gw.live_order_routing = True
                     record_terminal_heartbeat(
                         terminal_type="live",
@@ -2435,11 +2888,12 @@ def render_live_trade_module():
                     "connection_state": "STANDBY",
                     "connected_start_time": None,
                     "standby_start_time": now_dt.isoformat(),
+                    "auto_resume_blocked_date": now_dt.strftime("%Y-%m-%d"),
                     "last_gateway": broker_key,
                     "last_strategy": selected_strat,
                 })
 
-                if st.session_state.get("wa_enabled", True):
+                if any_live_alert_channel_enabled(st.session_state):
                     send_live_trade_disconnected_alert(
                         gateway=gw_display_name,
                         strategy=selected_strat,
@@ -2449,13 +2903,12 @@ def render_live_trade_module():
                         session_duration_str=sess_dur,
                         standby_started=now_dt.strftime("%H:%M:%S"),
                         reason="User manually stopped live session",
-                        phone=st.session_state.get("wa_phone"),
-                        api_key=st.session_state.get("wa_apikey"),
-                        provider=st.session_state.get("wa_prov"),
                         account_name=gw_account_name,
+                        **build_live_alert_channel_kwargs(st.session_state),
                     )
 
                 st.session_state.live_kotak_executing = False
+                st.session_state.live_manual_stopped = True
                 gw.live_order_routing = False
                 record_terminal_heartbeat(
                     terminal_type="live",
@@ -2514,15 +2967,13 @@ def render_live_trade_module():
                         record_live_trade_exit(st.session_state, selected_strat)
                 # Ensure any tracked OTM hedge legs are squared off / cleared after emergency square off
                 square_off_open_otm_hedges(gw, st.session_state, broker_key, product_choice, reason="EMERGENCY_SQUARE_OFF")
-                if st.session_state.get("wa_enabled", True):
+                if any_live_alert_channel_enabled(st.session_state):
                     send_emergency_square_off_alert(
                         gateway=gw_display_name,
                         strategy=selected_strat,
                         details=f"{sq_resp.get('count', 0)} position(s) squared off via Emergency Button",
-                        phone=st.session_state.get("wa_phone"),
-                        api_key=st.session_state.get("wa_apikey"),
-                        provider=st.session_state.get("wa_prov"),
                         account_name=gw_account_name,
+                        **build_live_alert_channel_kwargs(st.session_state),
                     )
                 st.toast(f"🚨 {gw_display_name} Emergency Square Off executed successfully!", icon="🚨")
                 st.success(f"Emergency Square Off Triggered: {sq_resp.get('count', 0)} position(s) closed.")
@@ -2968,6 +3419,8 @@ def render_live_trade_module():
         latest_score = 0
         latest_signal = "HOLD"
         latest_components = {}
+        single_live_hh_breakout = False
+        single_live_ll_breakdown = False
         scored_candles = pd.DataFrame()
         signal_source_df = candles_df if (candles_df is not None and not candles_df.empty) else underlying_candles
         completed_candles_df = get_completed_signal_candles(signal_source_df, timeframe_m=timeframe_m)
@@ -2976,14 +3429,19 @@ def render_live_trade_module():
             if not scored_candles.empty:
                 all_comp = [_cs_mod.score_custom_row(r, custom_cfg) for _, r in scored_candles.iterrows()]
                 scored_candles["consensus_score"] = [int(sum(c.values())) for c in all_comp]
-                latest_sig_obj = _cs_mod.generate_custom_signal(
-                    scored_candles.iloc[-1],
-                    active_instrument or underlying_name,
-                    custom_cfg,
+                _live_eval_fn = getattr(_cs_mod, "evaluate_live_hh_ll_signal", evaluate_live_hh_ll_signal)
+                _live_eval = _live_eval_fn(
+                    completed_candles_df=completed_candles_df,
+                    scored_candles=scored_candles,
+                    live_ltp=live_ltp,
+                    symbol=active_instrument or underlying_name,
+                    cfg=custom_cfg,
                 )
-                latest_score = int(latest_sig_obj.score)
-                latest_signal = str(latest_sig_obj.signal)
-                latest_components = latest_sig_obj.components or (all_comp[-1] if all_comp else {})
+                latest_score = int(_live_eval["score"])
+                latest_signal = str(_live_eval["signal"])
+                latest_components = _live_eval["components"] or (all_comp[-1] if all_comp else {})
+                single_live_hh_breakout = bool(_live_eval.get("live_hh_breakout", False))
+                single_live_ll_breakdown = bool(_live_eval.get("live_ll_breakdown", False))
 
         if completed_candles_df is not None and not completed_candles_df.empty:
             last_candle_row = completed_candles_df.iloc[-1]
@@ -3034,12 +3492,14 @@ def render_live_trade_module():
                 hud_trade_ltp = open_ep
 
     # ----------------------------------------------------------------------------------
-    # 2-Minute Periodic WhatsApp Notification for Live OI Rolling Option Instruments (CE/PE)
+    # 2-Minute Periodic WhatsApp & Mobile SMS Notifications for Live OI Rolling Option Instruments (CE/PE)
     # ----------------------------------------------------------------------------------
     _force_oi_wa_now = bool(st.session_state.pop(f"wa_force_oi_rolling_now_{broker_key}", False))
+    _force_oi_sms_now = bool(st.session_state.pop(f"sms_force_oi_rolling_now_{broker_key}", False))
     _has_rolling_opt = (
         is_dual_ce_pe_mode
         or _force_oi_wa_now
+        or _force_oi_sms_now
         or str(active_instrument or "").strip().upper().endswith(("CE", "PE"))
     )
     if _has_rolling_opt:
@@ -3070,6 +3530,34 @@ def render_live_trade_module():
                 st.toast("📡 OI Rolling CE/PE WhatsApp update sent!", icon="📱")
             else:
                 st.toast(f"⚠️ OI Rolling WhatsApp update skipped/failed: {_oi_wa_res.get('reason') or _oi_wa_res.get('result')}", icon="⚠️")
+
+        _oi_sms_res = maybe_send_oi_rolling_sms_update(
+            session_state=st.session_state,
+            broker_key=broker_key,
+            gateway=gw_display_name,
+            strategy=selected_strat,
+            underlying=underlying_name,
+            underlying_ltp=underlying_ltp,
+            oi_status=oi_status,
+            dual_watchlist=dual_watchlist,
+            ce_snap=ce_snap,
+            pe_snap=pe_snap,
+            active_instrument=active_instrument,
+            live_ltp=live_ltp,
+            latest_signal=sig_disp,
+            latest_score=latest_score,
+            active_open_trade=active_open_trade,
+            is_live_running=is_live_running,
+            is_mkt_open=is_mkt_open,
+            direction_mode=live_dir_mode,
+            account_name=gw_account_name,
+            force=_force_oi_sms_now,
+        )
+        if _force_oi_sms_now:
+            if _oi_sms_res.get("sent") and (_oi_sms_res.get("result") or {}).get("success", True):
+                st.toast("📡 OI Rolling CE/PE Mobile SMS update sent via Phone Link!", icon="💬")
+            else:
+                st.toast(f"⚠️ OI Rolling SMS update skipped/failed: {_oi_sms_res.get('reason') or _oi_sms_res.get('result')}", icon="⚠️")
 
     # Render Single-Instrument HUD/Watchtower immediately when NOT in Dual CE/PE mode
     if not is_dual_ce_pe_mode:
@@ -3128,7 +3616,7 @@ def render_live_trade_module():
                 "last_strategy": selected_strat,
             })
 
-            if st.session_state.get("wa_enabled", True):
+            if any_live_alert_channel_enabled(st.session_state):
                 send_live_trade_disconnected_alert(
                     gateway=gw_display_name,
                     strategy=selected_strat,
@@ -3138,10 +3626,8 @@ def render_live_trade_module():
                     session_duration_str=sess_dur,
                     standby_started=now_dt.strftime("%H:%M:%S"),
                     reason=auto_reason,
-                    phone=st.session_state.get("wa_phone"),
-                    api_key=st.session_state.get("wa_apikey"),
-                    provider=st.session_state.get("wa_prov"),
                     account_name=gw_account_name,
+                    **build_live_alert_channel_kwargs(st.session_state),
                 )
 
             st.session_state.live_kotak_executing = False
@@ -3163,7 +3649,7 @@ def render_live_trade_module():
                     charges=20.0,
                     peak_gain_pct=0.0,
                 )
-                if st.session_state.get("wa_enabled", True):
+                if any_live_alert_channel_enabled(st.session_state):
                     send_trade_exit_alert(
                         gateway=gw_display_name,
                         strategy=selected_strat,
@@ -3175,10 +3661,8 @@ def render_live_trade_module():
                         net_pnl=round(gross - 20.0, 2),
                         exit_reason=exit_reason,
                         peak_gain_pct=0.0,
-                        phone=st.session_state.get("wa_phone"),
-                        api_key=st.session_state.get("wa_apikey"),
-                        provider=st.session_state.get("wa_prov"),
                         account_name=gw_account_name,
+                        **build_live_alert_channel_kwargs(st.session_state),
                     )
                 record_live_trade_exit(st.session_state, selected_strat)
             # Square off any open 5-lot OTM hedges AFTER main short position is closed (15:15 IST / market close)
@@ -3311,6 +3795,8 @@ def render_live_trade_module():
                         "ltp": ce_snap["live_ltp"],
                         "last_bar_str": ce_snap.get("last_bar_str"),
                         "is_signal_bar_close": ce_is_bar_close,
+                        "live_hh_breakout": bool(ce_snap.get("live_hh_breakout", False)),
+                        "live_ll_breakdown": bool(ce_snap.get("live_ll_breakdown", False)),
                     }
                     if ce_snap
                     else None
@@ -3324,6 +3810,8 @@ def render_live_trade_module():
                         "ltp": pe_snap["live_ltp"],
                         "last_bar_str": pe_snap.get("last_bar_str"),
                         "is_signal_bar_close": pe_is_bar_close,
+                        "live_hh_breakout": bool(pe_snap.get("live_hh_breakout", False)),
+                        "live_ll_breakdown": bool(pe_snap.get("live_ll_breakdown", False)),
                     }
                     if pe_snap
                     else None
@@ -3520,7 +4008,7 @@ def render_live_trade_module():
                                     gateway=broker_key,
                                     index_ltp=underlying_ltp,
                                 )
-                                if st.session_state.get("wa_enabled", True):
+                                if any_live_alert_channel_enabled(st.session_state):
                                     send_trade_entry_alert(
                                         gateway=gw_display_name,
                                         strategy=selected_strat,
@@ -3534,10 +4022,8 @@ def render_live_trade_module():
                                         index_ltp=underlying_ltp,
                                         order_id=f"{entry_oid_disp}{hedge_note}",
                                         product=product_choice,
-                                        phone=st.session_state.get("wa_phone"),
-                                        api_key=st.session_state.get("wa_apikey"),
-                                        provider=st.session_state.get("wa_prov"),
                                         account_name=gw_account_name,
+                                        **build_live_alert_channel_kwargs(st.session_state),
                                     )
                                 st.session_state[f"wa_last_periodic_update_{next_tid}"] = _time.time()
                                 toast_icon = "🟢" if chosen_trade_side == "LONG" else "🔴"
@@ -3572,7 +4058,7 @@ def render_live_trade_module():
                         f"{_dir_rule_txt}"
                     )
 
-            elif is_signal_bar_close:
+            elif is_signal_bar_close or (single_live_hh_breakout and latest_signal == "LONG") or (single_live_ll_breakdown and latest_signal == "SHORT"):
                 # Normal Mode / ATM Mode (fo_mode != "OIPulse Mode"):
                 trade_symbol = active_instrument
                 opt_type = "CE"
@@ -3700,7 +4186,7 @@ def render_live_trade_module():
                                 index_ltp=underlying_ltp,
                             )
                             entry_oid_disp = getattr(entry_order, "order_id", "N/A")
-                            if st.session_state.get("wa_enabled", True):
+                            if any_live_alert_channel_enabled(st.session_state):
                                 send_trade_entry_alert(
                                     gateway=gw_display_name,
                                     strategy=selected_strat,
@@ -3714,10 +4200,8 @@ def render_live_trade_module():
                                     index_ltp=underlying_ltp,
                                     order_id=entry_oid_disp,
                                     product=product_choice,
-                                    phone=st.session_state.get("wa_phone"),
-                                    api_key=st.session_state.get("wa_apikey"),
-                                    provider=st.session_state.get("wa_prov"),
                                     account_name=gw_account_name,
+                                    **build_live_alert_channel_kwargs(st.session_state),
                                 )
                             st.session_state[f"wa_last_periodic_update_{next_tid}"] = _time.time()
                             st.toast(f"🟢 {gw_display_name} Live: Executed LONG Trade #{next_tid} on {trade_symbol} (Qty: {eff_qty}, {capital_mult}x) @ ₹{entry_fill_price:.2f}! (Order: {entry_oid_disp})", icon="🟢")
@@ -3843,7 +4327,7 @@ def render_live_trade_module():
                                     index_ltp=underlying_ltp,
                                 )
                                 entry_oid_disp = getattr(entry_order, "order_id", "N/A")
-                                if st.session_state.get("wa_enabled", True):
+                                if any_live_alert_channel_enabled(st.session_state):
                                     send_trade_entry_alert(
                                         gateway=gw_display_name,
                                         strategy=selected_strat,
@@ -3857,10 +4341,8 @@ def render_live_trade_module():
                                         index_ltp=underlying_ltp,
                                         order_id=entry_oid_disp,
                                         product=product_choice,
-                                        phone=st.session_state.get("wa_phone"),
-                                        api_key=st.session_state.get("wa_apikey"),
-                                        provider=st.session_state.get("wa_prov"),
                                         account_name=gw_account_name,
+                                        **build_live_alert_channel_kwargs(st.session_state),
                                     )
                                 st.session_state[f"wa_last_periodic_update_{next_tid}"] = _time.time()
                                 st.toast(f"🔴 {gw_display_name} Live: Executed SHORT Trade #{next_tid} on {trade_symbol} (Qty: {eff_qty}, {capital_mult}x) @ ₹{entry_fill_price:.2f}! (Order: {entry_oid_disp})", icon="🔴")
@@ -4082,7 +4564,7 @@ def render_live_trade_module():
             wa_prev_tgt = float(st.session_state.get(f"wa_notified_tgt_{trade_ref_id}") or prev_tgt or 0.0)
             sl_updated_for_wa = sl > 0 and abs(sl - wa_prev_sl) >= 0.05
             tgt_updated_for_wa = tgt > 0 and abs(tgt - wa_prev_tgt) >= 0.05
-            if (sl_updated_for_wa or tgt_updated_for_wa) and st.session_state.get("wa_enabled", True):
+            if (sl_updated_for_wa or tgt_updated_for_wa) and any_live_alert_channel_enabled(st.session_state):
                 send_trade_modification_alert(
                     gateway=gw_display_name,
                     strategy=selected_strat,
@@ -4100,20 +4582,18 @@ def render_live_trade_module():
                     peak_gain_pct=cur_peak_pct,
                     order_mode=product_choice,
                     broker_synced=broker_mod_succeeded if broker_mod_attempted else None,
-                    phone=st.session_state.get("wa_phone"),
-                    api_key=st.session_state.get("wa_apikey"),
-                    provider=st.session_state.get("wa_prov"),
                     account_name=gw_account_name,
+                    **build_live_alert_channel_kwargs(st.session_state),
                 )
                 st.session_state[f"wa_notified_sl_{trade_ref_id}"] = sl
                 st.session_state[f"wa_notified_tgt_{trade_ref_id}"] = tgt
                 logger.info(
-                    "WhatsApp SL/Target update alert sent for Trade #%s (%s): SL %.2f->%.2f, TGT %.2f->%.2f",
+                    "WhatsApp/SMS SL/Target update alert sent for Trade #%s (%s): SL %.2f->%.2f, TGT %.2f->%.2f",
                     trade_ref_id, gw_display_name, wa_prev_sl, sl, wa_prev_tgt, tgt,
                 )
 
             # ----------------------------------------------------------------------------------
-            # 3-Minute Periodic WhatsApp Progress Update (Strictly once every 3 mins while open)
+            # 3-Minute Periodic WhatsApp & Mobile SMS Progress Update (Strictly once every 3 mins while open)
             # ----------------------------------------------------------------------------------
             wa_timer_key = f"wa_last_periodic_update_{trade_ref_id}"
             last_update_ts = float(
@@ -4122,7 +4602,7 @@ def render_live_trade_module():
                 or 0.0
             )
             curr_ts = _time.time()
-            if (curr_ts - last_update_ts) >= 180.0 and st.session_state.get("wa_enabled", True):
+            if (curr_ts - last_update_ts) >= 180.0 and any_live_alert_channel_enabled(st.session_state):
                 send_active_trade_periodic_update(
                     gateway=gw_display_name,
                     strategy=selected_strat,
@@ -4135,10 +4615,8 @@ def render_live_trade_module():
                     target=tgt,
                     peak_gain_pct=cur_peak_pct,
                     entry_time=active_open_trade.get("entry_time"),
-                    phone=st.session_state.get("wa_phone"),
-                    api_key=st.session_state.get("wa_apikey"),
-                    provider=st.session_state.get("wa_prov"),
                     account_name=gw_account_name,
+                    **build_live_alert_channel_kwargs(st.session_state),
                 )
                 st.session_state[wa_timer_key] = curr_ts
 
@@ -4224,7 +4702,7 @@ def render_live_trade_module():
                         charges=20.0,
                         peak_gain_pct=final_peak_pct,
                     )
-                    if st.session_state.get("wa_enabled", True):
+                    if any_live_alert_channel_enabled(st.session_state):
                         send_trade_exit_alert(
                             gateway=gw_display_name,
                             strategy=selected_strat,
@@ -4236,10 +4714,8 @@ def render_live_trade_module():
                             net_pnl=round(gross - 20.0, 2),
                             exit_reason=save_exit_reason,
                             peak_gain_pct=final_peak_pct,
-                            phone=st.session_state.get("wa_phone"),
-                            api_key=st.session_state.get("wa_apikey"),
-                            provider=st.session_state.get("wa_prov"),
                             account_name=gw_account_name,
+                            **build_live_alert_channel_kwargs(st.session_state),
                         )
                     record_live_trade_exit(st.session_state, selected_strat)
                     if exit_triggered == "SQUARE_OFF":
@@ -4403,7 +4879,7 @@ def render_live_trade_module():
                             charges=20.0,
                             peak_gain_pct=round(max(0.0, gain_pct), 2),
                         )
-                        if st.session_state.get("wa_enabled", True):
+                        if any_live_alert_channel_enabled(st.session_state):
                             send_trade_exit_alert(
                                 gateway=gw_display_name,
                                 strategy=selected_strat,
@@ -4415,10 +4891,8 @@ def render_live_trade_module():
                                 net_pnl=round(unrealized_pnl - 20.0, 2),
                                 exit_reason="MANUAL_SQUARE_OFF",
                                 peak_gain_pct=round(max(0.0, gain_pct), 2),
-                                phone=st.session_state.get("wa_phone"),
-                                api_key=st.session_state.get("wa_apikey"),
-                                provider=st.session_state.get("wa_prov"),
                                 account_name=gw_account_name,
+                                **build_live_alert_channel_kwargs(st.session_state),
                             )
                         record_live_trade_exit(st.session_state, selected_strat)
                         st.toast(f"⏹️ Squared off Trade #{active_open_trade.get('trade_id')} on {gw_display_name} Live!", icon="⏹️")
@@ -4467,7 +4941,7 @@ def render_live_trade_module():
                                 charges=20.0,
                                 peak_gain_pct=round(max(0.0, gain_pct), 2),
                             )
-                            if st.session_state.get("wa_enabled", True):
+                            if any_live_alert_channel_enabled(st.session_state):
                                 send_trade_exit_alert(
                                     gateway=gw_display_name,
                                     strategy=selected_strat,
@@ -4479,10 +4953,8 @@ def render_live_trade_module():
                                     net_pnl=round(unrealized_pnl - 20.0, 2),
                                     exit_reason=exit_reason,
                                     peak_gain_pct=round(max(0.0, gain_pct), 2),
-                                    phone=st.session_state.get("wa_phone"),
-                                    api_key=st.session_state.get("wa_apikey"),
-                                    provider=st.session_state.get("wa_prov"),
                                     account_name=gw_account_name,
+                                    **build_live_alert_channel_kwargs(st.session_state),
                                 )
                             record_live_trade_exit(st.session_state, selected_strat)
                             st.success(f"Live Position #{active_open_trade.get('trade_id')} squared off successfully!")

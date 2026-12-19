@@ -14,6 +14,16 @@ from app.notification.whatsapp_notifier import (
     update_terminal_state,
     format_duration,
 )
+from app.notification.phone_link_sms_notifier import (
+    DEFAULT_SMS_PHONE,
+    get_sms_config,
+    set_sms_runtime_config,
+    is_sms_mirror_active,
+    format_alert_for_sms,
+    check_phone_link_status,
+    send_sms_message,
+    send_test_sms_alert,
+)
 
 __all__ = [
     "send_whatsapp_message",
@@ -29,4 +39,12 @@ __all__ = [
     "get_terminal_state",
     "update_terminal_state",
     "format_duration",
+    "DEFAULT_SMS_PHONE",
+    "get_sms_config",
+    "set_sms_runtime_config",
+    "is_sms_mirror_active",
+    "format_alert_for_sms",
+    "check_phone_link_status",
+    "send_sms_message",
+    "send_test_sms_alert",
 ]
